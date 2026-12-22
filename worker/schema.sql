@@ -1,4 +1,4 @@
--- Cloudflare D1 Schema (Phase 4 Production)
+-- Cloudflare D1 Schema (Production v2.0 — Backward-compatible with Phase 4)
 CREATE TABLE IF NOT EXISTS trades (
   trade_id TEXT PRIMARY KEY,
   strategy_id TEXT NOT NULL,

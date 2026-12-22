@@ -1,6 +1,7 @@
 // js/strategy-supertrend.js
 // Exact 1:1 JavaScript port of Supertrend_Pro_Nifty_Signal_V2 (Final).pine
-// Phase 1 module retained unchanged in Phase 2.
+// All calculation logic, thresholds, and non-repainting rules preserved unchanged.
+// Non-breaking addition: returns `series` arrays (st, dir, emaTrend, emaFast, vwap) for chart overlays.
 
 export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   stLen: 10,
@@ -299,7 +300,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     ...userCfg
   };
   const n = bars.length;
-  if (n === 0) return { warmedUp: false, barsEvaluated: 0, signals: [], latest: null };
+  if (n === 0) return { warmedUp: false, barsEvaluated: 0, signals: [], latest: null, series: null };
 
   const closes = bars.map((b) => b.close);
   const highs = bars.map((b) => b.high);
@@ -504,6 +505,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
         supertrendDir: upTrend ? 'BULLISH' : 'BEARISH',
         emaTrend: emaTrend[i],
         emaFast: emaFast[i],
+        vwap: vwapV[i],
         adx: adx[i],
         atr: atrV[i],
         atrState: volLow ? 'LOW' : volExt ? 'EXTREME' : volHigh ? 'HIGH' : 'NORMAL',
@@ -524,6 +526,13 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     warmedUp: n >= cfg.minWarmupBars,
     barsEvaluated: n,
     signals,
-    latest: latestSnapshot
+    latest: latestSnapshot,
+    series: {
+      st,
+      dir,
+      emaTrend,
+      emaFast,
+      vwap: vwapV
+    }
   };
 }

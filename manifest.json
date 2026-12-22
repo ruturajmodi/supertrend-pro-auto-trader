@@ -1,12 +1,12 @@
 {
   "name": "Supertrend Pro Auto Trader",
   "short_name": "ST Pro Trader",
-  "description": "Lightweight, responsive PWA trading workstation powered by Supertrend Pro V2 and Clean Levels",
+  "description": "Institutional desktop-first & Android responsive trading workstation powered by Supertrend Pro V2 and Clean Levels",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#F8FAFC",
-  "theme_color": "#F8FAFC",
+  "background_color": "#F5F7FA",
+  "theme_color": "#FFFFFF",
   "icons": [
     {
       "src": "./assets/icon.svg",

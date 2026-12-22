@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0F172A"/>
-  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#10B981" stroke-width="16"/>
-  <text x="256" y="265" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-weight="800" font-size="188" fill="#10B981">ST</text>
-  <rect x="116" y="346" width="280" height="24" rx="12" fill="#4F46E5"/>
-  <rect x="166" y="390" width="180" height="18" rx="9" fill="#34D399"/>
+  <rect width="512" height="512" rx="96" fill="#0F172A"/>
+  <rect x="28" y="28" width="456" height="456" rx="76" fill="none" stroke="#1D4ED8" stroke-width="14"/>
+  <path d="M96 344 L196 244 L268 296 L416 144" fill="none" stroke="#10B981" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="348,144 416,144 416,212" fill="none" stroke="#10B981" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="96" y="422" font-family="system-ui,-apple-system,sans-serif" font-weight="800" font-size="78" fill="#F8FAFC" letter-spacing="2">ST PRO</text>
 </svg>

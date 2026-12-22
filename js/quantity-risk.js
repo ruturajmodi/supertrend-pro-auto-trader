@@ -1,27 +1,26 @@
 // js/quantity-risk.js
-// Phase 3: Quantity Management (Fixed & Risk-Based) + Capital & Risk Controls
+// Preserved Phase 3 Quantity Management (Fixed & Risk-Based) + Capital & Risk Controls
 
 export const DEFAULT_RISK_CONFIG = Object.freeze({
   availableCapital: 200000,
   availableMargin: 200000,
-  maxCapitalAllocationPct: 50,   // Max % of capital allocated across open trades
-  maxRiskPerTradePct: 1.5,       // Default risk % per trade for automatic sizing
+  maxCapitalAllocationPct: 50,
+  maxRiskPerTradePct: 1.5,
   maxDailyTrades: 6,
   maxDailyLoss: 6000,
   maxOpenPositions: 3,
   maxPerInstrumentExposure: 100000,
   maxPerStrategyExposure: 150000,
-  quantityMode: 'RISK_BASED',    // 'FIXED' | 'RISK_BASED'
+  quantityMode: 'RISK_BASED',
   globalFixedLots: 1,
   globalFixedShares: 10,
-  categoryOverrides: {},         // e.g. { INDEX_OPT: { mode: 'FIXED', lots: 2 } }
-  strategyOverrides: {},         // e.g. { SUPERTREND_PRO_V2: { mode: 'RISK_BASED', riskPct: 1.0 } }
-  instrumentOverrides: {},       // e.g. { NIFTY: { mode: 'FIXED', lots: 1 } }
-  // Realistic Indian market simulation costs
-  brokeragePerOrder: 20,         // Flat Rs. 20 per order (entry + exit = 40)
-  sttAndTaxesPct: 0.00125,       // ~0.125% sell-side STT/exchange/SEBI/GST approximation
-  spreadBps: 5,                  // 5 bps (0.05%) bid/ask half-spread
-  slippageBps: 5                 // 5 bps (0.05%) configurable slippage
+  categoryOverrides: {},
+  strategyOverrides: {},
+  instrumentOverrides: {},
+  brokeragePerOrder: 20,
+  sttAndTaxesPct: 0.00125,
+  spreadBps: 5,
+  slippageBps: 5
 });
 
 export function resolveQuantityPolicy(riskCfg, instrument, strategyId) {
@@ -47,21 +46,21 @@ export function estimateTransactionCosts(entryPrice, exitPrice, quantity, riskCf
 export function applySpreadAndSlippage(price, side, riskCfg) {
   const totalBps = (riskCfg.spreadBps ?? 5) + (riskCfg.slippageBps ?? 5);
   const factor = totalBps / 10000;
-  // BUY fills slightly higher (ask + slippage), SELL fills slightly lower (bid - slippage)
   return side === 'BUY'
     ? Number((price * (1 + factor)).toFixed(2))
     : Number((price * (1 - factor)).toFixed(2));
 }
 
-/**
- * Calculate executable quantity for Stocks or Options (never rounds upward).
- * For Options: entryPrice and slPrice MUST be actual option-premium levels (never underlying NIFTY points).
- */
 export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strategyId, riskCfg }) {
   const cfg = { ...DEFAULT_RISK_CONFIG, ...riskCfg };
   const policy = resolveQuantityPolicy(cfg, instrument, strategyId);
-  const isOption = instrument.category === 'INDEX_OPT' || instrument.category === 'STOCK_OPT';
-  const lotSize = isOption ? (instrument.lotSize || 1) : 1;
+  const isLotInstrument = (
+    instrument.category === 'INDEX_OPT' ||
+    instrument.category === 'STOCK_OPT' ||
+    instrument.category === 'INDEX_FUT' ||
+    instrument.category === 'STOCK_FUT'
+  );
+  const lotSize = isLotInstrument ? (instrument.lotSize || 1) : 1;
 
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
     return { ok: false, reason: 'Invalid entry price for quantity calculation.' };
@@ -78,7 +77,7 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
   let quantity = 0;
 
   if (policy.mode === 'FIXED') {
-    if (isOption) {
+    if (isLotInstrument) {
       lots = Math.floor(Number(policy.lots) || 0);
       quantity = lots * lotSize;
     } else {
@@ -89,9 +88,8 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
       return { ok: false, reason: 'Fixed quantity/lots must be at least 1.' };
     }
   } else {
-    // MODE B: AUTOMATIC RISK-BASED QUANTITY
     const riskBudget = cfg.availableCapital * ((policy.riskPct || cfg.maxRiskPerTradePct) / 100);
-    if (isOption) {
+    if (isLotInstrument) {
       const costPerLot = estimateTransactionCosts(entryPrice, slPrice, lotSize, cfg);
       const estLossPerLot = (slDist * lotSize) + costPerLot;
       if (estLossPerLot > riskBudget) {
@@ -117,7 +115,6 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
     }
   }
 
-  // Capital & Margin Validation (never round upward; cap down to affordable lots/shares)
   const requiredCapital = Number((entryPrice * quantity).toFixed(2));
   if (requiredCapital > effectiveMargin) {
     if (policy.mode === 'FIXED') {
@@ -126,8 +123,7 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
         reason: `Insufficient margin/capital: required Rs ${requiredCapital.toFixed(2)} exceeds available Rs ${effectiveMargin.toFixed(2)}.`
       };
     }
-    // Risk-based mode: floor down to available margin
-    if (isOption) {
+    if (isLotInstrument) {
       lots = Math.floor(effectiveMargin / (entryPrice * lotSize));
       quantity = lots * lotSize;
     } else {
@@ -148,7 +144,7 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
   return {
     ok: true,
     mode: policy.mode,
-    lots: isOption ? lots : null,
+    lots: isLotInstrument ? lots : null,
     lotSize,
     quantity,
     requiredCapital: finalNotional,
@@ -157,9 +153,6 @@ export function calculateTradeQuantity({ instrument, entryPrice, slPrice, strate
   };
 }
 
-/**
- * Evaluate all Capital & Risk Controls before allowing an entry.
- */
 export function checkRiskControls({
   instrument,
   strategyId,

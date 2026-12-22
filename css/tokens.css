@@ -1,0 +1,58 @@
+:root {
+  /* Light-First Institutional Palette */
+  --bg-canvas: #F5F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EEF1F5;
+  --bg-hover: #F1F5F9;
+
+  --border-subtle: #E2E7EE;
+  --border-strong: #CBD5E1;
+
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #EFF6FF;
+
+  --bull: #059669;
+  --bull-soft: #ECFDF5;
+  --bear: #DC2626;
+  --bear-soft: #FEF2F2;
+  --warn: #D97706;
+  --warn-soft: #FFFBEB;
+  --neutral: #64748B;
+  --neutral-soft: #F1F5F9;
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.10);
+  --shadow-lg: 0 16px 36px rgba(15, 23, 42, 0.16);
+
+  --font-ui: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --topbar-h: 48px;
+  --sidebar-w: 220px;
+  --sidebar-w-collapsed: 58px;
+  --mobile-nav-h: 56px;
+
+  /* Density Controls */
+  --pad-card: 12px;
+  --gap-grid: 10px;
+  --cell-py: 7px;
+  --cell-px: 8px;
+  --font-table: 12px;
+}
+
+body.density-comfortable {
+  --pad-card: 16px;
+  --gap-grid: 14px;
+  --cell-py: 10px;
+  --cell-px: 10px;
+  --font-table: 12.5px;
+}

@@ -1,0 +1,16 @@
+# Copy to worker/.dev.vars for local `wrangler dev` testing ONLY. NEVER commit .dev.vars!
+APP_API_SECRET=replace-with-strong-random-secret
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+RESEND_API_KEY=
+EMAIL_FROM=alerts@yourdomain.com
+
+# Angel One SmartAPI (Market Data)
+ANGEL_API_KEY=
+ANGEL_JWT_TOKEN=
+
+# Sahi Trade API v1 (Execution)
+SAHI_ACCESS_TOKEN=
+SAHI_EXECUTION_GATEWAY_URL=https://static-ip-vps.yourdomain.com
+SAHI_GATEWAY_SECRET=replace-with-shared-gateway-secret
+SAHI_STATIC_IP_VERIFIED=false

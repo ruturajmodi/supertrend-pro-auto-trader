@@ -1,10 +1,5 @@
 // js/clean-levels.js
-// Extracted calculation engine from Clean Levels Pro v6.10:
-// - Daily PDH/PDL, Prev Open, Pivot, CPR Top/Base, Classic R1/R2/S1/S2, Camarilla H3/H4/H5/L3/L4
-// - Confluence clustering (0.18% tol, 0.25 extra weight, 0.32% min spacing, 6 selected levels, 0.0465% half-zone)
-// - 5m Intraday Playbook (4 setups, 14% Daily ATR SL buffer, nearest-level targets)
-// - Multi-day Swing Trading (4 setups, 42% Daily ATR SL buffer, daily-close confirmation)
-// - Non-mutating confluence context overlay for Supertrend signals
+// Preserved exact calculation engine from Clean Levels Pro v6.10.
 
 function isNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
@@ -27,9 +22,6 @@ export function calcRR(entry, sl, tp) {
   return risk < 1e-6 ? '1 : 2.0' : `1 : ${Math.max(0.5, Math.min(9.9, reward / risk)).toFixed(1)}`;
 }
 
-/**
- * Compute 14-day ATR from completed daily OHLC bars (exact Clean Levels v6.10 formula).
- */
 export function computeDailyATR14(dailyBars, fallbackPrice = 100) {
   if (!Array.isArray(dailyBars) || dailyBars.length < 2) {
     const last = dailyBars?.[dailyBars.length - 1];
@@ -45,10 +37,6 @@ export function computeDailyATR14(dailyBars, fallbackPrice = 100) {
   return recent.reduce((a, b) => a + b, 0) / recent.length;
 }
 
-/**
- * Select the last COMPLETED historical daily session candle.
- * Drops the last bar only if its IST date equals today's IST date.
- */
 export function selectCompletedDailyBar(dailyBars, nowMs = Date.now()) {
   if (!Array.isArray(dailyBars) || !dailyBars.length) return null;
   const todayIST = new Date(nowMs + 19800000).toISOString().slice(0, 10);
@@ -71,9 +59,6 @@ export function selectCompletedDailyBar(dailyBars, nowMs = Date.now()) {
   };
 }
 
-/**
- * Exact Clean Levels Pro v6.10 daily level & confluence clustering engine.
- */
 export function computeCleanLevels(ohlc, todayOpen = null, options = {}) {
   const levelDecimals = isNum(options.levelDecimals) ? options.levelDecimals : 0;
   const o = Number(ohlc.open ?? ohlc.o);
@@ -122,7 +107,6 @@ export function computeCleanLevels(ohlc, todayOpen = null, options = {}) {
     candidates.push({ price: todayOpen, label: 'Today Open', short: 'Today Open', weight: 5, core: false });
   }
 
-  // Confluence clustering within 0.18% of price
   const clusters = [];
   candidates
     .filter((x) => isNum(x.price) && x.price > 0)
@@ -148,7 +132,6 @@ export function computeCleanLevels(ohlc, todayOpen = null, options = {}) {
       }
     });
 
-  // Select top 6 non-overlapping clusters (min spacing 0.32%)
   clusters.sort((a, b) => {
     if (a.isCore !== b.isCore) return a.isCore ? -1 : 1;
     return b.totalWeight - a.totalWeight;
@@ -176,7 +159,6 @@ export function computeCleanLevels(ohlc, todayOpen = null, options = {}) {
     });
   }
 
-  // Sort strictly HIGH -> LOW (L6 down to L1) & attach bracket zone (price * 0.000465)
   selected.sort((a, b) => b.anchorPrice - a.anchorPrice);
 
   const levels = selected.slice(0, 6).map((cl, idx) => {
@@ -206,9 +188,6 @@ export function computeCleanLevels(ohlc, todayOpen = null, options = {}) {
   };
 }
 
-/**
- * Exact Clean Levels Pro v6.10 Intraday 5m Entry Playbook (4 setups).
- */
 export function buildIntradayPlaybook(levels, cmp, dailyATR, decimals = 2) {
   const slDist = roundTo((dailyATR || cmp * 0.01) * 0.14, decimals);
   const above = levels.filter((l) => l.price >= cmp).sort((a, b) => a.price - b.price);
@@ -291,9 +270,6 @@ export function buildIntradayPlaybook(levels, cmp, dailyATR, decimals = 2) {
   };
 }
 
-/**
- * Exact Clean Levels Pro v6.10 Multi-Day Swing Setups (4 setups, Daily Close SL).
- */
 export function buildSwingSetups(levels, cmp, dailyATR, decimals = 2) {
   const swSL = roundTo((dailyATR || cmp * 0.01) * 0.42, decimals);
   const hi = levels[0].price;
@@ -366,10 +342,6 @@ export function buildSwingSetups(levels, cmp, dailyATR, decimals = 2) {
   ];
 }
 
-/**
- * Evaluate Clean Levels market context & confluence for any Supertrend signal
- * WITHOUT modifying the original Supertrend trigger conditions.
- */
 export function evaluateLevelConfluence(signal, levels, dailyATR) {
   if (!levels || !levels.length) return null;
   const price = signal.entry;

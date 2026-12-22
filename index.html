@@ -3,244 +3,949 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#F8FAFC" />
-  <title>Supertrend Pro Auto Trader</title>
+  <meta name="theme-color" content="#FFFFFF" />
+  <title>Supertrend Pro Auto Trader — Trading Workstation</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
-  <style>
-    :root {
-      --bg: #F8FAFC; --card: #FFFFFF; --sub: #F1F5F9; --border: #E2E8F0;
-      --text: #0F172A; --muted: #64748B; --indigo: #4F46E5; --indigo-bg: #EEF2FF;
-      --green: #059669; --green-bg: #ECFDF5; --red: #E11D48; --red-bg: #FFF1F2;
-      --amber: #D97706; --amber-bg: #FEF3C7;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: var(--bg); color: var(--text); padding-bottom: 76px; }
-    .num { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
-    header { background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 16px; position: sticky; top: 0; z-index: 20; display: flex; justify-content: space-between; align-items: center; }
-    .brand { font-weight: 800; font-size: 15px; }
-    .badge { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; text-transform: uppercase; display: inline-block; }
-    .b-paper { background: var(--indigo-bg); color: var(--indigo); }
-    .b-live { background: var(--red-bg); color: var(--red); }
-    .b-green { background: var(--green-bg); color: var(--green); }
-    .b-red { background: var(--red-bg); color: var(--red); }
-    .b-amber { background: var(--amber-bg); color: var(--amber); }
-    main { max-width: 980px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
-    .card-title { font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
-    .kpi { font-size: 18px; font-weight: 800; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .btn { border: none; border-radius: 10px; padding: 8px 12px; font-weight: 700; font-size: 12px; cursor: pointer; background: var(--indigo); color: #fff; }
-    .btn-red { background: var(--red); color: #fff; }
-    .btn-amber { background: var(--amber); color: #fff; }
-    .btn-ghost { background: var(--sub); color: var(--text); border: 1px solid var(--border); }
-    .inp { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; background: var(--bg); }
-    .field-lbl { font-size: 11px; font-weight: 700; color: var(--muted); display: block; margin-bottom: 4px; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    th { font-size: 10px; text-transform: uppercase; color: var(--muted); }
-    .hidden { display: none !important; }
-    nav.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px; z-index: 30; }
-    nav.bottom-nav button { border: none; background: none; padding: 9px 4px; font-size: 11px; font-weight: 700; color: var(--muted); cursor: pointer; border-radius: 10px; }
-    nav.bottom-nav button.active { background: var(--indigo-bg); color: var(--indigo); }
-  </style>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/workstation.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <div class="brand">Supertrend Pro Auto Trader</div>
-      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 4 · Paper Mode</div>
+  <!-- TOP STATUS BAR -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btn-sidebar-toggle" class="icon-btn" title="Collapse/Expand Sidebar ([)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <div class="brand-wrap">
+        <img src="./assets/icon.svg" alt="ST Pro" />
+        <span class="brand-title">Supertrend Pro</span>
+      </div>
+      <span id="hdr-market-status" class="badge b-neutral">NSE CLOSED</span>
+      <span id="hdr-ist-clock" class="num muted" style="font-size:11.5px;font-weight:600;">--:--:-- IST</span>
     </div>
-    <div style="display:flex; gap:6px; align-items:center;">
-      <span id="hdr-mode-badge" class="badge b-paper">PAPER MODE</span>
-      <span id="hdr-auto-badge" class="badge b-green">AUTO ON</span>
-      <button id="btn-install" class="btn btn-ghost hidden">Install</button>
+
+    <div class="topbar-center">
+      <button id="pill-angel" class="status-pill st-disconnected" title="Angel One SmartAPI Market Data Status">
+        <span class="status-dot"></span><span>Angel One: Disconnected</span>
+      </button>
+      <button id="pill-sahi" class="status-pill st-disconnected" title="Sahi Trade API Execution Status">
+        <span class="status-dot"></span><span>Sahi: Disconnected</span>
+      </button>
+      <button id="pill-worker" class="status-pill st-disconnected hide-md" title="Cloudflare Worker Health">
+        <span class="status-dot"></span><span>Worker: Disconnected</span>
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <span id="hdr-mode-badge" class="badge b-accent">PAPER</span>
+      <span id="hdr-auto-badge" class="badge b-bull">AUTO ON</span>
+      <button id="btn-install" class="btn btn-sm btn-ghost hidden">Install</button>
+      <button id="btn-notif-drawer" class="icon-btn" title="Notifications">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span id="hdr-notif-count" class="notif-count hidden">0</span>
+      </button>
+      <button id="btn-emergency-open" class="btn btn-sm btn-bear" title="Emergency Control Panel">Emergency</button>
     </div>
   </header>
 
-  <div id="toast-bar" style="position:fixed;top:64px;right:14px;z-index:50;max-width:340px;display:flex;flex-direction:column;gap:6px;"></div>
-  <main>
-    <!-- TAB 1: DASHBOARD -->
-    <section id="tab-dashboard">
-      <div class="grid">
-        <div class="card"><div class="card-title">Active Instrument</div><div class="kpi" id="dash-symbol">NIFTY</div><div style="font-size:11px;color:var(--muted);" id="dash-meta">NSE · INDEX · Lot 65</div></div>
-        <div class="card"><div class="card-title">Daily Net P&amp;L</div><div class="kpi num" id="dash-pnl">Rs 0.00</div><div style="font-size:11px;color:var(--muted);" id="dash-trades-today">Trades: 0 / 6</div></div>
-        <div class="card"><div class="card-title">Supertrend (10,3)</div><div class="kpi" id="dash-st">--</div><div style="font-size:11px;color:var(--muted);" id="dash-htf">HTF 60m: --</div></div>
-        <div class="card"><div class="card-title">Capital / Margin</div><div class="kpi num" id="dash-cap">Rs 2,00,000</div><div style="font-size:11px;color:var(--muted);" id="dash-qty-mode">Mode: RISK_BASED</div></div>
-      </div>
+  <div id="toast-bar" class="toast-stack"></div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="row" style="margin-bottom:8px;">
-          <div class="card-title" style="margin:0;">Watchlist</div>
-          <button id="btn-run-fetch" class="btn">Fetch &amp; Evaluate</button>
-        </div>
-        <div id="watchlist-chips" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
-        <div id="dash-rejection" style="margin-top:10px; font-size:12px; color:var(--muted);"></div>
-      </div>
+  <div class="app-shell">
+    <!-- COLLAPSIBLE LEFT SIDEBAR -->
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <button class="nav-item active" data-page="dashboard" title="Dashboard (1)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <span class="nav-label">Dashboard</span>
+        </button>
+        <button class="nav-item" data-page="scanner" title="Market Scanner (2)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+          <span class="nav-label">Market Scanner</span>
+        </button>
+        <button class="nav-item" data-page="signals" title="Live Signals (3)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span class="nav-label">Live Signals</span>
+        </button>
+        <button class="nav-item" data-page="trades" title="Open Trades (4)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+          <span class="nav-label">Open Trades</span>
+        </button>
+        <button class="nav-item" data-page="history" title="Trade History (5)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg>
+          <span class="nav-label">Trade History</span>
+        </button>
+        <button class="nav-item" data-page="analytics" title="Analytics (6)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
+          <span class="nav-label">Analytics</span>
+        </button>
+        <button class="nav-item" data-page="strategies" title="Strategy Centre (7)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span class="nav-label">Strategy Centre</span>
+        </button>
+        <button class="nav-item" data-page="demo" title="Demo Trading (8)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span class="nav-label">Demo Trading</span>
+        </button>
+        <button class="nav-item" data-page="paper" title="Paper Trading (9)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span class="nav-label">Paper Trading</span>
+        </button>
+        <button class="nav-item" data-page="settings" title="Settings (0)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="row" style="margin-bottom:8px;">
-          <div class="card-title" style="margin:0;">Clean Levels — 6 Locked Daily Levels (High → Low)</div>
-          <span style="font-size:11px;color:var(--muted);" class="num" id="cl-ohlc-meta">--</span>
-        </div>
-        <div id="cl-ladder-body"></div>
-      </div>
-
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">CSV Validation (Supertrend + Clean Levels)</div>
-        <input type="file" id="csv-file" accept=".csv" class="inp" style="margin-bottom:8px;" />
-        <button id="btn-validate-csv" class="btn">Run CSV Validation</button>
-        <div id="csv-validation-out" style="margin-top:10px; font-size:12px;"></div>
-      </div>
-    </section>
-
-    <!-- TAB 2: SIGNALS -->
-    <section id="tab-signals" class="hidden">
-      <div class="card">
-        <div class="row" style="margin-bottom:10px;">
-          <div class="card-title" style="margin:0;">Confirmed Signals (Unified Execution)</div>
-          <span class="badge b-amber">Quality = Confluence, Not Win %</span>
-        </div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (IST)</th><th>Instrument</th><th>Dir / Tier</th><th>Setup</th>
-                <th>Quality</th><th>Level Context</th><th>Entry / SL</th><th>T1 / T2 / T3</th><th>Execute</th>
-              </tr>
-            </thead>
-            <tbody id="signals-tbody">
-              <tr><td colspan="9" style="color:var(--muted);">No signals evaluated yet.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Clean Levels — 5m Intraday Playbook</div>
-        <div id="playbook-list"></div>
-      </div>
-
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Clean Levels — Multi-Day Swing Setups</div>
-        <div id="swing-list"></div>
-      </div>
-    </section>
-
-    <!-- TAB 3: OPEN TRADES + EMERGENCY CONTROLS -->
-    <section id="tab-trades" class="hidden">
-      <div class="card">
-        <div class="card-title">Emergency Execution Controls</div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button id="btn-emg-pause" class="btn btn-amber">Pause Automation</button>
-          <button id="btn-emg-resume" class="btn">Resume Automation</button>
-          <button id="btn-emg-cancel" class="btn btn-ghost">Cancel Pending Orders</button>
-          <button id="btn-emg-exit-all" class="btn btn-red">Exit All Positions</button>
-          <button id="btn-emg-kill-live" class="btn btn-red">Disable Live Mode</button>
+      <div class="sidebar-footer">
+        <button class="nav-item" id="btn-open-health" title="System Health">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="nav-label">System Health</span>
+        </button>
+        <button class="nav-item" id="btn-open-docs" title="Documentation & App Info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span class="nav-label">Docs &amp; Info</span>
+        </button>
+        <div class="sidebar-version sidebar-meta-text">
+          <span>Workstation</span>
+          <span class="num">v2.0.0</span>
         </div>
       </div>
+    </aside>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="row" style="margin-bottom:10px;">
-          <div class="card-title" style="margin:0;">Active Positions (T1→Cost · T2→T1 · T3→Full Exit)</div>
-          <span class="badge b-paper" id="trades-rev-badge">Auto-Reversal: ON</span>
-        </div>
-        <div id="open-trades-list"></div>
-      </div>
+    <!-- MAIN WORKSPACE -->
+    <main class="workspace">
+      <div id="global-mode-banner" class="mode-banner hidden"></div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Closed Trade History</div>
-        <div id="closed-trades-list"></div>
-      </div>
-
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Execution &amp; Reversal Logs</div>
-        <div id="exec-logs-list" style="max-height:220px; overflow-y:auto; font-size:11.5px;"></div>
-      </div>
-    </section>
-
-    <!-- TAB 4: SETTINGS -->
-    <section id="tab-settings" class="hidden">
-      <div class="card">
-        <div class="card-title">Quantity &amp; Risk Management (Both Modes)</div>
-        <div class="grid">
+      <!-- ==================== PAGE 1: DASHBOARD ==================== -->
+      <section id="page-dashboard" class="page-view">
+        <div class="page-header">
           <div>
-            <label class="field-lbl">Quantity Mode</label>
-            <select id="cfg-qty-mode" class="inp">
-              <option value="RISK_BASED">Automatic Risk-Based</option>
-              <option value="FIXED">Fixed Lots / Shares</option>
+            <h1 class="page-title">Trading Workstation</h1>
+            <div class="page-sub" id="dash-feed-meta">Feed: Awaiting Data · Persistence: Local</div>
+          </div>
+          <div class="flex">
+            <label class="btn btn-sm btn-ghost" style="cursor:pointer;">
+              Import CSV
+              <input type="file" id="csv-file" accept=".csv" class="hidden" />
+            </label>
+            <button id="btn-refresh-overview" class="btn btn-sm btn-ghost">Refresh Indices</button>
+            <button id="btn-run-fetch" class="btn btn-sm">Fetch &amp; Evaluate</button>
+          </div>
+        </div>
+
+        <!-- 10 Real KPI Cards -->
+        <div class="kpi-strip" id="dash-kpi-strip"></div>
+
+        <!-- Market Overview Strip (NIFTY 50, BANKNIFTY, FINNIFTY, India VIX, SENSEX) -->
+        <div class="market-strip" id="dash-market-overview"></div>
+
+        <!-- Main Chart + Right Side Panels -->
+        <div class="dash-main-grid">
+          <div class="panel chart-panel" id="main-chart-panel">
+            <div class="chart-toolbar">
+              <div class="flex">
+                <select id="chart-sym-select" class="sel sel-sm num" style="font-weight:700;"></select>
+                <input id="chart-sym-search" class="inp inp-sm" placeholder="Filter symbol..." style="width:120px;" />
+                <div class="flex" id="chart-tf-group">
+                  <button class="chip-toggle on" data-tf="5m">5m</button>
+                  <button class="chip-toggle" data-tf="15m">15m</button>
+                  <button class="chip-toggle" data-tf="60m">60m</button>
+                  <button class="chip-toggle" data-tf="1d">1D</button>
+                </div>
+              </div>
+              <div class="flex">
+                <button class="chip-toggle on" data-ov="supertrend">ST</button>
+                <button class="chip-toggle on" data-ov="ema200">EMA200</button>
+                <button class="chip-toggle on" data-ov="ema21">EMA21</button>
+                <button class="chip-toggle on" data-ov="vwap">VWAP</button>
+                <button class="chip-toggle on" data-ov="cleanLevels">Levels</button>
+                <button class="chip-toggle on" data-ov="signals">Signals</button>
+                <button class="chip-toggle on" data-ov="trades">Trades</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-zin" title="Zoom In">+</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-zout" title="Zoom Out">−</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-reset" title="Reset Zoom">Fit</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-fs" title="Fullscreen (F)">⛶</button>
+              </div>
+            </div>
+            <div id="chart-legend" class="chart-legend">Awaiting data...</div>
+            <div class="chart-stage">
+              <canvas id="main-chart-canvas"></canvas>
+            </div>
+            <div id="dash-rejection" class="muted" style="font-size:11.5px;margin-top:8px;"></div>
+          </div>
+
+          <!-- Right Sidebar: Watchlist + Clean Levels Ladder -->
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="panel">
+              <div class="panel-hdr">
+                <span class="panel-title">Watchlist</span>
+                <button class="btn btn-sm btn-ghost" data-jump="scanner">Manage</button>
+              </div>
+              <div id="watchlist-chips" class="flex"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-hdr">
+                <span class="panel-title">Clean Levels (6 Locked)</span>
+                <span id="cl-ohlc-meta" class="num muted" style="font-size:10.5px;">--</span>
+              </div>
+              <div id="cl-ladder-body"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3 Independent Strategy Overview Panels -->
+        <div class="grid-3" id="dash-strategy-cards" style="margin-bottom:10px;"></div>
+
+        <!-- Latest Signals & Active Positions -->
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Latest Confirmed Signals</span>
+              <button class="btn btn-sm btn-ghost" data-jump="signals">Open Signals →</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Time</th><th>Symbol</th><th>Dir / Tier</th><th>Quality</th><th>Entry / SL</th><th>Action</th></tr></thead>
+                <tbody id="dash-latest-signals"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Active Positions</span>
+              <button class="btn btn-sm btn-ghost" data-jump="trades">Trade Terminal →</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Symbol</th><th>Dir</th><th>Entry / LTP</th><th>Qty</th><th>uP&amp;L</th><th>SL / Status</th></tr></thead>
+                <tbody id="dash-active-positions"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 2: MARKET SCANNER ==================== -->
+      <section id="page-scanner" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Market Scanner</h1>
+            <div class="page-sub">Multi-category institutional scanner across Stocks, Indices, Futures &amp; Options using actual market feeds</div>
+          </div>
+          <div class="flex">
+            <span id="scanner-status-txt" class="muted" style="font-size:11.5px;">Idle</span>
+            <button id="btn-scan-watchlist" class="btn btn-sm">Scan Watchlist</button>
+            <button id="btn-scan-all" class="btn btn-sm btn-ghost">Scan All Supported</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="flex" style="margin-bottom:8px;">
+            <input id="scan-search" class="inp inp-sm" placeholder="Search symbol, name, exchange..." style="width:220px;" />
+            <select id="scan-strategy-filter" class="sel sel-sm">
+              <option value="ALL">All Strategies</option>
+              <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+              <option value="CLEAN_LEVELS_INTRADAY">Clean Levels Intraday</option>
+              <option value="CLEAN_LEVELS_SWING">Clean Levels Swing</option>
             </select>
           </div>
-          <div><label class="field-lbl">Available Capital (Rs)</label><input id="cfg-capital" type="number" class="inp num" /></div>
-          <div><label class="field-lbl">Risk % Per Trade</label><input id="cfg-risk-pct" type="number" step="0.1" class="inp num" /></div>
-          <div><label class="field-lbl">Fixed F&amp;O Lots</label><input id="cfg-fixed-lots" type="number" class="inp num" /></div>
-          <div><label class="field-lbl">Fixed Stock Shares</label><input id="cfg-fixed-shares" type="number" class="inp num" /></div>
-          <div><label class="field-lbl">Max Daily Trades</label><input id="cfg-max-trades" type="number" class="inp num" /></div>
-          <div><label class="field-lbl">Max Daily Loss (Rs)</label><input id="cfg-max-loss" type="number" class="inp num" /></div>
-          <div><label class="field-lbl">Max Open Positions</label><input id="cfg-max-open" type="number" class="inp num" /></div>
+          <div class="flex" id="scan-filter-chips">
+            <button class="chip-toggle on" data-sf="ALL">All</button>
+            <button class="chip-toggle" data-sf="WATCHLIST">Watchlist</button>
+            <button class="chip-toggle" data-sf="BULLISH">Bullish</button>
+            <button class="chip-toggle" data-sf="BEARISH">Bearish</button>
+            <button class="chip-toggle" data-sf="STRONG">Strong Signals</button>
+            <button class="chip-toggle" data-sf="STOCK">Stocks</button>
+            <button class="chip-toggle" data-sf="INDEX">Indices</button>
+            <button class="chip-toggle" data-sf="FUTURES">Futures</button>
+            <button class="chip-toggle" data-sf="OPTIONS">Options</button>
+            <button class="chip-toggle" data-sf="INTRADAY">Intraday</button>
+            <button class="chip-toggle" data-sf="SWING">Swing</button>
+          </div>
         </div>
-        <label class="row" style="margin-top:10px; font-size:13px;">
-          <span>Automatic Opposite-Signal Reversal (Close-First)</span>
-          <input type="checkbox" id="cfg-auto-rev" />
-        </label>
-        <button id="btn-save-risk" class="btn" style="margin-top:10px;">Save Quantity &amp; Risk Settings</button>
-      </div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Paper / Live Execution Mode</div>
-        <p style="font-size:12px; color:var(--muted); margin-bottom:10px;">
-          Paper trading is active by default. Live broker execution routes through your Cloudflare Worker (secrets never stored in frontend) and requires explicit activation after every restart.
-        </p>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button id="btn-activate-live" class="btn btn-red">Activate LIVE Broker Mode</button>
-          <button id="btn-switch-paper" class="btn btn-ghost">Switch to PAPER Mode</button>
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="symbol">Instrument</th>
+                  <th>Cat</th>
+                  <th class="sortable" data-sort="ltp">LTP</th>
+                  <th class="sortable" data-sort="changePct">Chg %</th>
+                  <th class="sortable" data-sort="volume">Volume</th>
+                  <th>Trend</th>
+                  <th>Supertrend</th>
+                  <th>Clean Levels</th>
+                  <th>Support</th>
+                  <th>Resistance</th>
+                  <th>Quality</th>
+                  <th>Latest Signal</th>
+                  <th>Updated</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="scanner-tbody"></tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      </section>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Strategy Engine Toggles &amp; Cloudflare Worker</div>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>Supertrend Pro Primary Engine</span><input type="checkbox" id="eng-supertrend" /></label>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
-        <label class="field-lbl" style="margin-top:10px;">Cloudflare Worker URL</label>
-        <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" style="margin-bottom:8px;" />
-        <button id="btn-save-worker" class="btn">Save Worker URL</button>
-      </div>
-
-
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Notifications (In-App, Push, Telegram, Email)</div>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>In-App Toast Alerts</span><input type="checkbox" id="notif-inapp" /></label>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>PWA / Browser Push Notifications</span><button id="btn-enable-push" class="btn btn-ghost">Enable Push</button></label>
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
-        <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
-        <label class="row" style="padding:5px 0;font-size:13px;"><span>Email Alerts (via Worker Resend Secret)</span><input type="checkbox" id="notif-email" /></label>
-        <input id="notif-email-to" class="inp" placeholder="Recipient Email (e.g. you@example.com)" style="margin-bottom:8px;" />
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button id="btn-save-notif" class="btn">Save Notification Prefs</button>
-          <button id="btn-test-notif" class="btn btn-ghost">Send Test Alert</button>
-          <button id="btn-worker-health" class="btn btn-ghost">Check Worker Health</button>
+      <!-- ==================== PAGE 3: LIVE SIGNALS ==================== -->
+      <section id="page-signals" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Live Signals Workspace</h1>
+            <div class="page-sub">Closed-candle non-repainting confirmed signals · Quality Score indicates rule confluence (never probability of profit)</div>
+          </div>
+          <div class="flex">
+            <select id="sig-filter-dir" class="sel sel-sm">
+              <option value="ALL">All Directions</option>
+              <option value="LONG">LONG Only</option>
+              <option value="SHORT">SHORT Only</option>
+            </select>
+            <select id="sig-filter-tier" class="sel sel-sm">
+              <option value="ALL">All Tiers</option>
+              <option value="STRONG">Strong Only</option>
+              <option value="NORMAL">Normal</option>
+              <option value="REVERSAL">Reversal</option>
+            </select>
+            <button class="chip-toggle on" id="btn-sig-view-table">Table</button>
+            <button class="chip-toggle" id="btn-sig-view-cards">Cards</button>
+          </div>
         </div>
-        <div id="worker-health-out" style="margin-top:8px;font-size:11.5px;color:var(--muted);"></div>
-      </div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">Instrument Master Search</div>
-        <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, HDFCBANK, CE/PE..." style="margin-bottom:10px;" />
-        <div id="inst-search-results" style="display:flex; flex-direction:column; gap:6px;"></div>
-      </div>
-    </section>
-  </main>
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="panel-hdr">
+            <span class="panel-title">Confirmed Supertrend Pro Signals</span>
+            <span class="badge b-warn">Confluence Score ≠ Guaranteed Win %</span>
+          </div>
+          <div id="signals-table-wrap" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (IST)</th><th>Instrument</th><th>Strategy</th><th>Dir / Tier</th>
+                  <th>Quality</th><th>Entry</th><th>SL</th><th>T1 / T2 / T3</th>
+                  <th>R:R</th><th>Suggested Qty</th><th>Condition</th><th>Status</th><th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="signals-tbody"></tbody>
+            </table>
+          </div>
+          <div id="signals-cards-wrap" class="cards-grid hidden"></div>
+        </div>
 
-  <nav class="bottom-nav">
-    <button data-nav="dashboard" class="active">Dashboard</button>
-    <button data-nav="signals">Signals</button>
-    <button data-nav="trades">Open Trades</button>
-    <button data-nav="settings">Settings</button>
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Clean Levels — 5m Intraday Playbook</span>
+              <span class="badge b-neutral">Informational Setup Zones</span>
+            </div>
+            <div id="playbook-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Clean Levels — Multi-Day Swing Setups</span>
+              <span class="badge b-neutral">Daily Close Confirmation</span>
+            </div>
+            <div id="swing-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 4: OPEN TRADES ==================== -->
+      <section id="page-trades" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Open Trades Terminal</h1>
+            <div class="page-sub">Target Progression: T1 → SL to Entry Cost · T2 → SL to T1 · T3 → Full Exit · Opposite Signal → Close-First Reversal</div>
+          </div>
+          <div class="flex">
+            <span class="badge b-accent" id="trades-rev-badge">Auto-Reversal: ON</span>
+            <button class="btn btn-sm btn-bear" id="btn-trades-emergency">Emergency Controls</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="panel-hdr">
+            <span class="panel-title">Active Positions</span>
+            <span id="open-trades-count" class="muted" style="font-size:11.5px;">0 open</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Instrument</th><th>Strategy</th><th>Dir</th><th>Entry / Avg</th><th>LTP</th>
+                  <th>Qty (Rem/Tot)</th><th>Current P&amp;L</th><th>Init SL</th><th>Curr SL</th>
+                  <th>T1 / T2 / T3</th><th>Progression</th><th>Status</th><th>Controls</th>
+                </tr>
+              </thead>
+              <tbody id="open-trades-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-hdr">
+            <span class="panel-title">Execution, Reversal State Machine &amp; Audit Logs</span>
+            <span class="muted" style="font-size:11px;">Real-time chronological audit trail</span>
+          </div>
+          <div class="table-wrap" style="max-height:260px;overflow-y:auto;">
+            <table>
+              <thead><tr><th>Time (IST)</th><th>Mode</th><th>Level</th><th>Action</th><th>Details</th></tr></thead>
+              <tbody id="exec-logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 5: TRADE HISTORY ==================== -->
+      <section id="page-history" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Trade History &amp; Journal</h1>
+            <div class="page-sub">Complete closed-trade audit with Gross P&amp;L, transaction charges, Net P&amp;L, and CSV export</div>
+          </div>
+          <div class="flex">
+            <button id="btn-export-csv" class="btn btn-sm">Export CSV (UTF-8)</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="flex">
+            <input id="hist-search" class="inp inp-sm" placeholder="Search symbol, reason, trade ID..." style="width:210px;" />
+            <input id="hist-from" type="date" class="inp inp-sm" />
+            <input id="hist-to" type="date" class="inp inp-sm" />
+            <select id="hist-strategy" class="sel sel-sm">
+              <option value="ALL">All Strategies</option>
+              <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+              <option value="CLEAN_LEVELS_INTRADAY">Clean Levels Intraday</option>
+              <option value="CLEAN_LEVELS_SWING">Clean Levels Swing</option>
+            </select>
+            <select id="hist-mode" class="sel sel-sm">
+              <option value="NON_DEMO">Paper + Live (Isolated from Demo)</option>
+              <option value="PAPER">Paper Only</option>
+              <option value="LIVE">Live Only</option>
+              <option value="DEMO">Demo Only</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date (IST)</th><th>Instrument</th><th>Strategy</th><th>Dir</th>
+                  <th>Entry</th><th>Exit</th><th>Qty</th><th>Gross P&amp;L</th>
+                  <th>Charges</th><th>Net P&amp;L</th><th>Exit Reason</th><th>Mode</th><th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 6: ANALYTICS ==================== -->
+      <section id="page-analytics" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Performance Analytics</h1>
+            <div class="page-sub">Computed strictly from stored closed trades · Gross P&amp;L clearly separated from Net P&amp;L after charges</div>
+          </div>
+          <div class="flex">
+            <select id="analytics-mode-filter" class="sel sel-sm">
+              <option value="NON_DEMO">Paper + Live Trades</option>
+              <option value="PAPER">Paper Only</option>
+              <option value="LIVE">Live Only</option>
+              <option value="DEMO">Demo Only (Isolated)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="analytics-kpi-grid"></div>
+
+        <div class="grid-2" style="margin-bottom:10px;">
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Equity Curve (Solid = Net · Dashed = Gross)</span>
+            </div>
+            <canvas id="analytics-equity-canvas" style="width:100%;height:220px;display:block;"></canvas>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Daily Net P&amp;L</span>
+            </div>
+            <canvas id="analytics-daily-canvas" style="width:100%;height:220px;display:block;"></canvas>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Strategy Performance</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Strategy</th><th>Trades</th><th>Win %</th><th>Gross</th><th>Net P&amp;L</th></tr></thead>
+                <tbody id="analytics-by-strategy"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Instrument Performance</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Instrument</th><th>Trades</th><th>Win %</th><th>Gross</th><th>Net P&amp;L</th></tr></thead>
+                <tbody id="analytics-by-instrument"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Long vs Short</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Side</th><th>Trades</th><th>Win %</th><th>Gross</th><th>Net P&amp;L</th></tr></thead>
+                <tbody id="analytics-by-direction"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 7: STRATEGY CENTRE ==================== -->
+      <section id="page-strategies" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Strategy Centre</h1>
+            <div class="page-sub">Manage active engines, inspect preserved parameters, and review per-strategy statistics</div>
+          </div>
+        </div>
+        <div class="grid-3" id="strategy-centre-grid"></div>
+      </section>
+
+      <!-- ==================== PAGE 8: DEMO TRADING ==================== -->
+      <section id="page-demo" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Demo Trading Sandbox</h1>
+            <div class="page-sub">100% isolated simulated playback using real strategy, risk &amp; trade-progression engines · Zero broker or D1 calls</div>
+          </div>
+          <div class="flex">
+            <button id="btn-activate-demo-mode" class="btn btn-sm">Switch Workspace to DEMO</button>
+            <button id="btn-demo-reset" class="btn btn-sm btn-ghost">Reset Demo</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="grid-4" style="margin-bottom:10px;">
+            <div>
+              <label class="field-lbl">Scenario</label>
+              <select id="demo-scenario" class="sel"></select>
+            </div>
+            <div>
+              <label class="field-lbl">Sample Instrument</label>
+              <select id="demo-symbol" class="sel">
+                <option value="NIFTY">NIFTY (Index -> Options)</option>
+                <option value="BANKNIFTY">BANKNIFTY (Index -> Options)</option>
+                <option value="HDFCBANK">HDFCBANK (NSE Equity)</option>
+                <option value="RELIANCE">RELIANCE (NSE Equity)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Demo Capital (Rs)</label>
+              <div class="flex">
+                <input id="demo-capital" type="number" class="inp num" value="200000" />
+                <button id="btn-demo-set-cap" class="btn btn-sm btn-ghost">Set</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl">Playback Controls</label>
+              <div class="flex">
+                <button id="btn-demo-play" class="btn btn-sm btn-bull">Play</button>
+                <button id="btn-demo-pause" class="btn btn-sm btn-warn">Pause</button>
+                <button id="btn-demo-step" class="btn btn-sm btn-ghost">+1 Bar</button>
+                <select id="demo-speed" class="sel sel-sm">
+                  <option value="1">1x</option>
+                  <option value="2">2x</option>
+                  <option value="5">5x</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="row" style="font-size:12px;">
+            <div id="demo-scenario-desc" class="muted"></div>
+            <div id="demo-progress-meta" class="num" style="font-weight:700;">Bar 0 / 0</div>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="demo-kpi-strip"></div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Demo Open Positions</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Symbol</th><th>Dir</th><th>Entry / LTP</th><th>Qty</th><th>SL</th><th>Targets</th><th>uP&amp;L</th><th>Action</th></tr></thead>
+                <tbody id="demo-open-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Demo Closed Trade History</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Symbol</th><th>Dir</th><th>Entry → Exit</th><th>Reason</th><th>Net P&amp;L</th></tr></thead>
+                <tbody id="demo-closed-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 9: PAPER TRADING ==================== -->
+      <section id="page-paper" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Paper Trading Desk</h1>
+            <div class="page-sub">Real market data (Worker / Angel One / CSV) + simulated Indian-market fills (spread, slippage, brokerage &amp; STT) · Never submits live orders</div>
+          </div>
+          <div class="flex">
+            <span class="badge b-accent">ZERO LIVE ORDERS</span>
+            <button id="btn-activate-paper-mode" class="btn btn-sm">Ensure PAPER Active</button>
+            <button id="btn-paper-reset" class="btn btn-sm btn-ghost">Reset Paper Session</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="paper-kpi-strip"></div>
+
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="panel-hdr">
+            <span class="panel-title">Simulation Cost &amp; Slippage Assumptions</span>
+            <button class="btn btn-sm btn-ghost" data-jump="settings">Edit in Settings</button>
+          </div>
+          <div id="paper-cost-assumptions" class="flex" style="font-size:12px;"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Simulated Order Book</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Time</th><th>Order ID</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Fill Px</th><th>Status</th></tr></thead>
+                <tbody id="paper-orders-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-hdr"><span class="panel-title">Paper Positions &amp; Recent Fills</span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Symbol</th><th>Dir</th><th>Entry</th><th>SL</th><th>Qty</th><th>Status / Net P&amp;L</th></tr></thead>
+                <tbody id="paper-trades-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PAGE 10: SETTINGS ==================== -->
+      <section id="page-settings" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Settings &amp; Integrations</h1>
+            <div class="page-sub">All broker credentials stay strictly in Cloudflare Worker secrets — never stored in frontend code</div>
+          </div>
+        </div>
+
+        <div class="settings-layout">
+          <div class="settings-nav" id="settings-nav">
+            <button class="active" data-set="mode">1. Trading Mode</button>
+            <button data-set="angel">2. Angel One API</button>
+            <button data-set="sahi">3. Sahi API &amp; Static IP</button>
+            <button data-set="worker">4. Cloudflare Worker</button>
+            <button data-set="market">5. Market Data</button>
+            <button data-set="strategies">6. Strategies</button>
+            <button data-set="risk">7. Risk Management</button>
+            <button data-set="quantity">8. Quantity Management</button>
+            <button data-set="automation">9. Automation</button>
+            <button data-set="notifications">10. Notifications</button>
+            <button data-set="instruments">11. Instruments</button>
+            <button data-set="appearance">12. Appearance</button>
+            <button data-set="preferences">13. App Preferences</button>
+          </div>
+
+          <div id="settings-panels">
+            <!-- 1. Trading Mode -->
+            <div class="panel set-sec" data-set-panel="mode">
+              <div class="panel-hdr"><span class="panel-title">1. Trading Mode &amp; Live Activation Guard</span></div>
+              <p class="muted" style="margin-bottom:10px;">
+                Paper mode is active by default on every restart. Demo mode uses a completely isolated sandbox. Live mode routes execution to Sahi via your Cloudflare Worker + Static-IP VPS gateway and requires explicit activation + static IP verification.
+              </p>
+              <div class="flex" style="margin-bottom:12px;">
+                <button id="set-mode-demo" class="btn btn-sm btn-ghost">Switch to DEMO Mode</button>
+                <button id="set-mode-paper" class="btn btn-sm">Switch to PAPER Mode</button>
+                <button id="set-mode-live" class="btn btn-sm btn-bear">Activate LIVE Broker Mode</button>
+              </div>
+              <div id="set-live-preflight" class="panel" style="background:var(--bg-subtle);font-size:12px;"></div>
+            </div>
+
+            <!-- 2. Angel One API -->
+            <div class="panel set-sec hidden" data-set-panel="angel">
+              <div class="panel-hdr"><span class="panel-title">2. Angel One SmartAPI (Market Data)</span></div>
+              <p class="muted" style="margin-bottom:10px;">
+                Configure <code>ANGEL_API_KEY</code> and daily <code>ANGEL_JWT_TOKEN</code> as Cloudflare Worker secrets using <code>wrangler secret put</code>. Never paste SmartAPI keys or TOTP secrets into browser storage.
+              </p>
+              <div class="flex" style="margin-bottom:10px;">
+                <button id="btn-test-angel" class="btn btn-sm">Verify Angel One Connection</button>
+                <span id="angel-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
+              </div>
+              <div class="muted" style="font-size:11.5px;">Endpoint routed via Worker: <code>/api/angel/status</code> &amp; <code>/api/angel/candles</code> → <code>https://apiconnect.angelone.in</code></div>
+            </div>
+
+            <!-- 3. Sahi API -->
+            <div class="panel set-sec hidden" data-set-panel="sahi">
+              <div class="panel-hdr"><span class="panel-title">3. Sahi Trade API v1 &amp; Mandatory Static IP</span></div>
+              <p class="muted" style="margin-bottom:10px;">
+                Per Sahi Trade API &amp; SEBI retail algo rules, order placement, modification, and cancellation MUST originate from a static IP registered in Sahi API Dashboard (ordinary Cloudflare Workers use dynamic IPs and receive <code>403 IP_NOT_ALLOWED</code>). Read-only endpoints (<code>/v1/positions</code>, <code>/v1/orders</code>, <code>/v1/funds</code>) work directly from Worker.
+              </p>
+              <div class="flex" style="margin-bottom:10px;">
+                <button id="btn-test-sahi" class="btn btn-sm">Verify Sahi Connection &amp; Static IP Gate</button>
+                <span id="sahi-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
+              </div>
+              <div class="muted" style="font-size:11.5px;">Deploy <code>worker/sahi-static-ip-gateway/server.mjs</code> on a static-IP VPS, whitelist its IP in Sahi, then set Worker secrets <code>SAHI_ACCESS_TOKEN</code>, <code>SAHI_EXECUTION_GATEWAY_URL</code>, <code>SAHI_GATEWAY_SECRET</code>, and <code>SAHI_STATIC_IP_VERIFIED=true</code>.</div>
+            </div>
+
+            <!-- 4. Cloudflare Worker -->
+            <div class="panel set-sec hidden" data-set-panel="worker">
+              <div class="panel-hdr"><span class="panel-title">4. Cloudflare Worker &amp; D1 Database</span></div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">Cloudflare Worker URL</label>
+                  <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" />
+                </div>
+                <div>
+                  <label class="field-lbl">Optional Worker X-API-Key (if APP_API_SECRET set)</label>
+                  <input id="inp-worker-key" type="password" class="inp" placeholder="Leave blank if open" />
+                </div>
+              </div>
+              <div class="flex" style="margin-bottom:10px;">
+                <button id="btn-save-worker" class="btn btn-sm">Save Worker Settings</button>
+                <button id="btn-worker-health" class="btn btn-sm btn-ghost">Test Worker Health</button>
+                <button id="btn-worker-backup" class="btn btn-sm btn-ghost">Download D1 Backup JSON</button>
+              </div>
+              <div id="worker-health-out" class="muted" style="font-size:12px;"></div>
+            </div>
+
+            <!-- 5. Market Data -->
+            <div class="panel set-sec hidden" data-set-panel="market">
+              <div class="panel-hdr"><span class="panel-title">5. Market Data Feed &amp; CSV Validation</span></div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">Primary Market Data Adapter</label>
+                  <select id="cfg-data-adapter" class="sel">
+                    <option value="YAHOO_WORKER">Yahoo Finance via Cloudflare Worker (Delayed)</option>
+                    <option value="ANGEL_WORKER">Angel One SmartAPI via Worker (Fallback to Yahoo if unavailable)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Auto-Refresh Poll Interval (Seconds, 0 = Manual)</label>
+                  <input id="cfg-poll-sec" type="number" min="0" max="300" class="inp num" value="0" />
+                </div>
+              </div>
+              <button id="btn-save-market" class="btn btn-sm">Save Market Data Settings</button>
+              <div id="csv-validation-out" class="muted" style="margin-top:10px;font-size:12px;"></div>
+            </div>
+
+            <!-- 6. Strategies -->
+            <div class="panel set-sec hidden" data-set-panel="strategies">
+              <div class="panel-hdr">
+                <span class="panel-title">6. Strategy Engine Toggles</span>
+                <button class="btn btn-sm btn-ghost" data-jump="strategies">Open Strategy Centre</button>
+              </div>
+              <label class="row" style="padding:6px 0;"><span>Supertrend Pro Primary Engine (1:1 Pine V2)</span><input type="checkbox" id="eng-supertrend" /></label>
+              <label class="row" style="padding:6px 0;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
+              <label class="row" style="padding:6px 0;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
+            </div>
+
+            <!-- 7. Risk Management -->
+            <div class="panel set-sec hidden" data-set-panel="risk">
+              <div class="panel-hdr"><span class="panel-title">7. Capital &amp; Risk Limits</span></div>
+              <div class="grid-3" style="margin-bottom:10px;">
+                <div><label class="field-lbl">Available Capital (Rs)</label><input id="cfg-capital" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Available Margin (Rs)</label><input id="cfg-margin" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Allocation %</label><input id="cfg-alloc-pct" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Risk % Per Trade</label><input id="cfg-risk-pct" type="number" step="0.1" class="inp num" /></div>
+                <div><label class="field-lbl">Max Daily Trades</label><input id="cfg-max-trades" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Daily Loss (Rs)</label><input id="cfg-max-loss" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Open Positions</label><input id="cfg-max-open" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Per-Instrument Exposure (Rs)</label><input id="cfg-max-inst" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Max Per-Strategy Exposure (Rs)</label><input id="cfg-max-strat" type="number" class="inp num" /></div>
+              </div>
+              <button id="btn-save-risk" class="btn btn-sm">Save Risk Settings</button>
+            </div>
+
+            <!-- 8. Quantity Management -->
+            <div class="panel set-sec hidden" data-set-panel="quantity">
+              <div class="panel-hdr"><span class="panel-title">8. Quantity Sizing &amp; Cost Assumptions</span></div>
+              <div class="grid-3" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">Quantity Mode</label>
+                  <select id="cfg-qty-mode" class="sel">
+                    <option value="RISK_BASED">Automatic Risk-Based (Floor, Never Rounds Up)</option>
+                    <option value="FIXED">Fixed Lots / Shares</option>
+                  </select>
+                </div>
+                <div><label class="field-lbl">Fixed F&amp;O Lots</label><input id="cfg-fixed-lots" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Fixed Stock Shares</label><input id="cfg-fixed-shares" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Brokerage / Order (Rs)</label><input id="cfg-brokerage" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Spread (bps)</label><input id="cfg-spread-bps" type="number" class="inp num" /></div>
+                <div><label class="field-lbl">Slippage (bps)</label><input id="cfg-slippage-bps" type="number" class="inp num" /></div>
+              </div>
+              <button id="btn-save-qty" class="btn btn-sm">Save Quantity Settings</button>
+            </div>
+
+            <!-- 9. Automation -->
+            <div class="panel set-sec hidden" data-set-panel="automation">
+              <div class="panel-hdr"><span class="panel-title">9. Automation &amp; Reversal Workflow</span></div>
+              <label class="row" style="padding:6px 0;">
+                <span>Automatic Opposite-Signal Reversal (15-Step Close-First State Machine)</span>
+                <input type="checkbox" id="cfg-auto-rev" />
+              </label>
+              <label class="row" style="padding:6px 0;">
+                <span>Enforce Sahi Static-IP Gate Before Live Mode Activation</span>
+                <input type="checkbox" id="cfg-enforce-ip" checked />
+              </label>
+              <button id="btn-save-auto" class="btn btn-sm" style="margin-top:8px;">Save Automation Settings</button>
+            </div>
+
+            <!-- 10. Notifications -->
+            <div class="panel set-sec hidden" data-set-panel="notifications">
+              <div class="panel-hdr"><span class="panel-title">10. Multi-Channel Notifications</span></div>
+              <label class="row" style="padding:5px 0;"><span>In-App Toast Alerts</span><input type="checkbox" id="notif-inapp" /></label>
+              <div class="row" style="padding:5px 0;">
+                <span>Browser / PWA Push Notifications</span>
+                <button id="btn-enable-push" class="btn btn-sm btn-ghost">Enable Push</button>
+              </div>
+              <label class="row" style="padding:5px 0;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
+              <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
+              <label class="row" style="padding:5px 0;"><span>Email Alerts (via Worker Resend Secret)</span><input type="checkbox" id="notif-email" /></label>
+              <input id="notif-email-to" class="inp" placeholder="Recipient Email (e.g. you@example.com)" style="margin-bottom:8px;" />
+              <div class="flex">
+                <button id="btn-save-notif" class="btn btn-sm">Save Notification Prefs</button>
+                <button id="btn-test-notif" class="btn btn-sm btn-ghost">Send Test Alert</button>
+              </div>
+            </div>
+
+            <!-- 11. Instruments -->
+            <div class="panel set-sec hidden" data-set-panel="instruments">
+              <div class="panel-hdr"><span class="panel-title">11. Instrument Master &amp; Watchlist</span></div>
+              <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, FUT, CE/PE, HDFCBANK..." style="margin-bottom:10px;" />
+              <div id="inst-search-results" style="max-height:360px;overflow-y:auto;"></div>
+            </div>
+
+            <!-- 12. Appearance -->
+            <div class="panel set-sec hidden" data-set-panel="appearance">
+              <div class="panel-hdr"><span class="panel-title">12. Workstation Appearance</span></div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">Information Density</label>
+                  <select id="cfg-density" class="sel">
+                    <option value="compact">Compact (Institutional Default)</option>
+                    <option value="comfortable">Comfortable</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Chart Gridlines</label>
+                  <select id="cfg-chart-grid" class="sel">
+                    <option value="true">Visible</option>
+                    <option value="false">Hidden</option>
+                  </select>
+                </div>
+              </div>
+              <button id="btn-save-appearance" class="btn btn-sm">Apply Appearance</button>
+            </div>
+
+            <!-- 13. Application Preferences -->
+            <div class="panel set-sec hidden" data-set-panel="preferences">
+              <div class="panel-hdr"><span class="panel-title">13. Application Preferences &amp; Maintenance</span></div>
+              <p class="muted" style="margin-bottom:10px;">Export non-secret workstation settings or reset UI layout preferences without touching trade history.</p>
+              <div class="flex">
+                <button id="btn-export-prefs" class="btn btn-sm btn-ghost">Export Settings JSON</button>
+                <button id="btn-reset-layout" class="btn btn-sm btn-ghost">Reset Layout Preferences</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MOBILE BOTTOM NAVIGATION -->
+  <nav class="mobile-nav" aria-label="Mobile Navigation">
+    <button data-page="dashboard" class="active">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+      <span>Home</span>
+    </button>
+    <button data-page="scanner">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+      <span>Scanner</span>
+    </button>
+    <button data-page="signals">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>Signals</span>
+    </button>
+    <button data-page="trades">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+      <span>Trades</span>
+    </button>
+    <button id="btn-mobile-more">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+      <span>More</span>
+    </button>
   </nav>
+
+  <!-- EMERGENCY CONTROL PANEL MODAL -->
+  <div id="modal-emergency" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-hdr" style="background:var(--bear-soft);">
+        <strong style="color:#991B1B;">Emergency Execution Control Panel</strong>
+        <button class="btn btn-sm btn-ghost" data-close-modal="modal-emergency">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="font-size:12px;">
+          Opening this panel performs NO actions automatically. Destructive actions require explicit confirmation and broker reconciliation.
+        </p>
+        <div class="flex">
+          <button id="btn-emg-pause" class="btn btn-warn">Pause Automation</button>
+          <button id="btn-emg-resume" class="btn btn-bull">Resume Automation</button>
+          <button id="btn-emg-cancel" class="btn btn-ghost">Cancel Pending Orders</button>
+          <button id="btn-emg-exit-all" class="btn btn-bear">Exit All Positions</button>
+          <button id="btn-emg-kill-live" class="btn btn-bear">Disable Live Trading</button>
+        </div>
+        <div class="panel" style="background:var(--bg-subtle);" id="emg-status-output">
+          <div class="panel-title" style="margin-bottom:6px;">Action &amp; Broker Response Monitor</div>
+          <div class="muted" style="font-size:12px;">No emergency action requested in this session.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GENERIC DETAIL / CONFIG / HEALTH / DOCS / MORE MODAL -->
+  <div id="modal-generic" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-hdr">
+        <strong id="modal-generic-title">Details</strong>
+        <button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Close</button>
+      </div>
+      <div class="modal-body" id="modal-generic-body"></div>
+      <div class="modal-ftr" id="modal-generic-ftr"></div>
+    </div>
+  </div>
 
   <script type="module" src="./js/app.js"></script>
 </body>

@@ -1,0 +1,371 @@
+// js/analytics-engine.js
+// Institutional Trading Analytics Engine (Gross vs Net P&L, Equity Curve, Drawdown, Streaks, Breakdowns)
+// Uses ONLY actual stored trade records — zero hardcoded or fabricated metrics.
+
+function istDateKey(tsMs) {
+  return new Date((tsMs || Date.now()) + 19800000).toISOString().slice(0, 10);
+}
+
+function getNet(t) {
+  if (typeof t.netPnL === 'number' && Number.isFinite(t.netPnL)) return t.netPnL;
+  const gross = Number(t.realizedPnL) || 0;
+  const chg = Number(t.charges) || 0;
+  return Number((gross - chg).toFixed(2));
+}
+
+function getGross(t) {
+  return Number((Number(t.realizedPnL) || 0).toFixed(2));
+}
+
+function getCharges(t) {
+  return Number((Number(t.charges) || 0).toFixed(2));
+}
+
+export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
+  const sorted = [...closedTrades]
+    .filter((t) => t && t.status === 'CLOSED')
+    .sort((a, b) => (a.timestamps?.closedAt || 0) - (b.timestamps?.closedAt || 0));
+
+  const totalTrades = sorted.length;
+  let grossPnL = 0;
+  let totalCharges = 0;
+  let netPnL = 0;
+
+  let wins = 0;
+  let losses = 0;
+  let breakeven = 0;
+  let sumWins = 0;
+  let sumLosses = 0;
+  let rrSum = 0;
+  let rrCount = 0;
+
+  let curWinStreak = 0;
+  let maxConsecutiveWins = 0;
+  let curLossStreak = 0;
+  let maxConsecutiveLosses = 0;
+
+  let equity = startingCapital;
+  let peakEquity = startingCapital;
+  let maxDrawdown = 0;
+  let maxDrawdownPct = 0;
+
+  const equityCurve = [{ label: 'Start', timestamp: 0, netEquity: startingCapital, grossEquity: startingCapital }];
+  let grossEquity = startingCapital;
+
+  const dailyMap = new Map();
+  const weeklyMap = new Map();
+  const monthlyMap = new Map();
+  const byStrategy = new Map();
+  const byInstrument = new Map();
+  const byDirection = {
+    LONG: { trades: 0, wins: 0, grossPnL: 0, netPnL: 0, charges: 0 },
+    SHORT: { trades: 0, wins: 0, grossPnL: 0, netPnL: 0, charges: 0 }
+  };
+
+  const nowMs = Date.now();
+  const todayKey = istDateKey(nowMs);
+  const weekCutoff = nowMs - 7 * 86400000;
+  const monthPrefix = todayKey.slice(0, 7);
+
+  let dailyNetPnL = 0;
+  let weeklyNetPnL = 0;
+  let monthlyNetPnL = 0;
+
+  for (const t of sorted) {
+    const gross = getGross(t);
+    const chg = getCharges(t);
+    const net = getNet(t);
+    const closeTs = t.timestamps?.closedAt || t.timestamps?.updatedAt || Date.now();
+    const dKey = istDateKey(closeTs);
+
+    grossPnL += gross;
+    totalCharges += chg;
+    netPnL += net;
+
+    if (dKey === todayKey) dailyNetPnL += net;
+    if (closeTs >= weekCutoff) weeklyNetPnL += net;
+    if (dKey.startsWith(monthPrefix)) monthlyNetPnL += net;
+
+    if (net > 0) {
+      wins++;
+      sumWins += net;
+      curWinStreak++;
+      curLossStreak = 0;
+      if (curWinStreak > maxConsecutiveWins) maxConsecutiveWins = curWinStreak;
+    } else if (net < 0) {
+      losses++;
+      sumLosses += Math.abs(net);
+      curLossStreak++;
+      curWinStreak = 0;
+      if (curLossStreak > maxConsecutiveLosses) maxConsecutiveLosses = curLossStreak;
+    } else {
+      breakeven++;
+      curWinStreak = 0;
+      curLossStreak = 0;
+    }
+
+    // Realized R:R based on initial SL distance
+    const initRiskPerUnit = Math.abs((t.originalEntry || 0) - (t.initialSL || 0));
+    if (initRiskPerUnit > 0 && Number.isFinite(t.exitPrice)) {
+      const move = t.direction === 'LONG' ? (t.exitPrice - t.originalEntry) : (t.originalEntry - t.exitPrice);
+      rrSum += move / initRiskPerUnit;
+      rrCount++;
+    }
+
+    equity += net;
+    grossEquity += gross;
+    if (equity > peakEquity) peakEquity = equity;
+    const dd = peakEquity - equity;
+    const ddPct = peakEquity > 0 ? (dd / peakEquity) * 100 : 0;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+    if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+
+    equityCurve.push({
+      label: `${dKey.slice(5)} ${t.instrument}`,
+      timestamp: closeTs,
+      netEquity: Number(equity.toFixed(2)),
+      grossEquity: Number(grossEquity.toFixed(2)),
+      tradeNet: net
+    });
+
+    dailyMap.set(dKey, Number(((dailyMap.get(dKey) || 0) + net).toFixed(2)));
+    const mKey = dKey.slice(0, 7);
+    monthlyMap.set(mKey, Number(((monthlyMap.get(mKey) || 0) + net).toFixed(2)));
+
+    // ISO week bucket key
+    const dObj = new Date(closeTs + 19800000);
+    const jan1 = new Date(Date.UTC(dObj.getUTCFullYear(), 0, 1));
+    const wk = Math.ceil((((dObj - jan1) / 86400000) + jan1.getUTCDay() + 1) / 7);
+    const wKey = `${dObj.getUTCFullYear()}-W${String(wk).padStart(2, '0')}`;
+    weeklyMap.set(wKey, Number(((weeklyMap.get(wKey) || 0) + net).toFixed(2)));
+
+    const sKey = t.strategyId || 'UNKNOWN';
+    if (!byStrategy.has(sKey)) byStrategy.set(sKey, { key: sKey, trades: 0, wins: 0, grossPnL: 0, charges: 0, netPnL: 0 });
+    const sr = byStrategy.get(sKey);
+    sr.trades++;
+    if (net > 0) sr.wins++;
+    sr.grossPnL = Number((sr.grossPnL + gross).toFixed(2));
+    sr.charges = Number((sr.charges + chg).toFixed(2));
+    sr.netPnL = Number((sr.netPnL + net).toFixed(2));
+
+    const iKey = t.instrument || 'UNKNOWN';
+    if (!byInstrument.has(iKey)) byInstrument.set(iKey, { key: iKey, trades: 0, wins: 0, grossPnL: 0, charges: 0, netPnL: 0 });
+    const ir = byInstrument.get(iKey);
+    ir.trades++;
+    if (net > 0) ir.wins++;
+    ir.grossPnL = Number((ir.grossPnL + gross).toFixed(2));
+    ir.charges = Number((ir.charges + chg).toFixed(2));
+    ir.netPnL = Number((ir.netPnL + net).toFixed(2));
+
+    const dirBucket = t.direction === 'SHORT' ? byDirection.SHORT : byDirection.LONG;
+    dirBucket.trades++;
+    if (net > 0) dirBucket.wins++;
+    dirBucket.grossPnL = Number((dirBucket.grossPnL + gross).toFixed(2));
+    dirBucket.charges = Number((dirBucket.charges + chg).toFixed(2));
+    dirBucket.netPnL = Number((dirBucket.netPnL + net).toFixed(2));
+  }
+
+  const winRate = totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(2)) : 0;
+  const avgWin = wins > 0 ? Number((sumWins / wins).toFixed(2)) : 0;
+  const avgLoss = losses > 0 ? Number((sumLosses / losses).toFixed(2)) : 0;
+  const profitFactor = sumLosses > 0 ? Number((sumWins / sumLosses).toFixed(2)) : (sumWins > 0 ? Infinity : 0);
+  const avgRR = rrCount > 0 ? Number((rrSum / rrCount).toFixed(2)) : 0;
+
+  return {
+    totalTrades,
+    wins,
+    losses,
+    breakeven,
+    grossPnL: Number(grossPnL.toFixed(2)),
+    totalCharges: Number(totalCharges.toFixed(2)),
+    netPnL: Number(netPnL.toFixed(2)),
+    dailyNetPnL: Number(dailyNetPnL.toFixed(2)),
+    weeklyNetPnL: Number(weeklyNetPnL.toFixed(2)),
+    monthlyNetPnL: Number(monthlyNetPnL.toFixed(2)),
+    winRate,
+    profitFactor,
+    avgWin,
+    avgLoss,
+    avgRR,
+    maxDrawdown: Number(maxDrawdown.toFixed(2)),
+    maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+    maxConsecutiveWins,
+    maxConsecutiveLosses,
+    equityCurve,
+    dailySeries: Array.from(dailyMap.entries()).map(([date, pnl]) => ({ date, pnl })),
+    weeklySeries: Array.from(weeklyMap.entries()).map(([week, pnl]) => ({ week, pnl })),
+    monthlySeries: Array.from(monthlyMap.entries()).map(([month, pnl]) => ({ month, pnl })),
+    byStrategy: Array.from(byStrategy.values()).sort((a, b) => b.netPnL - a.netPnL),
+    byInstrument: Array.from(byInstrument.values()).sort((a, b) => b.netPnL - a.netPnL),
+    byDirection
+  };
+}
+
+export function renderEquityCanvas(canvas, equityCurve = []) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = Math.max(280, canvas.parentElement?.clientWidth || 500);
+  const h = 220;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  canvas.style.width = `${w}px`;
+  canvas.style.height = `${h}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, w, h);
+
+  if (equityCurve.length < 2) {
+    ctx.fillStyle = '#64748B';
+    ctx.font = '500 12px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Close at least 1 trade to render Equity Curve.', w / 2, h / 2);
+    return;
+  }
+
+  const padL = 62, padR = 16, padT = 16, padB = 26;
+  const pw = w - padL - padR;
+  const ph = h - padT - padB;
+  const vals = equityCurve.flatMap((p) => [p.netEquity, p.grossEquity]);
+  let minV = Math.min(...vals);
+  let maxV = Math.max(...vals);
+  if (maxV === minV) { minV -= 500; maxV += 500; }
+  const margin = (maxV - minV) * 0.1;
+  minV -= margin;
+  maxV += margin;
+
+  const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ph;
+  const xOf = (i) => padL + (i / (equityCurve.length - 1)) * pw;
+
+  ctx.strokeStyle = '#EEF1F5';
+  ctx.font = '500 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#64748B';
+  ctx.textAlign = 'right';
+  for (let r = 0; r <= 4; r++) {
+    const y = padT + (ph / 4) * r;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    const v = maxV - ((maxV - minV) / 4) * r;
+    ctx.fillText(`₹${Math.round(v).toLocaleString('en-IN')}`, padL - 6, y + 3);
+  }
+
+  // Gross dashed line
+  ctx.save();
+  ctx.strokeStyle = '#94A3B8';
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  equityCurve.forEach((p, i) => {
+    const x = xOf(i), y = yOf(p.grossEquity);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // Net solid line + light area fill
+  const lastNet = equityCurve[equityCurve.length - 1].netEquity;
+  const startNet = equityCurve[0].netEquity;
+  const strokeCol = lastNet >= startNet ? '#059669' : '#DC2626';
+  ctx.strokeStyle = strokeCol;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  equityCurve.forEach((p, i) => {
+    const x = xOf(i), y = yOf(p.netEquity);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  ctx.lineTo(xOf(equityCurve.length - 1), padT + ph);
+  ctx.lineTo(xOf(0), padT + ph);
+  ctx.closePath();
+  ctx.fillStyle = lastNet >= startNet ? 'rgba(5, 150, 105, 0.08)' : 'rgba(220, 38, 38, 0.08)';
+  ctx.fill();
+}
+
+export function renderDailyPnLCanvas(canvas, dailySeries = []) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = Math.max(280, canvas.parentElement?.clientWidth || 500);
+  const h = 220;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  canvas.style.width = `${w}px`;
+  canvas.style.height = `${h}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, w, h);
+
+  if (!dailySeries.length) {
+    ctx.fillStyle = '#64748B';
+    ctx.font = '500 12px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No closed daily P&L records yet.', w / 2, h / 2);
+    return;
+  }
+
+  const padL = 58, padR = 16, padT = 16, padB = 28;
+  const pw = w - padL - padR;
+  const ph = h - padT - padB;
+  const maxAbs = Math.max(100, ...dailySeries.map((d) => Math.abs(d.pnl)));
+  const zeroY = padT + ph / 2;
+
+  ctx.strokeStyle = '#CBD5E1';
+  ctx.beginPath();
+  ctx.moveTo(padL, zeroY);
+  ctx.lineTo(w - padR, zeroY);
+  ctx.stroke();
+
+  const barStep = pw / dailySeries.length;
+  const barW = Math.max(6, Math.min(36, barStep * 0.62));
+  ctx.font = '500 9.5px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+
+  dailySeries.forEach((d, idx) => {
+    const cx = padL + (idx + 0.5) * barStep;
+    const bh = (Math.abs(d.pnl) / maxAbs) * (ph / 2 - 8);
+    ctx.fillStyle = d.pnl >= 0 ? '#059669' : '#DC2626';
+    const y = d.pnl >= 0 ? zeroY - bh : zeroY;
+    ctx.fillRect(cx - barW / 2, y, barW, Math.max(2, bh));
+    ctx.fillStyle = '#64748B';
+    ctx.fillText(d.date.slice(5), cx, h - 8);
+  });
+}
+
+export function buildTradesCSV(trades = []) {
+  const headers = [
+    'Date (IST)', 'Trade ID', 'Instrument', 'Strategy', 'Direction',
+    'Entry', 'Exit', 'Quantity', 'Gross P&L', 'Charges', 'Net P&L', 'Exit Reason', 'Mode'
+  ];
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const fmtIST = (ts) => {
+    if (!ts) return '';
+    const d = new Date(ts + 19800000);
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const yyyy = d.getUTCFullYear();
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mi = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${dd}-${mm}-${yyyy} ${hh}:${mi}`;
+  };
+  const rows = trades.map((t) => [
+    fmtIST(t.timestamps?.closedAt || t.timestamps?.openedAt),
+    t.tradeId,
+    t.instrument,
+    t.strategyId,
+    t.direction,
+    t.originalEntry,
+    t.exitPrice ?? '',
+    t.executedQuantity,
+    getGross(t),
+    getCharges(t),
+    getNet(t),
+    t.exitReason || t.status,
+    t.executionMode || 'PAPER'
+  ].map(esc).join(','));
+
+  return '﻿' + [headers.map(esc).join(','), ...rows].join('
+');
+}

@@ -1,9 +1,11 @@
-const CACHE_NAME = 'st-pro-trader-phase4-v1';
+const CACHE_NAME = 'st-pro-workstation-v2.0.0';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/icon.svg',
+  './css/tokens.css', './css/workstation.css',
   './js/app.js', './js/market-data.js', './js/strategy-supertrend.js',
   './js/clean-levels.js', './js/trade-manager.js', './js/quantity-risk.js',
-  './js/execution-engine.js', './js/notifications.js'
+  './js/execution-engine.js', './js/notifications.js',
+  './js/chart-engine.js', './js/analytics-engine.js', './js/demo-engine.js'
 ];
 
 self.addEventListener('install', (e) => {
@@ -31,7 +33,6 @@ self.addEventListener('fetch', (e) => {
   );
 });
 
-// Background Web Push handler
 self.addEventListener('push', (event) => {
   let payload = { title: 'Supertrend Pro Alert', body: 'New trading event received.' };
   try {

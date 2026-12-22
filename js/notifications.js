@@ -1,13 +1,13 @@
 // js/notifications.js
-// Phase 4: Common Event Notification Dispatcher (In-App, Browser/PWA Push, Telegram, Email)
-// Prevents duplicate notifications via unique eventId tracking.
+// Preserved Phase 4 Common Event Notification Dispatcher + expanded event support
 
 const NOTIF_PREFS_KEY = 'st_pro_notif_prefs_v4';
 
 export const NOTIFICATION_EVENTS = Object.freeze([
   'NEW_SIGNAL', 'STRONG_SIGNAL', 'REVERSAL', 'ENTRY', 'REJECTED_ORDER',
   'T1', 'SL_TO_COST', 'T2', 'SL_TO_T1', 'T3', 'SL_HIT', 'EXIT',
-  'OPPOSITE_SIGNAL', 'BROKER_FAILURE', 'AUTOMATION_PAUSE'
+  'OPPOSITE_SIGNAL', 'BROKER_FAILURE', 'AUTOMATION_PAUSE',
+  'DAILY_LOSS_LIMIT', 'BROKER_DISCONNECTED', 'TRADE_CLOSED'
 ]);
 
 export const DEFAULT_NOTIF_PREFS = Object.freeze({
@@ -27,6 +27,7 @@ export class NotificationManager {
     this.prefs = this.loadPrefs();
     this.sentIds = new Set();
     this.history = [];
+    this.unreadCount = 0;
     this.onInApp = options.onInApp || null;
   }
 
@@ -59,6 +60,10 @@ export class NotificationManager {
     try { localStorage.setItem(NOTIF_PREFS_KEY, JSON.stringify(this.prefs)); } catch (_) {}
   }
 
+  markAllRead() {
+    this.unreadCount = 0;
+  }
+
   async requestPushPermission() {
     if (!('Notification' in window)) return { ok: false, reason: 'Browser does not support Notifications.' };
     const perm = await Notification.requestPermission();
@@ -79,13 +84,11 @@ export class NotificationManager {
 
     const record = { id: dedupKey, type, title, body, timestamp: Date.now(), channels: [] };
 
-    // 1. In-App notification
     if (this.prefs.inAppEnabled) {
       record.channels.push('IN_APP');
       if (typeof this.onInApp === 'function') this.onInApp(record);
     }
 
-    // 2. PWA / Browser Push notification via Service Worker
     if (this.prefs.pushEnabled && 'Notification' in window && Notification.permission === 'granted') {
       try {
         const reg = await navigator.serviceWorker?.getRegistration();
@@ -98,7 +101,6 @@ export class NotificationManager {
       } catch (_) {}
     }
 
-    // 3. Backend Worker dispatch (Telegram & Email — secrets remain strictly in Worker)
     if (this.workerUrl && (this.prefs.telegramEnabled || this.prefs.emailEnabled)) {
       try {
         const headers = { 'Content-Type': 'application/json' };
@@ -124,6 +126,7 @@ export class NotificationManager {
     }
 
     this.history.unshift(record);
+    this.unreadCount++;
     if (this.history.length > 100) this.history.length = 100;
     return { ok: true, record };
   }
