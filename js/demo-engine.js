@@ -1,9 +1,6 @@
-// js/demo-engine.js
+// js/demo-engine.js — v2.1.0
 // Completely Isolated Demo Simulation & Market Playback Engine
-// - Uses strictly isolated storage keys (`st_pro_demo_*`) and `disableWorkerSync: true`
-// - NEVER sends orders to Angel One, Sahi, or Cloudflare D1
-// - Feeds realistic deterministic OHLC bars through the EXACT real Supertrend, Clean Levels,
-//   Risk/Quantity, and Trade Manager engines so the user can test every workflow safely.
+// Uses strictly isolated storage keys (`st_pro_demo_*`) and `disableWorkerSync: true`.
 
 import { evaluateSupertrendStrategy } from './strategy-supertrend.js';
 import { computeDailyATR14, selectCompletedDailyBar, computeCleanLevels, buildIntradayPlaybook, buildSwingSetups, evaluateLevelConfluence } from './clean-levels.js';
@@ -47,24 +44,19 @@ function seededRand(seed) {
   };
 }
 
-/**
- * Generate deterministic multi-day 5m Indian market session bars (09:15 - 15:30 IST)
- * containing >= 230 warmup bars + 65 playback bars for realistic strategy evaluation.
- */
 export function generateScenarioBars(scenarioId, symbolOverride = null) {
   const sc = DEMO_SCENARIOS.find((x) => x.id === scenarioId) || DEMO_SCENARIOS[0];
   const symbol = symbolOverride || sc.symbol;
-  const baseMap = { NIFTY: 25650, BANKNIFTY: 57400, FINNIFTY: 26800, SENSEX: 84200, HDFCBANK: 1735, RELIANCE: 1295, ICICIBANK: 1320, INFY: 1860 };
+  const baseMap = { NIFTY: 25650, BANKNIFTY: 57400, FINNIFTY: 26800, SENSEX: 84200, INDIAVIX: 14.2, HDFCBANK: 1735, RELIANCE: 1295, ICICIBANK: 1320, INFY: 1860, TCS: 4120, SBIN: 845 };
   const basePrice = baseMap[symbol] || 1500;
   const volScale = basePrice * 0.0011;
   const rand = seededRand(scenarioId.length * 1337 + symbol.charCodeAt(0) * 97);
 
   const bars = [];
-  // 5 trading sessions ending today (Mon-Fri synthetic dates in IST)
   const totalSessions = 5;
-  const barsPerDay = 75; // 09:15 to 15:25 IST in 5m bars
+  const barsPerDay = 75;
   const nowIST = new Date(Date.now() + 19800000);
-  const startDay = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), nowIST.getUTCDate() - 6, 3, 45)); // 09:15 IST = 03:45 UTC
+  const startDay = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), nowIST.getUTCDate() - 6, 3, 45));
 
   let price = basePrice;
   let totalIdx = 0;
@@ -117,15 +109,16 @@ export class DemoTradingEngine {
     this.execEngine = new UnifiedExecutionEngine(this.tradeManager, {
       storageKey: 'st_pro_demo_exec_v2',
       defaultMode: 'DEMO',
-      signalMaxAgeMs: 0 // Allow historical playback bar timestamps in Demo
+      signalMaxAgeMs: 0
     });
     this.tradeManager.restoreAndReconcile();
     this.execEngine.restoreConfig();
 
     this.scenarioId = 'BULLISH_TREND_RUN';
     this.symbol = 'NIFTY';
+    this.strategyCfg = {};
     this.allBars = [];
-    this.cursor = 0; // Index of currently revealed bar
+    this.cursor = 0;
     this.playing = false;
     this.speed = 1;
     this.autoExecuteSignals = true;
@@ -138,8 +131,15 @@ export class DemoTradingEngine {
     this.swings = [];
     this.dailyATR = null;
     this.ohlcDate = null;
+    this.prevDayClose = null;
 
     this.loadScenario(this.scenarioId, this.symbol, false);
+  }
+
+  setStrategyConfig(cfg = {}) {
+    this.strategyCfg = { ...cfg };
+    this._evaluateCurrentSlice(false);
+    if (this.onUpdate) this.onUpdate();
   }
 
   loadScenario(scenarioId, symbolOverride = null, clearTrades = false) {
@@ -148,7 +148,6 @@ export class DemoTradingEngine {
     this.scenarioId = gen.scenario.id;
     this.symbol = gen.symbol;
     this.allBars = gen.bars;
-    // Start playback at start of final day (300 warmup bars already ready)
     this.cursor = Math.max(230, this.allBars.length - 65);
     if (clearTrades) this.resetDemo(this.execEngine.riskCfg.availableCapital, false);
     this._evaluateCurrentSlice(false);
@@ -162,6 +161,14 @@ export class DemoTradingEngine {
   getCurrentLTP() {
     const vis = this.getVisibleBars();
     return vis.length ? vis[vis.length - 1].close : null;
+  }
+
+  getQuoteSnapshot() {
+    const ltp = this.getCurrentLTP();
+    const prev = this.prevDayClose ?? this.allBars[0]?.open ?? ltp;
+    const change = (Number.isFinite(ltp) && Number.isFinite(prev)) ? Number((ltp - prev).toFixed(2)) : null;
+    const changePct = (Number.isFinite(change) && prev > 0) ? Number(((change / prev) * 100).toFixed(2)) : null;
+    return { ltp, prevClose: prev, change, changePct, updatedAt: Date.now(), source: 'DEMO SIMULATION' };
   }
 
   setCapital(amount) {
@@ -218,30 +225,31 @@ export class DemoTradingEngine {
     const completed = selectCompletedDailyBar(daily, vis[vis.length - 1].time);
     if (completed?.prevBar) {
       this.ohlcDate = completed.ohlcDate;
+      this.prevDayClose = completed.prevBar.close;
       this.dailyATR = computeDailyATR14(daily, ltp);
       this.cleanLevels = computeCleanLevels(completed.prevBar, completed.todayOpen, { levelDecimals: inst.levelDecimals ?? 0 });
       this.playbook = buildIntradayPlaybook(this.cleanLevels.levels, ltp, this.dailyATR, inst.precision ?? 2);
       this.swings = buildSwingSetups(this.cleanLevels.levels, ltp, this.dailyATR, inst.precision ?? 2);
     }
 
-    const stRes = evaluateSupertrendStrategy(inst, vis, htf);
+    const stRes = evaluateSupertrendStrategy(inst, vis, htf, this.strategyCfg);
     if (this.cleanLevels) {
       stRes.signals.forEach((s) => { s.levelConfluence = evaluateLevelConfluence(s, this.cleanLevels.levels, this.dailyATR); });
     }
     this.lastResult = stRes;
 
-    // Update open demo trades with latest bar High/Low/Close progression
+    // Update open demo trades using accurate option/stock mark price and persist `lastMarkedPrice`
     const bar = vis[vis.length - 1];
     for (const t of this.tradeManager.getOpenTrades()) {
       if (t.instrument === inst.symbol || t.underlying === inst.symbol) {
         const refPrice = t.underlying === inst.symbol && t.instrument !== inst.symbol
           ? Math.max(5, Number((t.originalEntry + ((t.underlyingDirection === 'LONG' ? 1 : -1) * (bar.close - (t.underlyingEntryRef || bar.open)) * 0.5)).toFixed(2)))
           : bar.close;
+        t.lastMarkedPrice = refPrice;
         this.execEngine.evaluatePriceTick(t.tradeId, refPrice);
       }
     }
 
-    // Auto-execute new confirmed signal appearing on the newly revealed bar
     if (allowExecution && this.autoExecuteSignals && !this.execEngine.automationPaused) {
       const latestBarIndex = vis.length - 1;
       const freshSigs = stRes.signals.filter((s) => s.barIndex === latestBarIndex);
@@ -259,6 +267,7 @@ export class DemoTradingEngine {
         const res = await this.execEngine.processConfirmedSignal(sig, inst, optQuote, sig.timestamp);
         if (res.ok && res.trade) {
           res.trade.underlyingEntryRef = sig.entry;
+          res.trade.lastMarkedPrice = res.trade.originalEntry;
           this.tradeManager.persist();
         }
       }

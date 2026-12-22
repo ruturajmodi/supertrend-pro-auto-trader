@@ -1,15 +1,13 @@
-// js/market-data.js
+// js/market-data.js — v2.1.0
 // Unified Instrument Master & Market Data Adapters (Yahoo via Worker + Angel One via Worker + CSV)
 
 export const INSTRUMENT_MASTER = [
-  // Indices
   { symbol: 'NIFTY', yahoo: '^NSEI', angelToken: '99926000', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', angelToken: '99926009', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', angelToken: '99926037', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'SENSEX', yahoo: '^BSESN', angelToken: '99919000', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'THU (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'INDIAVIX', yahoo: '^INDIAVIX', angelToken: '99926017', name: 'India VIX', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 1, strikeStep: 1, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: [], status: 'ACTIVE' },
 
-  // NSE Cash / F&O Stocks
   { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', angelToken: '2885', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'HDFCBANK', yahoo: 'HDFCBANK.NS', angelToken: '1333', name: 'HDFC Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 650, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'ICICIBANK', yahoo: 'ICICIBANK.NS', angelToken: '4963', name: 'ICICI Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 700, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
@@ -19,20 +17,14 @@ export const INSTRUMENT_MASTER = [
   { symbol: 'AXISBANK', yahoo: 'AXISBANK.NS', angelToken: '5900', name: 'Axis Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 625, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'LT', yahoo: 'LT.NS', angelToken: '11483', name: 'Larsen & Toubro', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 150, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
 
-  // Index Futures
   { symbol: 'NIFTY29DEC26FUT', underlying: 'NIFTY', name: 'NIFTY DEC FUT', category: 'INDEX_FUT', type: 'FUTIDX', exchange: 'NFO', expiry: '2026-12-29', lotSize: 65, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'BANKNIFTY29DEC26FUT', underlying: 'BANKNIFTY', name: 'BANKNIFTY DEC FUT', category: 'INDEX_FUT', type: 'FUTIDX', exchange: 'NFO', expiry: '2026-12-29', lotSize: 30, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
-
-  // Stock Futures
   { symbol: 'RELIANCE29DEC26FUT', underlying: 'RELIANCE', name: 'RELIANCE DEC FUT', category: 'STOCK_FUT', type: 'FUTSTK', exchange: 'NFO', expiry: '2026-12-29', lotSize: 500, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'HDFCBANK29DEC26FUT', underlying: 'HDFCBANK', name: 'HDFCBANK DEC FUT', category: 'STOCK_FUT', type: 'FUTSTK', exchange: 'NFO', expiry: '2026-12-29', lotSize: 650, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
 
-  // Index Options
   { symbol: 'NIFTY29DEC2625800CE', underlying: 'NIFTY', name: 'NIFTY 25800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'CE', lotSize: 65, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'NIFTY29DEC2625800PE', underlying: 'NIFTY', name: 'NIFTY 25800 PE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'PE', lotSize: 65, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'BANKNIFTY29DEC2657800CE', underlying: 'BANKNIFTY', name: 'BANKNIFTY 57800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 57800, optionType: 'CE', lotSize: 30, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
-
-  // Stock Options
   { symbol: 'HDFCBANK29DEC261740CE', underlying: 'HDFCBANK', name: 'HDFCBANK 1740 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1740, optionType: 'CE', lotSize: 650, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'RELIANCE29DEC261300CE', underlying: 'RELIANCE', name: 'RELIANCE 1300 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1300, optionType: 'CE', lotSize: 500, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' }
 ];
@@ -102,10 +94,6 @@ export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', r
   };
 }
 
-/**
- * Fetch candles from Angel One SmartAPI via Cloudflare Worker proxy (when configured).
- * Falls back cleanly to Yahoo via Worker only when explicitly requested by caller.
- */
 export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '') {
   const cleanUrl = workerUrl.replace(/\/+$/, '');
   const headers = {};

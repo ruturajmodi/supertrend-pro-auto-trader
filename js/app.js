@@ -1,10 +1,10 @@
-// js/app.js — Institutional Workstation Controller (v2.0.0)
-// Integrates all preserved engines (Supertrend Pro V2, Clean Levels v6.10, Quantity/Risk,
-// Central Trade Manager, Unified Execution Engine + 15-Step Reversal, Notifications, Worker)
-// with the redesigned 10-page desktop-first + Android responsive trading workstation.
+// js/app.js — Institutional Workstation Controller (v2.1.0)
+// Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
+// Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
+// Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
 
 import { NotificationManager } from './notifications.js';
-import { DEFAULT_STRATEGY_CONFIG, evaluateSupertrendStrategy } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
 import {
   computeDailyATR14,
   selectCompletedDailyBar,
@@ -43,10 +43,22 @@ function loadJSON(key, fallback) {
 
 const uiPrefs = {
   sidebarCollapsed: false,
+  theme: 'light', // 'light' | 'dark' | 'midnight'
   density: 'compact',
+  animations: true,
   chartGrid: true,
+  chartType: 'candles',
+  chartHeight: 440,
+  chartOverlays: {
+    supertrend: true, ema8: true, ema13: false, ema21: true, ema50: false,
+    ema200: true, vwap: true, bb: false, rsi: false,
+    cleanLevels: true, signals: true, trades: true, volume: true
+  },
   dataAdapter: 'YAHOO_WORKER',
-  pollSeconds: 0,
+  autoPollEnabled: false,
+  pollSeconds: 15,
+  autoExecuteSignals: false,
+  autoMonitorTrades: true,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
 };
@@ -55,7 +67,8 @@ let strategyCfgOverrides = loadJSON(STRAT_CFG_KEY, {});
 
 const state = {
   activePage: 'dashboard',
-  workspaceMode: 'PAPER', // 'DEMO' | 'PAPER' | 'LIVE' (LIVE only when execEngine.executionMode === 'LIVE')
+  activeSignalSubtab: 'confirmed',
+  workspaceMode: 'PAPER',
   workerUrl: localStorage.getItem('st_worker_url') || '',
   workerApiKey: localStorage.getItem('st_worker_api_key') || '',
   watchlist: loadJSON('st_watchlist', ['NIFTY', 'BANKNIFTY', 'HDFCBANK', 'RELIANCE']),
@@ -63,8 +76,7 @@ const state = {
   activeTimeframe: '5m',
   engines: loadJSON('st_engines', { supertrend: true, cleanLevelsIntraday: true, cleanLevelsSwing: true }),
 
-  // Real market-data caches (never fabricated outside Demo Mode)
-  marketQuotes: new Map(), // symbol -> { ltp, change, changePct, volume, updatedAt, source }
+  marketQuotes: new Map(), // symbol -> { ltp, prevClose, change, changePct, volume, updatedAt, source, tickDir }
   scannerRows: new Map(),  // symbol -> evaluated snapshot
   barsBySymbol: new Map(), // symbol -> { bars5m, bars15m, bars60m, bars1d, fetchedAt, source }
 
@@ -77,13 +89,13 @@ const state = {
   ltp: null,
   dataSource: 'AWAITING DATA',
   lastEvalTime: null,
+  loadingSymbol: null,
 
   rejectedSignalIds: new Set(),
-  signalView: 'table',
+  signalView: window.innerWidth <= 960 ? 'cards' : 'table',
   scanFilter: 'ALL',
   scanSort: { key: 'symbol', asc: true },
 
-  // Verified connection statuses (NEVER green until verified by real endpoint)
   conn: {
     worker: { state: 'disconnected', detail: 'Not checked', health: null },
     angel: { state: 'disconnected', detail: 'Not verified' },
@@ -92,25 +104,26 @@ const state = {
 };
 
 // ---------- Core Engines ----------
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 function showToast(rec) {
   const bar = document.getElementById('toast-bar');
   if (!bar) return;
-  const cls = rec.type === 'SL_HIT' || rec.type === 'REJECTED_ORDER' || rec.type === 'DAILY_LOSS_LIMIT'
+  const cls = rec.type === 'SL_HIT' || rec.type === 'REJECTED_ORDER' || rec.type === 'DAILY_LOSS_LIMIT' || rec.type === 'BROKER_FAILURE'
     ? 't-bear' : (rec.type === 'T1' || rec.type === 'T2' || rec.type === 'T3' || rec.type === 'ENTRY' ? 't-bull' : 't-warn');
   const el = document.createElement('div');
   el.className = `toast ${cls}`;
   el.innerHTML = `<strong>${escapeHtml(rec.title)}</strong><div style="opacity:0.86;margin-top:2px;">${escapeHtml(rec.body)}</div>`;
   bar.prepend(el);
-  setTimeout(() => el.remove(), 4800);
+  setTimeout(() => el.remove(), 4600);
 }
 
 const notifMgr = new NotificationManager({
   workerUrl: state.workerUrl,
   apiSecret: state.workerApiKey,
-  onInApp: (rec) => {
-    showToast(rec);
-    renderNotifBadge();
-  }
+  onInApp: (rec) => { showToast(rec); renderNotifBadge(); }
 });
 
 const tradeManager = new CentralTradeManager({
@@ -128,22 +141,16 @@ const execEngine = new UnifiedExecutionEngine(tradeManager, {
 execEngine.restoreConfig();
 
 const demoEngine = new DemoTradingEngine();
+demoEngine.setStrategyConfig(strategyCfgOverrides);
 
-// Main Chart instance
 const mainChart = new WorkstationChart(
   document.getElementById('main-chart-canvas'),
   document.getElementById('chart-legend')
 );
-mainChart.setOverlay('grid', uiPrefs.chartGrid !== false);
 
-// Active context helpers (cleanly separates Demo sandbox from Paper/Live)
 function isDemoActive() { return state.workspaceMode === 'DEMO'; }
 function activeTM() { return isDemoActive() ? demoEngine.tradeManager : tradeManager; }
 function activeExec() { return isDemoActive() ? demoEngine.execEngine : execEngine; }
-
-function escapeHtml(str) {
-  return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
 
 function fmtINR(val, signed = false) {
   if (!Number.isFinite(val)) return '--';
@@ -157,10 +164,11 @@ function fmtISTDateTime(ts) {
   const d = new Date(ts + 19800000);
   const dd = String(d.getUTCDate()).padStart(2, '0');
   const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const yy = d.getUTCFullYear();
+  const yy = String(d.getUTCFullYear()).slice(-2);
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mi = String(d.getUTCMinutes()).padStart(2, '0');
-  return `${dd}-${mm}-${yy} ${hh}:${mi}`;
+  const ss = String(d.getUTCSeconds()).padStart(2, '0');
+  return `${dd}-${mm}-${yy} ${hh}:${mi}:${ss}`;
 }
 
 function fmtISTTime(ts) {
@@ -169,28 +177,93 @@ function fmtISTTime(ts) {
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
 }
 
+function fmtRelativeAge(ts, refNow = Date.now()) {
+  if (!Number.isFinite(ts)) return '--';
+  const sec = Math.max(0, Math.floor((refNow - ts) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ${min % 60}m ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function getTradeMarkPrice(t) {
+  if (isDemoActive()) {
+    if (Number.isFinite(t.lastMarkedPrice)) return t.lastMarkedPrice;
+    if (t.instrument === demoEngine.symbol) return demoEngine.getCurrentLTP() ?? t.originalEntry;
+    return t.originalEntry;
+  }
+  const q = state.marketQuotes.get(t.instrument)?.ltp;
+  if (Number.isFinite(q)) return q;
+  if (Number.isFinite(t.lastMarkedPrice)) return t.lastMarkedPrice;
+  return t.originalEntry;
+}
+
+// ---------- Global Theme, Appearance & Preferences Propagation ----------
 function saveUIPrefs() {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(uiPrefs)); } catch (_) {}
 }
 
 function applyUIPrefs() {
+  const theme = ['light', 'dark', 'midnight'].includes(uiPrefs.theme) ? uiPrefs.theme : 'light';
+  document.documentElement.setAttribute('data-theme', theme);
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', theme === 'light' ? '#FFFFFF' : theme === 'dark' ? '#111827' : '#0C1220');
+
   document.body.classList.toggle('sidebar-collapsed', Boolean(uiPrefs.sidebarCollapsed));
   document.body.classList.toggle('density-comfortable', uiPrefs.density === 'comfortable');
+  document.body.classList.toggle('reduce-motion', uiPrefs.animations === false);
+
+  const stage = document.getElementById('chart-stage');
+  if (stage && Number.isFinite(uiPrefs.chartHeight)) {
+    stage.style.height = `${Math.max(280, Math.min(760, uiPrefs.chartHeight))}px`;
+  }
+
+  mainChart.setChartType(uiPrefs.chartType || 'candles');
   mainChart.setOverlay('grid', uiPrefs.chartGrid !== false);
+  Object.entries(uiPrefs.chartOverlays || {}).forEach(([k, v]) => {
+    mainChart.overlays[k] = Boolean(v);
+    document.querySelector(`[data-ov="${k}"]`)?.classList.toggle('on', Boolean(v));
+  });
+  const ctSel = document.getElementById('chart-type-select');
+  if (ctSel) ctSel.value = uiPrefs.chartType || 'candles';
+
+  // Sync theme icon
+  const tBtn = document.getElementById('btn-theme-cycle');
+  if (tBtn) {
+    tBtn.title = `Theme: ${theme.toUpperCase()} (Click to cycle Light / Dark / Midnight)`;
+    tBtn.innerHTML = theme === 'light'
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
+  }
+  mainChart.render();
+  if (state.activePage === 'analytics') renderAnalytics();
 }
 applyUIPrefs();
 
-// ---------- IST Clock & Real Indian Market Session Status ----------
+function cycleTheme() {
+  const order = ['light', 'dark', 'midnight'];
+  uiPrefs.theme = order[(order.indexOf(uiPrefs.theme) + 1) % order.length];
+  saveUIPrefs();
+  applyUIPrefs();
+  syncSettingsInputs();
+  showToast({ type: 'NEW_SIGNAL', title: 'Theme Switched', body: `Active theme: ${uiPrefs.theme.toUpperCase()}` });
+}
+document.getElementById('btn-theme-cycle')?.addEventListener('click', cycleTheme);
+
+// ---------- IST Clock & Market Session Status ----------
 function updateMarketClock() {
-  const now = new Date();
-  const ist = new Date(now.getTime() + 19800000);
+  const ist = new Date(Date.now() + 19800000);
   const hh = String(ist.getUTCHours()).padStart(2, '0');
   const mi = String(ist.getUTCMinutes()).padStart(2, '0');
   const ss = String(ist.getUTCSeconds()).padStart(2, '0');
   const clockEl = document.getElementById('hdr-ist-clock');
   if (clockEl) clockEl.textContent = `${hh}:${mi}:${ss} IST`;
+  const mobClock = document.getElementById('mob-ist-clock');
+  if (mobClock) mobClock.textContent = `${hh}:${mi} IST`;
 
-  const dow = ist.getUTCDay(); // 0=Sun, 6=Sat
+  const dow = ist.getUTCDay();
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   const mEl = document.getElementById('hdr-market-status');
   if (!mEl) return;
@@ -202,7 +275,7 @@ function updateMarketClock() {
     mEl.textContent = 'PRE-OPEN';
     mEl.className = 'badge b-warn';
   } else if (mins >= 555 && mins <= 930) {
-    mEl.textContent = 'NSE LIVE';
+    mEl.innerHTML = '<span class="pulse-dot"></span> NSE LIVE';
     mEl.className = 'badge b-bull';
   } else if (mins > 930 && mins <= 960) {
     mEl.textContent = 'POST-CLOSE';
@@ -228,16 +301,15 @@ function navigateTo(page) {
     b.classList.toggle('active', b.dataset.page === page);
   });
   renderCurrentPage();
+  if (page === 'dashboard') setTimeout(() => mainChart.render(), 40);
 }
 
 document.querySelectorAll('[data-page]').forEach((btn) => {
   btn.addEventListener('click', () => navigateTo(btn.dataset.page));
 });
-
 document.querySelectorAll('[data-jump]').forEach((btn) => {
   btn.addEventListener('click', () => navigateTo(btn.dataset.jump));
 });
-
 document.getElementById('btn-sidebar-toggle')?.addEventListener('click', () => {
   uiPrefs.sidebarCollapsed = !uiPrefs.sidebarCollapsed;
   saveUIPrefs();
@@ -270,7 +342,6 @@ bindModalCloseButtons();
   });
 });
 
-// Keyboard shortcuts (Desktop workstation)
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (e.key === 'Escape') {
@@ -289,7 +360,7 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// ---------- Connection Status Verification (Zero Fake Green Indicators) ----------
+// ---------- Verified Connection Statuses ----------
 const CONN_LABELS = {
   connected: 'Connected',
   disconnected: 'Disconnected',
@@ -300,16 +371,21 @@ const CONN_LABELS = {
 };
 
 function renderTopbarStatuses() {
-  const setPill = (id, name, stObj) => {
+  const setPill = (id, name, stObj, short = false) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.className = `status-pill st-${stObj.state}` + (id === 'pill-worker' ? ' hide-md' : '');
     el.title = `${name}: ${stObj.detail}`;
-    el.innerHTML = `<span class="status-dot"></span><span>${name}: ${CONN_LABELS[stObj.state] || stObj.state}</span>`;
+    el.innerHTML = short
+      ? `<span class="status-dot"></span><span>${name}</span>`
+      : `<span class="status-dot"></span><span>${name}: ${CONN_LABELS[stObj.state] || stObj.state}</span>`;
   };
   setPill('pill-angel', 'Angel One', state.conn.angel);
   setPill('pill-sahi', 'Sahi', state.conn.sahi);
   setPill('pill-worker', 'Worker', state.conn.worker);
+  setPill('mob-pill-angel', 'Angel', state.conn.angel, true);
+  setPill('mob-pill-sahi', 'Sahi', state.conn.sahi, true);
+  setPill('mob-pill-worker', 'Worker', state.conn.worker, true);
 
   const modeBadge = document.getElementById('hdr-mode-badge');
   const mode = state.workspaceMode;
@@ -318,20 +394,19 @@ function renderTopbarStatuses() {
 
   const autoBadge = document.getElementById('hdr-auto-badge');
   const paused = activeExec().automationPaused;
-  autoBadge.textContent = paused ? 'AUTO PAUSED' : 'AUTO ON';
+  autoBadge.innerHTML = paused ? 'AUTO PAUSED' : '<span class="pulse-dot"></span> AUTO ON';
   autoBadge.className = `badge ${paused ? 'b-warn' : 'b-bull'}`;
 
-  // Global Demo / Live prominent safety banner
   const banner = document.getElementById('global-mode-banner');
   if (mode === 'DEMO') {
     banner.className = 'mode-banner mode-banner-demo';
-    banner.innerHTML = `<span><strong>DEMO SIMULATION MODE ACTIVE</strong> — Isolated sandbox data (${demoEngine.symbol}). Zero orders or calls reach Angel One, Sahi, or D1.</span>
-      <button class="btn btn-sm btn-ghost" id="btn-banner-exit-demo">Return to Paper Mode</button>`;
+    banner.innerHTML = `<span><strong>DEMO SIMULATION MODE</strong> — Isolated sandbox (${demoEngine.symbol}). Zero orders reach Angel One, Sahi, or D1.</span>
+      <button class="btn btn-sm btn-ghost" id="btn-banner-exit-demo">Return to Paper</button>`;
     document.getElementById('btn-banner-exit-demo').onclick = () => switchWorkspaceMode('PAPER');
   } else if (mode === 'LIVE') {
     banner.className = 'mode-banner mode-banner-live';
-    banner.innerHTML = `<span><strong>LIVE BROKER MODE ACTIVE (SAHI)</strong> — Real-money execution enabled via Worker + Verified Static-IP Gateway.</span>
-      <button class="btn btn-sm btn-bear" id="btn-banner-kill-live">Disable Live Immediately</button>`;
+    banner.innerHTML = `<span><strong>LIVE BROKER MODE (SAHI)</strong> — Real-money execution via Worker + Verified Static-IP Gateway.</span>
+      <button class="btn btn-sm btn-bear" id="btn-banner-kill-live">Disable Live</button>`;
     document.getElementById('btn-banner-kill-live').onclick = () => { execEngine.disableLiveMode(); switchWorkspaceMode('PAPER'); };
   } else {
     banner.className = 'mode-banner hidden';
@@ -432,23 +507,141 @@ async function verifySahiStatus() {
   }
 }
 
-document.getElementById('pill-angel')?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('angel'); });
-document.getElementById('pill-sahi')?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('sahi'); });
-document.getElementById('pill-worker')?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('worker'); });
+['pill-angel', 'mob-pill-angel'].forEach((id) => document.getElementById(id)?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('angel'); }));
+['pill-sahi', 'mob-pill-sahi'].forEach((id) => document.getElementById(id)?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('sahi'); }));
+['pill-worker', 'mob-pill-worker'].forEach((id) => document.getElementById(id)?.addEventListener('click', () => { navigateTo('settings'); selectSettingsSection('worker'); }));
+
+// ---------- Unified Symbol Switching (Fixes Stale Watchlist / Clean Levels Bug) ----------
+async function selectActiveSymbol(symbol, { autoFetch = true } = {}) {
+  if (!symbol) return;
+  state.activeSymbol = symbol;
+
+  if (isDemoActive()) {
+    if (demoEngine.symbol !== symbol) {
+      demoEngine.loadScenario(demoEngine.scenarioId, symbol, false);
+    }
+    renderAll();
+    syncMainChart(true);
+    return;
+  }
+
+  // Immediately hydrate from cached evaluation OR clear stale previous-symbol levels!
+  const snap = state.scannerRows.get(symbol);
+  if (snap) {
+    state.ltp = snap.ltp;
+    state.ohlcDate = snap.ohlcDate || null;
+    state.dailyATR = snap.dailyATR || null;
+    state.cleanLevels = snap.cleanLevels || null;
+    state.playbook = snap.playbook || null;
+    state.swings = snap.swings || [];
+    state.lastResult = snap.stRes || null;
+    state.dataSource = snap.source || state.dataSource;
+    state.lastEvalTime = snap.updatedAt || null;
+  } else {
+    // NEVER display the previous symbol's Clean Levels or Signals!
+    state.ltp = state.marketQuotes.get(symbol)?.ltp ?? null;
+    state.ohlcDate = null;
+    state.dailyATR = null;
+    state.cleanLevels = null;
+    state.playbook = null;
+    state.swings = [];
+    state.lastResult = null;
+    state.lastEvalTime = null;
+  }
+
+  renderAll();
+  syncMainChart(true);
+
+  if (autoFetch && state.workerUrl && !state.barsBySymbol.has(symbol)) {
+    const inst = getInstrumentBySymbol(symbol);
+    if (inst && (inst.yahoo || inst.angelToken)) {
+      state.loadingSymbol = symbol;
+      renderDashboard();
+      try {
+        await fetchInstrumentData(symbol, true);
+      } catch (_) {}
+      state.loadingSymbol = null;
+      renderAll();
+      syncMainChart(true);
+    }
+  }
+}
+
+// ---------- Global Reactive Change Propagation ----------
+function getActiveStrategyConfig() {
+  return { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfgOverrides };
+}
+
+function reEvaluateAllCachedSymbols() {
+  const cfg = getActiveStrategyConfig();
+  demoEngine.setStrategyConfig(cfg);
+  for (const [sym, cache] of state.barsBySymbol.entries()) {
+    const inst = getInstrumentBySymbol(sym);
+    if (!inst || !cache.bars5m?.length) continue;
+    runUnifiedEvaluation(inst, cache.bars5m, cache.bars60m || resampleToHTF(cache.bars5m, 60), cache.bars1d || resampleToDaily(cache.bars5m), cache.ltp, cache.source);
+  }
+  renderAll();
+}
+
+function syncAutomationControlsUI() {
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+
+  setChk('chk-live-autopoll', uiPrefs.autoPollEnabled);
+  setVal('sel-autopoll-sec', uiPrefs.pollSeconds);
+  setChk('chk-live-autoexec', uiPrefs.autoExecuteSignals);
+  setChk('chk-live-automoni', uiPrefs.autoMonitorTrades);
+
+  setChk('cfg-auto-poll', uiPrefs.autoPollEnabled);
+  setVal('cfg-poll-sec', uiPrefs.pollSeconds);
+  setChk('cfg-auto-exec', uiPrefs.autoExecuteSignals);
+  setChk('cfg-auto-moni', uiPrefs.autoMonitorTrades);
+  setChk('cfg-auto-rev', execEngine.autoReversalEnabled);
+  setChk('cfg-enforce-ip', uiPrefs.enforceStaticIpGate);
+
+  const ind = document.getElementById('auto-live-indicator');
+  const stTxt = document.getElementById('auto-poll-status');
+  const pBtn = document.getElementById('btn-quick-pause-auto');
+  const paused = activeExec().automationPaused;
+
+  if (pBtn) pBtn.textContent = paused ? 'Resume Auto' : 'Pause Auto';
+  if (ind && stTxt) {
+    if (paused) {
+      ind.className = 'badge b-warn';
+      ind.textContent = 'AUTO PAUSED';
+      stTxt.textContent = 'Paused by user';
+    } else if (isDemoActive()) {
+      ind.className = demoEngine.playing ? 'badge b-bull' : 'badge b-accent';
+      ind.innerHTML = demoEngine.playing ? '<span class="pulse-dot"></span> DEMO LIVE' : 'DEMO READY';
+      stTxt.textContent = `Demo ${demoEngine.speed}x · Bar ${demoEngine.cursor}/${demoEngine.allBars.length}`;
+    } else if (uiPrefs.autoPollEnabled && state.workerUrl) {
+      ind.className = 'badge b-bull';
+      ind.innerHTML = '<span class="pulse-dot"></span> LIVE AUTO';
+      stTxt.textContent = `Polling ${state.activeSymbol} every ${uiPrefs.pollSeconds}s` + (uiPrefs.autoExecuteSignals ? ' · Auto-Exec ON' : '');
+    } else {
+      ind.className = 'badge b-neutral';
+      ind.textContent = 'MANUAL';
+      stTxt.textContent = state.workerUrl ? 'Toggle Live Auto-Poll to automate' : 'Set Worker URL or use Demo';
+    }
+  }
+}
 
 // ---------- Mode Switching ----------
 function switchWorkspaceMode(targetMode) {
   if (targetMode === 'DEMO') {
     state.workspaceMode = 'DEMO';
     state.activeSymbol = demoEngine.symbol;
+    configurePolling();
     renderAll();
+    syncMainChart(true);
     return true;
   }
   if (targetMode === 'PAPER') {
     demoEngine.pause();
     execEngine.disableLiveMode();
     state.workspaceMode = 'PAPER';
-    renderAll();
+    configurePolling();
+    selectActiveSymbol(state.activeSymbol, { autoFetch: false });
     return true;
   }
   if (targetMode === 'LIVE') {
@@ -456,30 +649,30 @@ function switchWorkspaceMode(targetMode) {
       alert('Configure and verify your Cloudflare Worker URL first.');
       return false;
     }
-    const ok = confirm('LIVE TRADING ACTIVATION WARNING:\n\nReal orders will be submitted to Sahi via your Cloudflare Worker & registered Static-IP Execution Gateway.\nConfirm you have verified broker authentication, risk limits, and static IP registration.');
+    const ok = confirm(
+      'LIVE TRADING ACTIVATION WARNING:\n\n' +
+      'Real orders will be submitted to Sahi via your Cloudflare Worker & registered Static-IP Execution Gateway.\n' +
+      'Confirm you have verified broker authentication, risk limits, and static IP registration.'
+    );
     if (!ok) return false;
     const res = execEngine.enableLiveMode(true, {
       requireStaticIp: uiPrefs.enforceStaticIpGate,
       sahiStaticIpVerified: state.conn.sahi.staticIpVerified
     });
     if (!res.ok) {
-      alert(`Live Mode Blocked:
-${res.reason}`);
+      alert(`Live Mode Blocked:\n${res.reason}`);
       return false;
     }
     demoEngine.pause();
     state.workspaceMode = 'LIVE';
+    configurePolling();
     renderAll();
     return true;
   }
   return false;
 }
 
-// ---------- Market Data Evaluation ----------
-function getActiveStrategyConfig() {
-  return { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfgOverrides };
-}
-
+// ---------- Market Data Evaluation & Real-Market Auto-Execution ----------
 function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabel = state.dataSource) {
   const cmp = ltp ?? ltfBars[ltfBars.length - 1]?.close ?? null;
   let cleanLevels = null, playbook = null, swings = [], dailyATR = null, ohlcDate = null;
@@ -499,27 +692,25 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
     stRes.signals.forEach((s) => { s.levelConfluence = evaluateLevelConfluence(s, cleanLevels.levels, dailyATR); });
   }
 
-  // Update scanner snapshot for this symbol
-  const prevC = dailyBars?.[dailyBars.length - 2]?.close ?? ltfBars[0]?.open ?? cmp;
+  const prevQuote = state.marketQuotes.get(inst.symbol);
+  const tickDir = (Number.isFinite(cmp) && Number.isFinite(prevQuote?.ltp))
+    ? (cmp > prevQuote.ltp ? 'up' : cmp < prevQuote.ltp ? 'dn' : null)
+    : null;
+
+  const prevC = completed?.prevBar?.close ?? dailyBars?.[dailyBars.length - 2]?.close ?? ltfBars[0]?.open ?? cmp;
   const chg = (Number.isFinite(cmp) && Number.isFinite(prevC)) ? Number((cmp - prevC).toFixed(2)) : null;
   const chgPct = (Number.isFinite(chg) && prevC > 0) ? Number(((chg / prevC) * 100).toFixed(2)) : null;
   const lastVol = ltfBars[ltfBars.length - 1]?.volume ?? 0;
 
   state.marketQuotes.set(inst.symbol, {
-    ltp: cmp, change: chg, changePct: chgPct, volume: lastVol, updatedAt: Date.now(), source: sourceLabel
+    ltp: cmp, prevClose: prevC, change: chg, changePct: chgPct, volume: lastVol,
+    updatedAt: Date.now(), source: sourceLabel, tickDir
   });
   state.scannerRows.set(inst.symbol, {
-    symbol: inst.symbol,
-    ltp: cmp,
-    changePct: chgPct,
-    volume: lastVol,
-    latest: stRes.latest,
-    signals: stRes.signals,
-    cleanLevels,
-    playbook,
-    swings,
-    updatedAt: Date.now(),
-    source: sourceLabel
+    symbol: inst.symbol, ltp: cmp, changePct: chgPct, volume: lastVol,
+    latest: stRes.latest, signals: stRes.signals, stRes,
+    cleanLevels, playbook, swings, dailyATR, ohlcDate,
+    updatedAt: Date.now(), source: sourceLabel
   });
 
   if (inst.symbol === state.activeSymbol) {
@@ -536,7 +727,7 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
   return { stRes, cleanLevels, playbook, swings };
 }
 
-async function fetchInstrumentData(symbol, silent = false) {
+async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false) {
   if (isDemoActive()) {
     demoEngine.loadScenario(demoEngine.scenarioId, symbol, false);
     renderAll();
@@ -558,9 +749,7 @@ async function fetchInstrumentData(symbol, silent = false) {
       ltf = await fetchAngelOHLC(state.workerUrl, inst, 'FIVE_MINUTE', state.workerApiKey);
       htf = { bars: resampleToHTF(ltf.bars, 60) };
       daily = { bars: resampleToDaily(ltf.bars) };
-    } catch (_) {
-      ltf = null;
-    }
+    } catch (_) { ltf = null; }
   }
   if (!ltf) {
     if (!inst.yahoo) throw new Error(`No Yahoo symbol mapping for ${symbol}`);
@@ -580,28 +769,54 @@ async function fetchInstrumentData(symbol, silent = false) {
     bars15m: resampleToHTF(ltf.bars, 15),
     bars60m: htf.bars,
     bars1d: daily.bars,
+    ltp: ltf.ltp,
     fetchedAt: Date.now(),
     source: ltf.source
   });
 
-  runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source);
+  const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source);
 
-  // Also tick any open trades on this symbol
-  if (Number.isFinite(ltf.ltp)) {
+  // Auto-Monitor open trades on live tick (T1->Cost, T2->T1, T3/SL exit)
+  if (uiPrefs.autoMonitorTrades && Number.isFinite(ltf.ltp)) {
     for (const t of tradeManager.getOpenTrades()) {
-      if (t.instrument === symbol) execEngine.evaluatePriceTick(t.tradeId, ltf.ltp);
+      if (t.instrument === symbol) {
+        t.lastMarkedPrice = ltf.ltp;
+        execEngine.evaluatePriceTick(t.tradeId, ltf.ltp);
+      }
+    }
+  }
+
+  // Real-Market Auto-Execution (only when user explicitly enables Auto-Execute & not paused)
+  if (fromAutoPoll && uiPrefs.autoExecuteSignals && !execEngine.automationPaused && state.engines.supertrend) {
+    const sigs = evalOut.stRes?.signals || [];
+    const latestSig = sigs[sigs.length - 1];
+    if (latestSig && latestSig.confirmed && (Date.now() - latestSig.timestamp) <= execEngine.signalMaxAgeMs) {
+      if (inst.category !== 'INDEX') {
+        const res = await execEngine.processConfirmedSignal(latestSig, inst, null, Date.now());
+        if (res.ok) {
+          showToast({ type: 'ENTRY', title: `Auto-Executed (${execEngine.executionMode})`, body: `${inst.symbol} ${latestSig.direction} @ ${latestSig.entry}` });
+        }
+      } else {
+        notifMgr.notify({
+          eventId: `AUTO_IDX_${latestSig.id}`,
+          type: 'NEW_SIGNAL',
+          title: `Confirmed Index Signal: ${inst.symbol} ${latestSig.optionBias}`,
+          body: `Strike ${latestSig.refStrike}${latestSig.optionBias} ready — confirm option premium in Live Signals to execute.`
+        });
+      }
     }
   }
 }
 
-// ---------- Chart Data Helper ----------
+// ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
 function syncMainChart(resetView = false) {
   let sym = state.activeSymbol;
   let bars = [];
   let series = null;
   let cleanLevels = [];
   let signals = [];
-  let trades = activeTM().trades;
+  const trades = activeTM().trades;
+  const cfg = getActiveStrategyConfig();
 
   if (isDemoActive()) {
     sym = demoEngine.symbol;
@@ -610,9 +825,11 @@ function syncMainChart(resetView = false) {
       : state.activeTimeframe === '15m' ? resampleToHTF(vis, 15)
       : state.activeTimeframe === '60m' ? resampleToHTF(vis, 60)
       : resampleToDaily(vis);
-    series = state.activeTimeframe === '5m' ? demoEngine.lastResult?.series : null;
+    series = state.activeTimeframe === '5m'
+      ? demoEngine.lastResult?.series
+      : computeChartIndicators(bars, cfg);
     cleanLevels = demoEngine.cleanLevels?.levels || [];
-    signals = state.activeTimeframe === '5m' ? (demoEngine.lastResult?.signals || []) : [];
+    signals = demoEngine.lastResult?.signals || [];
   } else {
     const cache = state.barsBySymbol.get(sym);
     if (cache) {
@@ -621,9 +838,11 @@ function syncMainChart(resetView = false) {
         : state.activeTimeframe === '60m' ? cache.bars60m
         : cache.bars1d;
     }
-    series = state.activeTimeframe === '5m' ? state.lastResult?.series : null;
+    series = state.activeTimeframe === '5m'
+      ? (state.lastResult?.series || computeChartIndicators(bars, cfg))
+      : computeChartIndicators(bars, cfg);
     cleanLevels = state.cleanLevels?.levels || [];
-    signals = state.activeTimeframe === '5m' ? (state.lastResult?.signals || []) : [];
+    signals = state.lastResult?.signals || [];
   }
 
   const inst = getInstrumentBySymbol(sym);
@@ -640,8 +859,228 @@ function syncMainChart(resetView = false) {
   });
 }
 
+// ---------- Global Live Ticker Strip ----------
+function renderLiveTicker() {
+  const strip = document.getElementById('live-ticker-strip');
+  if (!strip) return;
+  const symbols = Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, ...state.watchlist]));
+  strip.innerHTML = symbols.map((sym) => {
+    const q = (isDemoActive() && sym === demoEngine.symbol)
+      ? demoEngine.getQuoteSnapshot()
+      : state.marketQuotes.get(sym);
+    const chgCls = (q?.change ?? 0) >= 0 ? 'bull' : 'bear';
+    const flashCls = q?.tickDir === 'up' ? 'tick-up' : q?.tickDir === 'dn' ? 'tick-dn' : '';
+    const activeCls = sym === state.activeSymbol ? 'active' : '';
+    return `
+      <button class="ticker-item ${activeCls} ${flashCls}" data-ticker-sym="${sym}">
+        <strong>${sym}</strong>
+        <span class="num" style="font-weight:700;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</span>
+        ${q?.changePct != null ? `<span class="num ${chgCls}" style="font-size:10.5px;">${q.changePct >= 0 ? '+' : ''}${q.changePct}%</span>` : '<span class="muted" style="font-size:10px;">--</span>'}
+      </button>`;
+  }).join('');
+
+  strip.querySelectorAll('[data-ticker-sym]').forEach((b) => {
+    b.onclick = () => selectActiveSymbol(b.dataset.tickerSym, { autoFetch: true });
+  });
+}
+
+// ---------- Clean Levels Live Market Stage & R/S Analyzer ----------
+function renderCleanLevelsPanel() {
+  const clData = isDemoActive() ? demoEngine.cleanLevels : state.cleanLevels;
+  const ohlcDate = isDemoActive() ? demoEngine.ohlcDate : state.ohlcDate;
+  const dailyATR = isDemoActive() ? demoEngine.dailyATR : state.dailyATR;
+  const quote = isDemoActive()
+    ? demoEngine.getQuoteSnapshot()
+    : state.marketQuotes.get(state.activeSymbol);
+  const cmp = quote?.ltp ?? (isDemoActive() ? demoEngine.getCurrentLTP() : (state.ltp ?? state.lastResult?.latest?.close ?? null));
+
+  const stageBox = document.getElementById('cl-live-stage');
+  const clBox = document.getElementById('cl-ladder-body');
+
+  if (state.loadingSymbol === state.activeSymbol) {
+    stageBox.innerHTML = `<div class="cl-live-box"><span class="spinner"></span> Fetching live Clean Levels for <strong>${state.activeSymbol}</strong>...</div>`;
+    clBox.innerHTML = '';
+    return;
+  }
+
+  if (!clData?.levels?.length) {
+    document.getElementById('cl-ohlc-meta').textContent = `${state.activeSymbol} · Awaiting`;
+    stageBox.innerHTML = `<div class="cl-live-box muted" style="font-size:11.5px;"><strong>${state.activeSymbol}</strong>: Fetch OHLC, import CSV, or switch to Demo Mode to compute 6 locked Resistance &amp; Support levels.</div>`;
+    clBox.innerHTML = '';
+    return;
+  }
+
+  document.getElementById('cl-ohlc-meta').textContent = `${state.activeSymbol} · ${ohlcDate || 'Prev'} · ATR14 ${dailyATR ? dailyATR.toFixed(1) : '--'}`;
+
+  const lvls = clData.levels; // Strictly High (L6) -> Low (L1)
+  const hi = lvls[0].price;
+  const lo = lvls[lvls.length - 1].price;
+  const resLevels = lvls.filter((l) => Number.isFinite(cmp) ? l.price >= cmp : false).sort((a, b) => a.price - b.price);
+  const supLevels = lvls.filter((l) => Number.isFinite(cmp) ? l.price < cmp : true).sort((a, b) => b.price - a.price);
+  const nearestR = resLevels[0] || null;
+  const nearestS = supLevels[0] || null;
+
+  // Determine exact live market stage
+  const zoneTol = (dailyATR || (cmp || hi) * 0.01) * 0.07;
+  let stageLabel = 'AWAITING LIVE TICK';
+  let stageBadge = 'b-neutral';
+  let stageHint = '';
+
+  if (Number.isFinite(cmp)) {
+    const distR = nearestR ? nearestR.price - cmp : Infinity;
+    const distS = nearestS ? cmp - nearestS.price : Infinity;
+    if (cmp > hi + zoneTol * 0.4) {
+      stageLabel = `BREAKOUT ABOVE ${lvls[0].id} (ALL RES CLEARED)`;
+      stageBadge = 'b-bull';
+      stageHint = `+${(cmp - hi).toFixed(1)} pts above highest level`;
+    } else if (cmp < lo - zoneTol * 0.4) {
+      stageLabel = `BREAKDOWN BELOW ${lvls[lvls.length - 1].id} (ALL SUP BROKEN)`;
+      stageBadge = 'b-bear';
+      stageHint = `-${(lo - cmp).toFixed(1)} pts below lowest level`;
+    } else if (distR <= zoneTol) {
+      stageLabel = `AT RESISTANCE ZONE (R1 · ${nearestR.id})`;
+      stageBadge = 'b-bear';
+      stageHint = `${distR.toFixed(1)} pts to ${nearestR.price} — watch rejection or breakout`;
+    } else if (distS <= zoneTol) {
+      stageLabel = `AT SUPPORT ZONE (S1 · ${nearestS.id})`;
+      stageBadge = 'b-bull';
+      stageHint = `${distS.toFixed(1)} pts above ${nearestS.price} — watch bounce or breakdown`;
+    } else if (distR < distS) {
+      stageLabel = `APPROACHING RESISTANCE (R1 · ${nearestR.id})`;
+      stageBadge = 'b-warn';
+      stageHint = `${distR.toFixed(1)} pts below R1 · ${distS.toFixed(1)} pts above S1`;
+    } else {
+      stageLabel = `MID-RANGE / SUPPORT BIAS (S1 · ${nearestS.id})`;
+      stageBadge = 'b-accent';
+      stageHint = `${distS.toFixed(1)} pts above S1 · ${distR.toFixed(1)} pts to R1`;
+    }
+  }
+
+  const pctPos = Number.isFinite(cmp) && hi > lo ? Math.max(0, Math.min(100, ((cmp - lo) / (hi - lo)) * 100)) : 50;
+  const chgCls = (quote?.change ?? 0) >= 0 ? 'bull' : 'bear';
+  const flashCls = quote?.tickDir === 'up' ? 'tick-up' : quote?.tickDir === 'dn' ? 'tick-dn' : '';
+
+  stageBox.innerHTML = `
+    <div class="cl-live-box ${flashCls}">
+      <div class="row">
+        <div>
+          <span class="muted" style="font-size:10.5px;font-weight:700;">LIVE TICKER · ${state.activeSymbol}</span>
+          <div class="num" style="font-size:16px;font-weight:800;">
+            ${Number.isFinite(cmp) ? cmp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}
+            ${quote?.change != null ? `<span class="${chgCls}" style="font-size:11.5px;margin-left:4px;">${quote.change >= 0 ? '+' : ''}${quote.change} (${quote.changePct >= 0 ? '+' : ''}${quote.changePct}%)</span>` : ''}
+          </div>
+        </div>
+        <span class="num muted" style="font-size:10px;">${quote?.updatedAt ? fmtISTTime(quote.updatedAt) + ' IST' : '--'}</span>
+      </div>
+      <div style="margin-top:6px;">
+        <span class="badge ${stageBadge}">${stageLabel}</span>
+        ${stageHint ? `<div class="muted" style="font-size:11px;margin-top:3px;">${stageHint}</div>` : ''}
+      </div>
+      <div class="cl-stage-bar" title="Live price position from L1 Support (${lo}) to L6 Resistance (${hi})">
+        <div class="cl-stage-marker" style="left:${pctPos.toFixed(1)}%;"></div>
+      </div>
+      <div class="row muted num" style="font-size:10px;"><span>S Low: ${lo}</span><span>Pos: ${pctPos.toFixed(0)}%</span><span>R High: ${hi}</span></div>
+    </div>`;
+
+  // Map R1/R2/R3... above CMP and S1/S2/S3... below CMP with live pointer row inserted in place
+  const rIndexMap = new Map(resLevels.map((l, idx) => [l.id, `R${idx + 1}`]));
+  const sIndexMap = new Map(supLevels.map((l, idx) => [l.id, `S${idx + 1}`]));
+
+  let insertedPointer = false;
+  const rowsHtml = [];
+  for (const l of lvls) {
+    const isRes = Number.isFinite(cmp) ? l.price >= cmp : false;
+    if (!insertedPointer && Number.isFinite(cmp) && !isRes) {
+      insertedPointer = true;
+      rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span class="num">${cmp.toFixed(2)}</span></div>`);
+    }
+    const rsTag = isRes ? rIndexMap.get(l.id) : sIndexMap.get(l.id);
+    const diffPts = Number.isFinite(cmp) ? (l.price - cmp) : null;
+    const diffPct = (Number.isFinite(diffPts) && cmp > 0) ? (diffPts / cmp) * 100 : null;
+    const inZone = Number.isFinite(cmp) && Math.abs(l.price - cmp) <= zoneTol;
+    rowsHtml.push(`
+      <div class="cl-row ${inZone ? 'in-zone' : ''}">
+        <div>
+          <span class="badge ${isRes ? 'b-bear' : 'b-bull'}">${rsTag} · ${isRes ? 'RES' : 'SUP'}</span>
+          <strong class="num" style="margin-left:4px;">${l.price}</strong>
+          <span class="num muted" style="font-size:10px;">(${l.low}–${l.high})</span>
+        </div>
+        <div style="text-align:right;">
+          <div class="num ${isRes ? 'bear' : 'bull'}" style="font-size:10.5px;font-weight:700;">${diffPts != null ? `${diffPts >= 0 ? '+' : ''}${diffPts.toFixed(1)} (${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(2)}%)` : '--'}</div>
+          <div class="muted" style="font-size:10px;max-width:135px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.tag)}">${escapeHtml(l.tag)}</div>
+        </div>
+      </div>`);
+  }
+  if (!insertedPointer && Number.isFinite(cmp)) {
+    rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span class="num">${cmp.toFixed(2)}</span></div>`);
+  }
+  clBox.innerHTML = rowsHtml.join('');
+}
+
+// ---------- Current Scenario Verdict for Live Signals (Take or Skip?) ----------
+function evaluateSignalScenario(sig) {
+  const tm = activeTM();
+  const ex = activeExec();
+  const openOnSym = tm.getOpenTrades().find((t) => t.instrument === sig.instrument || t.underlying === sig.instrument);
+  if (openOnSym) {
+    return { label: 'IN TRADE', cls: 'b-accent', detail: `Active ${openOnSym.direction} @ ${openOnSym.originalEntry}` };
+  }
+  if (state.rejectedSignalIds.has(sig.id)) {
+    return { label: 'REJECTED', cls: 'b-neutral', detail: 'Dismissed by trader' };
+  }
+  if (ex.automationPaused) {
+    return { label: 'PAUSED', cls: 'b-warn', detail: 'Automation paused' };
+  }
+
+  const refNow = isDemoActive() ? (demoEngine.getVisibleBars().slice(-1)[0]?.time || Date.now()) : Date.now();
+  const ageMs = refNow - sig.timestamp;
+  const maxAge = isDemoActive() ? 20 * 60 * 1000 : (ex.signalMaxAgeMs || 5 * 60 * 1000);
+
+  const cmp = (isDemoActive() && sig.instrument === demoEngine.symbol)
+    ? demoEngine.getCurrentLTP()
+    : (state.marketQuotes.get(sig.instrument)?.ltp ?? state.ltp);
+
+  if (Number.isFinite(cmp)) {
+    const isLong = sig.direction === 'LONG';
+    const slBroken = isLong ? cmp <= sig.sl : cmp >= sig.sl;
+    if (slBroken) {
+      return { label: 'SKIP · SL HIT', cls: 'b-bear', detail: `LTP ${cmp} breached SL ${sig.sl}` };
+    }
+    const t1Hit = isLong ? cmp >= sig.t1 : cmp <= sig.t1;
+    if (t1Hit) {
+      return { label: 'SKIP · T1 DONE', cls: 'b-neutral', detail: `Price already reached T1 (${sig.t1})` };
+    }
+    const distToT1 = Math.abs(sig.t1 - sig.entry);
+    const moved = isLong ? (cmp - sig.entry) : (sig.entry - cmp);
+    if (distToT1 > 0 && moved > distToT1 * 0.55) {
+      return { label: 'LATE · CHASED', cls: 'b-warn', detail: `Moved ${((moved / distToT1) * 100).toFixed(0)}% to T1 — poor R:R` };
+    }
+  }
+
+  if (ageMs > maxAge) {
+    return { label: 'SKIP · EXPIRED', cls: 'b-neutral', detail: `Given ${fmtRelativeAge(sig.timestamp, refNow)}` };
+  }
+
+  const conf = sig.levelConfluence?.alignment || '';
+  if (conf.startsWith('CAUTION_NEAR')) {
+    return { label: 'CAUTION · S/R', cls: 'b-warn', detail: conf.replace(/_/g, ' ') };
+  }
+  return { label: 'TAKE NOW', cls: 'b-bull', detail: 'Fresh confirmed setup · clear room to T1' };
+}
+
 // ---------- PAGE 1: DASHBOARD ----------
+function populateSymbolDropdown() {
+  const symSel = document.getElementById('chart-sym-select');
+  if (!symSel) return;
+  const qFilter = (document.getElementById('chart-sym-search')?.value || '').trim().toUpperCase();
+  const filteredInsts = INSTRUMENT_MASTER.filter((i) => !qFilter || i.symbol.includes(qFilter) || i.name.toUpperCase().includes(qFilter));
+  symSel.innerHTML = filteredInsts.map((i) => `<option value="${i.symbol}" ${i.symbol === state.activeSymbol ? 'selected' : ''}>${i.symbol} (${i.category})</option>`).join('');
+}
+
 function renderDashboard() {
+  renderLiveTicker();
+  syncAutomationControlsUI();
+
   const tm = activeTM();
   const ex = activeExec();
   const openTrades = tm.getOpenTrades();
@@ -650,10 +1089,7 @@ function renderDashboard() {
   const todayIST = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
   const todayClosed = closedTrades.filter((t) => new Date((t.timestamps?.closedAt || 0) + 19800000).toISOString().slice(0, 10) === todayIST);
   const realisedToday = todayClosed.reduce((s, t) => s + (t.netPnL ?? t.realizedPnL ?? 0), 0);
-  const unrealised = openTrades.reduce((s, t) => {
-    const q = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
-    return s + tm.calcUnrealizedPnL(t, q);
-  }, 0);
+  const unrealised = openTrades.reduce((s, t) => s + tm.calcUnrealizedPnL(t, getTradeMarkPrice(t)), 0);
   const todayNet = realisedToday + unrealised;
   const winsToday = todayClosed.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) > 0).length;
   const lossesToday = todayClosed.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) < 0).length;
@@ -662,13 +1098,12 @@ function renderDashboard() {
   const remRiskBudget = Math.max(0, maxDailyLoss - dailyLossUsed);
 
   document.getElementById('dash-feed-meta').textContent =
-    `Mode: ${state.workspaceMode} · Feed: ${isDemoActive() ? 'DEMO SIMULATION' : state.dataSource} · Store: ${tm.persistenceSource}` +
+    `Mode: ${state.workspaceMode} · Active: ${state.activeSymbol} (${state.activeTimeframe}) · Feed: ${isDemoActive() ? 'DEMO SIMULATION' : state.dataSource} · Store: ${tm.persistenceSource}` +
     (state.lastEvalTime ? ` · Updated ${fmtISTTime(state.lastEvalTime)} IST` : '');
 
-  // 10 Real KPI Cards
   const kpis = [
     { lbl: 'Available Capital', val: fmtINR(ex.riskCfg.availableCapital), sub: `Margin ${fmtINR(ex.riskCfg.availableMargin)}` },
-    { lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: `After charges` },
+    { lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: 'After charges' },
     { lbl: 'Realised P&L', val: fmtINR(realisedToday, true), cls: realisedToday >= 0 ? 'bull' : 'bear', sub: `${todayClosed.length} closed today` },
     { lbl: 'Unrealised P&L', val: fmtINR(unrealised, true), cls: unrealised >= 0 ? 'bull' : 'bear', sub: `${openTrades.length} open now` },
     { lbl: 'Total Trades Today', val: `${ex.dailyStats.tradesToday} / ${ex.riskCfg.maxDailyTrades}`, sub: `Limit: ${ex.riskCfg.maxDailyTrades}/day` },
@@ -686,87 +1121,58 @@ function renderDashboard() {
       <div class="kpi-sub">${k.sub}</div>
     </div>`).join('');
 
-  // Market Overview Strip (NIFTY 50, BANKNIFTY, FINNIFTY, India VIX, SENSEX)
   document.getElementById('dash-market-overview').innerHTML = MARKET_OVERVIEW_SYMBOLS.map((sym) => {
     const inst = getInstrumentBySymbol(sym);
     const q = isDemoActive() && sym === demoEngine.symbol
-      ? { ltp: demoEngine.getCurrentLTP(), change: null, changePct: null, updatedAt: Date.now() }
+      ? demoEngine.getQuoteSnapshot()
       : state.marketQuotes.get(sym);
     const scan = state.scannerRows.get(sym);
     const dir = scan?.latest?.supertrendDir || (q?.change > 0 ? 'BULLISH' : q?.change < 0 ? 'BEARISH' : 'AWAITING');
     const col = (q?.change ?? 0) >= 0 ? 'bull' : 'bear';
+    const flash = q?.tickDir === 'up' ? 'tick-up' : q?.tickDir === 'dn' ? 'tick-dn' : '';
     return `
-      <div class="mkt-tile ${sym === state.activeSymbol ? 'active' : ''}" data-mkt-sym="${sym}">
+      <div class="mkt-tile ${sym === state.activeSymbol ? 'active' : ''} ${flash}" data-mkt-sym="${sym}">
         <div class="row">
           <strong style="font-size:12px;">${inst?.name || sym}</strong>
           <span class="badge ${dir === 'BULLISH' ? 'b-bull' : dir === 'BEARISH' ? 'b-bear' : 'b-neutral'}" style="font-size:9.5px;">${dir}</span>
         </div>
         <div class="num" style="font-size:15px;font-weight:800;margin-top:3px;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</div>
         <div class="row" style="font-size:10.5px;margin-top:2px;">
-          <span class="num ${q?.change != null ? col : 'muted'}">${q?.change != null ? `${q.change >= 0 ? '+' : ''}${q.change} (${q.changePct >= 0 ? '+' : ''}${q.changePct}%)` : 'Awaiting Data'}</span>
+          <span class="num ${q?.change != null ? col : 'muted'}">${q?.change != null ? `${q.change >= 0 ? '+' : ''}${q.change} (${q.changePct >= 0 ? '+' : ''}${q.changePct}%)` : 'Tap to Fetch'}</span>
           <span class="num muted">${q?.updatedAt ? fmtISTTime(q.updatedAt) : '--'}</span>
         </div>
       </div>`;
   }).join('');
 
   document.querySelectorAll('[data-mkt-sym]').forEach((el) => {
-    el.addEventListener('click', () => {
-      state.activeSymbol = el.dataset.mktSym;
-      renderAll();
-    });
+    el.onclick = () => selectActiveSymbol(el.dataset.mktSym, { autoFetch: true });
   });
 
-  // Symbol selector
-  const symSel = document.getElementById('chart-sym-select');
-  const qFilter = (document.getElementById('chart-sym-search')?.value || '').trim().toUpperCase();
-  const filteredInsts = INSTRUMENT_MASTER.filter((i) => !qFilter || i.symbol.includes(qFilter) || i.name.toUpperCase().includes(qFilter));
-  symSel.innerHTML = filteredInsts.map((i) => `<option value="${i.symbol}" ${i.symbol === state.activeSymbol ? 'selected' : ''}>${i.symbol} (${i.category})</option>`).join('');
+  populateSymbolDropdown();
 
-  // Watchlist chips
   const wlBox = document.getElementById('watchlist-chips');
   wlBox.innerHTML = state.watchlist.map((sym) => `
     <button class="btn btn-sm ${sym === state.activeSymbol ? '' : 'btn-ghost'}" data-wl-pick="${sym}">${sym}</button>
   `).join('');
   wlBox.querySelectorAll('[data-wl-pick]').forEach((b) => {
-    b.onclick = () => { state.activeSymbol = b.dataset.wlPick; renderAll(); };
+    b.onclick = () => selectActiveSymbol(b.dataset.wlPick, { autoFetch: true });
   });
 
-  // Clean Levels Ladder
-  const clData = isDemoActive() ? demoEngine.cleanLevels : state.cleanLevels;
-  const ohlcDate = isDemoActive() ? demoEngine.ohlcDate : state.ohlcDate;
-  const dailyATR = isDemoActive() ? demoEngine.dailyATR : state.dailyATR;
-  const cmp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.ltp ?? state.lastResult?.latest?.close ?? 0);
+  renderCleanLevelsPanel();
 
-  const clBox = document.getElementById('cl-ladder-body');
-  if (!clData?.levels?.length) {
-    clBox.innerHTML = '<div class="muted" style="font-size:12px;">Fetch OHLC, import CSV, or switch to Demo Mode to compute 6 locked Clean Levels.</div>';
-    document.getElementById('cl-ohlc-meta').textContent = '--';
-  } else {
-    document.getElementById('cl-ohlc-meta').textContent = `${ohlcDate || 'Prev'} · ATR14 ${dailyATR ? dailyATR.toFixed(1) : '--'}`;
-    clBox.innerHTML = clData.levels.map((l) => `
-      <div class="row" style="padding:5px 0;border-bottom:1px solid var(--border-subtle);font-size:11.5px;">
-        <div>
-          <span class="badge ${l.price >= cmp ? 'b-bear' : 'b-bull'}">${l.id}</span>
-          <strong class="num" style="margin-left:5px;">${l.price}</strong>
-          <span class="num muted" style="font-size:10.5px;">(${l.low}–${l.high})</span>
-        </div>
-        <span class="muted" style="font-size:10.5px;max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.tag)}">${escapeHtml(l.tag)}</span>
-      </div>`).join('');
-  }
-
-  // Rejection / latest bar diagnostics
   const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
   const rejEl = document.getElementById('dash-rejection');
   if (stRes?.latest) {
     const L = stRes.latest;
-    rejEl.innerHTML = `Latest Bar (${fmtISTDateTime(L.time)} IST) — Supertrend: <strong class="${L.supertrendDir === 'BULLISH' ? 'bull' : 'bear'}">${L.supertrendDir}</strong> · HTF 60m: <strong>${L.htfState}</strong> · ADX: <span class="num">${Number.isFinite(L.adx) ? L.adx.toFixed(1) : '--'}</span> · Long Gate: <strong>${L.rejectionL}</strong> (${L.scoreL}/${L.maxScore}) · Short Gate: <strong>${L.rejectionS}</strong> (${L.scoreS}/${L.maxScore})`;
+    rejEl.innerHTML = `Latest Bar (${fmtISTDateTime(L.time)} IST) — ST: <strong class="${L.supertrendDir === 'BULLISH' ? 'bull' : 'bear'}">${L.supertrendDir}</strong> · EMA8/13: <span class="num">${Number.isFinite(L.ema8) ? L.ema8.toFixed(1) : '--'}/${Number.isFinite(L.ema13) ? L.ema13.toFixed(1) : '--'}</span> · RSI: <span class="num">${Number.isFinite(L.rsi) ? L.rsi.toFixed(1) : '--'}</span> · HTF 60m: <strong>${L.htfState}</strong> · ADX: <span class="num">${Number.isFinite(L.adx) ? L.adx.toFixed(1) : '--'}</span> · L-Gate: <strong>${L.rejectionL}</strong> (${L.scoreL}/${L.maxScore}) · S-Gate: <strong>${L.rejectionS}</strong> (${L.scoreS}/${L.maxScore})`;
   } else {
-    rejEl.textContent = 'No evaluated bar yet. Click Fetch & Evaluate or Import CSV.';
+    rejEl.textContent = `No evaluated bars for ${state.activeSymbol}. Click Fetch & Evaluate, Import CSV, or switch to Demo Mode.`;
   }
 
-  // 3 Independent Strategy Overview Panels
   const pb = isDemoActive() ? demoEngine.playbook : state.playbook;
   const sw = isDemoActive() ? demoEngine.swings : state.swings;
+  const clData = isDemoActive() ? demoEngine.cleanLevels : state.cleanLevels;
+  const ohlcDate = isDemoActive() ? demoEngine.ohlcDate : state.ohlcDate;
   const latestSig = stRes?.signals?.[stRes.signals.length - 1] || null;
   const dataHealth = isDemoActive() ? 'SIMULATED (DEMO)' : (state.barsBySymbol.has(state.activeSymbol) ? state.dataSource : 'AWAITING');
   const stratCards = [
@@ -814,33 +1220,34 @@ function renderDashboard() {
       </div>
     </div>`).join('');
 
-  // Latest Confirmed Signals (top 5)
   const sigs = state.engines.supertrend ? (stRes?.signals || []).slice(-5).reverse() : [];
   const dSigBody = document.getElementById('dash-latest-signals');
   if (!sigs.length) {
     dSigBody.innerHTML = '<tr><td colspan="6" class="muted">No confirmed signals in current dataset.</td></tr>';
   } else {
-    dSigBody.innerHTML = sigs.map((s) => `
-      <tr>
-        <td class="num">${fmtISTTime(s.timestamp)}</td>
-        <td><strong>${s.instrument}</strong></td>
-        <td><span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.tier} ${s.optionBias}</span></td>
-        <td class="num">${s.quality.label}</td>
-        <td class="num">${s.entry} / ${s.sl}</td>
-        <td><button class="btn btn-sm" data-quick-exec="${s.id}">Exec</button></td>
-      </tr>`).join('');
+    dSigBody.innerHTML = sigs.map((s) => {
+      const sc = evaluateSignalScenario(s);
+      return `
+        <tr>
+          <td class="num">${fmtISTTime(s.timestamp)}</td>
+          <td><strong>${s.instrument}</strong></td>
+          <td><span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.tier} ${s.optionBias}</span></td>
+          <td><span class="badge ${sc.cls}" title="${escapeHtml(sc.detail)}">${sc.label}</span></td>
+          <td class="num">${s.entry} / ${s.sl}</td>
+          <td><button class="btn btn-sm" data-quick-exec="${s.id}">Exec</button></td>
+        </tr>`;
+    }).join('');
     dSigBody.querySelectorAll('[data-quick-exec]').forEach((b) => {
       b.onclick = () => executeSignalPrompt(sigs.find((x) => x.id === b.dataset.quickExec));
     });
   }
 
-  // Active Positions (compact)
   const dPosBody = document.getElementById('dash-active-positions');
   if (!openTrades.length) {
     dPosBody.innerHTML = '<tr><td colspan="6" class="muted">No active positions.</td></tr>';
   } else {
     dPosBody.innerHTML = openTrades.map((t) => {
-      const ltp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
+      const ltp = getTradeMarkPrice(t);
       const upnl = tm.calcUnrealizedPnL(t, ltp);
       return `
         <tr>
@@ -872,8 +1279,7 @@ function renderScanner() {
     const above = lvls.filter((l) => Number.isFinite(ltp) && l.price >= ltp).sort((a, b) => a.price - b.price);
     const below = lvls.filter((l) => Number.isFinite(ltp) && l.price < ltp).sort((a, b) => b.price - a.price);
     return {
-      inst,
-      ltp,
+      inst, ltp,
       changePct: snap?.changePct ?? mq?.changePct ?? null,
       volume: snap?.volume ?? mq?.volume ?? null,
       stDir: snap?.latest?.supertrendDir || '--',
@@ -947,12 +1353,8 @@ function renderScanner() {
 
   tbody.querySelectorAll('[data-scan-chart]').forEach((b) => {
     b.onclick = async () => {
-      state.activeSymbol = b.dataset.scanChart;
       navigateTo('dashboard');
-      if (!state.barsBySymbol.has(state.activeSymbol) && !isDemoActive() && state.workerUrl) {
-        await fetchInstrumentData(state.activeSymbol, true).catch(() => {});
-        renderAll();
-      }
+      await selectActiveSymbol(b.dataset.scanChart, { autoFetch: true });
     };
   });
   tbody.querySelectorAll('[data-scan-wl]').forEach((b) => {
@@ -982,7 +1384,8 @@ function showInstrumentDetailModal(symbol) {
     </div>
     ${snap?.latest ? `<div class="panel" style="background:var(--bg-subtle);font-size:12px;">
       <strong>Latest Evaluation (${fmtISTDateTime(snap.updatedAt)} IST)</strong><br/>
-      LTP: <span class="num">${snap.ltp}</span> · Supertrend: <strong>${snap.latest.supertrendDir}</strong> · HTF: <strong>${snap.latest.htfState}</strong> · ADX: <span class="num">${snap.latest.adx?.toFixed(1) ?? '--'}</span><br/>
+      LTP: <span class="num">${snap.ltp}</span> · ST: <strong>${snap.latest.supertrendDir}</strong> · EMA8/13: <span class="num">${snap.latest.ema8?.toFixed(1) ?? '--'}/${snap.latest.ema13?.toFixed(1) ?? '--'}</span> · RSI: <span class="num">${snap.latest.rsi?.toFixed(1) ?? '--'}</span><br/>
+      HTF: <strong>${snap.latest.htfState}</strong> · ADX: <span class="num">${snap.latest.adx?.toFixed(1) ?? '--'}</span><br/>
       Long Gate: ${snap.latest.rejectionL} (${snap.latest.scoreL}/${snap.latest.maxScore})<br/>
       Short Gate: ${snap.latest.rejectionS} (${snap.latest.scoreS}/${snap.latest.maxScore})
     </div>` : '<div class="muted">Run Market Scanner or Fetch &amp; Evaluate to inspect live technicals.</div>'}
@@ -1005,18 +1408,18 @@ async function runBatchedScan(symbols) {
   const stEl = document.getElementById('scanner-status-txt');
   let done = 0;
   for (const sym of eligible) {
-    stEl.textContent = `Scanning ${sym} (${done + 1}/${eligible.length})...`;
+    if (stEl) stEl.textContent = `Scanning ${sym} (${done + 1}/${eligible.length})...`;
     try { await fetchInstrumentData(sym, true); } catch (_) {}
     done++;
-    renderScanner();
-    // Gentle 250ms throttle to avoid excessive API rate pressure
+    renderLiveTicker();
+    if (state.activePage === 'scanner') renderScanner();
     await new Promise((r) => setTimeout(r, 250));
   }
-  stEl.textContent = `Scanned ${done} instruments at ${fmtISTTime(Date.now())} IST`;
-  renderDashboard();
+  if (stEl) stEl.textContent = `Scanned ${done} instruments at ${fmtISTTime(Date.now())} IST`;
+  renderAll();
 }
 
-// ---------- PAGE 3: LIVE SIGNALS ----------
+// ---------- PAGE 3: LIVE SIGNALS (FIT-TO-SCREEN + SCENARIO VERDICT) ----------
 function computeSuggestedQtyPreview(sig) {
   const inst = getInstrumentBySymbol(sig.instrument) || { symbol: sig.instrument, category: sig.category || 'STOCK', lotSize: 1 };
   const ex = activeExec();
@@ -1026,9 +1429,7 @@ function computeSuggestedQtyPreview(sig) {
   const res = calculateTradeQuantity({
     instrument: inst, entryPrice: sig.entry, slPrice: sig.sl, strategyId: sig.strategyId, riskCfg: ex.riskCfg
   });
-  return res.ok
-    ? { text: `${res.quantity} qty (${res.mode})`, ok: true }
-    : { text: `Blocked: ${res.reason}`, ok: false };
+  return res.ok ? { text: `${res.quantity} qty (${res.mode})`, ok: true } : { text: `Blocked: ${res.reason}`, ok: false };
 }
 
 async function executeSignalPrompt(sig) {
@@ -1038,8 +1439,7 @@ async function executeSignalPrompt(sig) {
   let optQuote = null;
   if (inst.category === 'INDEX') {
     const defaultPrem = isDemoActive() ? Math.max(40, Number((sig.riskDistance * 1.8).toFixed(2))) : 180;
-    const premStr = prompt(`Index ${inst.symbol} executes via ${sig.refStrike} ${sig.optionBias} option.
-Enter actual option contract premium (Rs):`, String(defaultPrem));
+    const premStr = prompt(`Index ${inst.symbol} executes via ${sig.refStrike} ${sig.optionBias} option.\nEnter actual option contract premium (Rs):`, String(defaultPrem));
     if (!premStr) return;
     const prem = Number(premStr);
     if (!Number.isFinite(prem) || prem <= 0) { alert('Invalid option premium.'); return; }
@@ -1055,6 +1455,11 @@ Enter actual option contract premium (Rs):`, String(defaultPrem));
   }
   const res = await ex.processConfirmedSignal(sig, inst, optQuote, isDemoActive() ? sig.timestamp : Date.now());
   if (res.ok) {
+    if (res.trade) {
+      res.trade.underlyingEntryRef = sig.entry;
+      res.trade.lastMarkedPrice = res.trade.originalEntry;
+      activeTM().persist();
+    }
     showToast({ type: 'ENTRY', title: `Executed (${ex.executionMode})`, body: `${sig.instrument} ${res.action}` });
   } else {
     showToast({ type: 'REJECTED_ORDER', title: 'Signal Not Executed', body: res.reason });
@@ -1067,6 +1472,17 @@ function renderSignals() {
   const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
   const dirF = document.getElementById('sig-filter-dir')?.value || 'ALL';
   const tierF = document.getElementById('sig-filter-tier')?.value || 'ALL';
+  const curLtp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(state.activeSymbol)?.ltp ?? state.ltp);
+  const refNow = isDemoActive() ? (demoEngine.getVisibleBars().slice(-1)[0]?.time || Date.now()) : Date.now();
+
+  const ltpPill = document.getElementById('sig-live-ltp-pill');
+  if (ltpPill) ltpPill.textContent = `${state.activeSymbol} LTP: ${Number.isFinite(curLtp) ? curLtp.toFixed(2) : '--'}`;
+
+  // Sub-tab visibility
+  ['confirmed', 'playbook', 'swing'].forEach((tab) => {
+    document.getElementById(`sig-pane-${tab}`)?.classList.toggle('hidden', state.activeSignalSubtab !== tab);
+    document.querySelector(`[data-sigtab="${tab}"]`)?.classList.toggle('on', state.activeSignalSubtab === tab);
+  });
 
   let sigs = state.engines.supertrend ? [...(stRes?.signals || [])].reverse() : [];
   sigs = sigs.filter((s) => (dirF === 'ALL' || s.direction === dirF) && (tierF === 'ALL' || s.tier === tierF));
@@ -1075,7 +1491,7 @@ function renderSignals() {
   const statusOf = (s) => {
     if (state.rejectedSignalIds.has(s.id)) return { label: 'REJECTED', cls: 'b-neutral' };
     const matched = tm.trades.find((t) => t.latestSignalId === s.id);
-    if (matched) return { label: matched.status === 'CLOSED' ? 'EXECUTED (CLOSED)' : 'EXECUTED (OPEN)', cls: 'b-bull' };
+    if (matched) return { label: matched.status === 'CLOSED' ? 'CLOSED' : 'OPEN', cls: 'b-bull' };
     return { label: s.confirmed ? 'CONFIRMED' : 'EARLY', cls: s.confirmed ? 'b-accent' : 'b-warn' };
   };
 
@@ -1083,36 +1499,44 @@ function renderSignals() {
   const cWrap = document.getElementById('signals-cards-wrap');
   tWrap.classList.toggle('hidden', state.signalView !== 'table');
   cWrap.classList.toggle('hidden', state.signalView !== 'cards');
+  document.getElementById('btn-sig-view-table')?.classList.toggle('on', state.signalView === 'table');
+  document.getElementById('btn-sig-view-cards')?.classList.toggle('on', state.signalView === 'cards');
 
   const tbody = document.getElementById('signals-tbody');
   if (!sigs.length) {
-    tbody.innerHTML = '<tr><td colspan="13" class="muted">No confirmed Supertrend signals match the active filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="12" class="muted">No confirmed Supertrend signals match the active filters.</td></tr>';
     cWrap.innerHTML = '<div class="muted" style="font-size:12px;">No confirmed signals to display.</div>';
   } else {
     tbody.innerHTML = sigs.map((s) => {
       const st = statusOf(s);
+      const sc = evaluateSignalScenario(s);
       const qtyP = computeSuggestedQtyPreview(s);
-      const cond = `${s.quality.atrState} ATR · ADX ${s.quality.adx ?? '--'} · ${s.levelConfluence ? s.levelConfluence.alignment.replace(/_/g, ' ') : 'VWAP ' + s.quality.vwapState}`;
+      const symLtp = (isDemoActive() && s.instrument === demoEngine.symbol) ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(s.instrument)?.ltp ?? curLtp);
       return `
         <tr>
-          <td class="num">${fmtISTDateTime(s.timestamp)}</td>
-          <td><strong>${s.instrument}</strong></td>
-          <td><span class="badge b-neutral">ST Pro V2</span></td>
+          <td>
+            <div class="num" style="font-weight:700;">${fmtISTDateTime(s.timestamp)}</div>
+            <div class="muted" style="font-size:10px;">${fmtRelativeAge(s.timestamp, refNow)}</div>
+          </td>
+          <td><strong>${s.instrument}</strong><div class="muted" style="font-size:10px;">${s.setup}</div></td>
           <td><span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.tier} ${s.direction} (${s.optionBias})</span></td>
-          <td class="num" title="Confluence rule score — NOT probability of profit">${s.quality.label}</td>
-          <td class="num">${s.entry}</td>
+          <td>
+            <span class="badge ${sc.cls}">${sc.label}</span>
+            <div class="muted" style="font-size:10px;max-width:170px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(sc.detail)}">${escapeHtml(sc.detail)}</div>
+          </td>
+          <td class="num" title="Confluence score — NOT probability of profit">${s.quality.label}</td>
+          <td class="num"><strong>${s.entry}</strong><div class="muted" style="font-size:10px;">LTP ${Number.isFinite(symLtp) ? symLtp.toFixed(2) : '--'}</div></td>
           <td class="num bear">${s.sl}</td>
           <td class="num bull">${s.t1} / ${s.t2} / ${s.t3}</td>
           <td class="num">${s.riskReward}</td>
-          <td class="num ${qtyP.ok ? '' : 'bear'}" style="max-width:170px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(qtyP.text)}">${escapeHtml(qtyP.text)}</td>
-          <td style="font-size:11px;">${escapeHtml(cond)}</td>
+          <td class="num ${qtyP.ok ? '' : 'bear'}" style="max-width:155px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(qtyP.text)}">${escapeHtml(qtyP.text)}</td>
           <td><span class="badge ${st.cls}">${st.label}</span></td>
           <td>
             <div class="flex">
               <button class="btn btn-sm" data-sig-exec="${s.id}">Execute</button>
-              <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Analysis</button>
+              <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Info</button>
               <button class="btn btn-sm btn-ghost" data-sig-chart="${s.id}">Chart</button>
-              <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Reject</button>
+              <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Skip</button>
             </div>
           </td>
         </tr>`;
@@ -1120,27 +1544,31 @@ function renderSignals() {
 
     cWrap.innerHTML = sigs.map((s) => {
       const st = statusOf(s);
+      const sc = evaluateSignalScenario(s);
       const qtyP = computeSuggestedQtyPreview(s);
       return `
         <div class="panel">
-          <div class="row" style="margin-bottom:6px;">
+          <div class="row" style="margin-bottom:5px;">
             <div>
               <strong>${s.instrument}</strong>
               <span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}" style="margin-left:4px;">${s.tier} ${s.direction}</span>
             </div>
-            <span class="badge ${st.cls}">${st.label}</span>
+            <span class="badge ${sc.cls}">${sc.label}</span>
+          </div>
+          <div class="muted" style="font-size:11px;margin-bottom:5px;">
+            Given: <strong class="num">${fmtISTDateTime(s.timestamp)} IST</strong> (${fmtRelativeAge(s.timestamp, refNow)}) · ${escapeHtml(sc.detail)}
           </div>
           <div class="num" style="font-size:11.5px;margin-bottom:6px;">
             Entry <strong>${s.entry}</strong> · SL <strong class="bear">${s.sl}</strong> · T1/T2/T3 <strong class="bull">${s.t1}/${s.t2}/${s.t3}</strong>
           </div>
           <div class="muted" style="font-size:11px;margin-bottom:8px;">
-            ${fmtISTDateTime(s.timestamp)} IST · Setup: ${s.setup} · Confluence: ${s.quality.label} · Qty: ${escapeHtml(qtyP.text)}
+            Setup: ${s.setup} · Confluence: ${s.quality.label} · Status: <strong>${st.label}</strong> · Qty: ${escapeHtml(qtyP.text)}
           </div>
           <div class="flex">
             <button class="btn btn-sm" data-sig-exec="${s.id}">Execute (${state.workspaceMode})</button>
             <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Analysis</button>
             <button class="btn btn-sm btn-ghost" data-sig-chart="${s.id}">Chart</button>
-            <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Reject</button>
+            <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Skip</button>
           </div>
         </div>`;
     }).join('');
@@ -1151,11 +1579,11 @@ function renderSignals() {
         b.onclick = () => { state.rejectedSignalIds.add(b.dataset.sigRej); renderSignals(); };
       });
       root.querySelectorAll('[data-sig-chart]').forEach((b) => {
-        b.onclick = () => {
+        b.onclick = async () => {
           const sig = sigs.find((x) => x.id === b.dataset.sigChart);
           if (!sig) return;
-          state.activeSymbol = sig.instrument;
           navigateTo('dashboard');
+          await selectActiveSymbol(sig.instrument, { autoFetch: false });
           mainChart.focusTimestamp(sig.timestamp);
         };
       });
@@ -1163,20 +1591,24 @@ function renderSignals() {
         b.onclick = () => {
           const s = sigs.find((x) => x.id === b.dataset.sigInfo);
           if (!s) return;
+          const sc = evaluateSignalScenario(s);
           openModal(`Signal Analysis — ${s.instrument} (${s.direction})`, `
+            <div class="panel" style="background:var(--bg-subtle);font-size:12px;">
+              <strong>Current Scenario Verdict:</strong> <span class="badge ${sc.cls}">${sc.label}</span> — ${escapeHtml(sc.detail)}
+            </div>
             <div class="grid-2" style="font-size:12px;">
-              <div><span class="muted">Strategy:</span> <strong>${s.strategyId}</strong></div>
-              <div><span class="muted">Setup / Tier:</span> <strong>${s.setup} / ${s.tier}</strong></div>
+              <div><span class="muted">Signal Given (IST):</span> <strong class="num">${fmtISTDateTime(s.timestamp)}</strong></div>
+              <div><span class="muted">Strategy / Setup:</span> <strong>${s.strategyId} · ${s.setup}</strong></div>
               <div><span class="muted">Confirmed Candle:</span> <strong>${s.confirmed ? 'YES (Non-Repainting)' : 'NO'}</strong></div>
               <div><span class="muted">Confluence Quality:</span> <strong class="num">${s.quality.label}</strong></div>
               <div><span class="muted">Entry / SL:</span> <strong class="num">${s.entry} / ${s.sl}</strong></div>
               <div><span class="muted">Targets:</span> <strong class="num">${s.t1} / ${s.t2} / ${s.t3}</strong></div>
-              <div><span class="muted">ADX / ATR:</span> <strong class="num">${s.quality.adx} / ${s.quality.atr} (${s.quality.atrState})</strong></div>
+              <div><span class="muted">ADX / ATR / RSI:</span> <strong class="num">${s.quality.adx} / ${s.quality.atr} / ${s.quality.rsi ?? '--'}</strong></div>
+              <div><span class="muted">EMA 8/13 Bias:</span> <strong>${s.quality.ema8Bias || 'N/A'}</strong></div>
               <div><span class="muted">HTF / Trend EMA:</span> <strong>${s.quality.htfOk ? 'Aligned' : 'Counter'} / ${s.quality.trendOk ? 'Aligned' : 'Counter'}</strong></div>
-              <div><span class="muted">VWAP / Extension:</span> <strong>${s.quality.vwapState} / ${s.quality.extOk ? 'OK' : 'Extended'}</strong></div>
               <div><span class="muted">Clean Levels Context:</span> <strong>${s.levelConfluence ? s.levelConfluence.alignment : 'N/A'}</strong></div>
             </div>
-            <div class="muted" style="font-size:11px;">Note: Confluence Quality measures how many rule filters passed; it is not a probability of profit.</div>
+            <div class="muted" style="font-size:11px;">Note: Confluence Quality measures rule alignment; it is never a guaranteed probability of profit.</div>
           `);
         };
       });
@@ -1185,32 +1617,31 @@ function renderSignals() {
     bindSigActions(cWrap);
   }
 
-  // Intraday Playbook & Swing Setups
   const pb = isDemoActive() ? demoEngine.playbook : state.playbook;
   const sw = isDemoActive() ? demoEngine.swings : state.swings;
 
   document.getElementById('playbook-list').innerHTML = (!state.engines.cleanLevelsIntraday || !pb)
-    ? '<div class="muted" style="font-size:12px;">Intraday Playbook disabled or awaiting daily OHLC.</div>'
+    ? '<div class="muted" style="font-size:12px;">Intraday Playbook disabled or awaiting daily OHLC for active symbol.</div>'
     : pb.setups.map((s) => `
-        <div class="row" style="padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
+        <div class="row" style="padding:8px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
           <div>
             <span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.direction}</span>
             <strong style="margin-left:5px;">${s.title}</strong>
             <div class="muted" style="font-size:11px;">${s.confirmation} · R:R ${s.rr}</div>
           </div>
-          <div class="num" style="text-align:right;font-size:11px;">Entry ${s.entry} · SL ${s.sl}<br/>T1 ${s.t1} · T2 ${s.t2} · T3 ${s.t3}</div>
+          <div class="num" style="text-align:right;font-size:11.5px;">Entry <strong>${s.entry}</strong> · SL <span class="bear">${s.sl}</span><br/>T1 ${s.t1} · T2 ${s.t2} · T3 ${s.t3}</div>
         </div>`).join('');
 
   document.getElementById('swing-list').innerHTML = (!state.engines.cleanLevelsSwing || !sw?.length)
-    ? '<div class="muted" style="font-size:12px;">Swing Engine disabled or awaiting daily OHLC.</div>'
+    ? '<div class="muted" style="font-size:12px;">Swing Engine disabled or awaiting daily OHLC for active symbol.</div>'
     : sw.map((s) => `
-        <div class="row" style="padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
+        <div class="row" style="padding:8px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
           <div>
             <span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.direction}</span>
             <strong style="margin-left:5px;">${s.title}</strong>
             <div class="muted" style="font-size:11px;">${s.zone} · ${s.confirmation} · R:R ${s.rr}</div>
           </div>
-          <div class="num" style="text-align:right;font-size:11px;">Zone ${s.entryLow}–${s.entryHigh} · SL ${s.sl}<br/>TP1 ${s.tp1} · TP2 ${s.tp2}</div>
+          <div class="num" style="text-align:right;font-size:11.5px;">Zone <strong>${s.entryLow}–${s.entryHigh}</strong> · SL <span class="bear">${s.sl}</span><br/>TP1 ${s.tp1} · TP2 ${s.tp2}</div>
         </div>`).join('');
 }
 
@@ -1227,7 +1658,7 @@ function renderOpenTrades() {
     tbody.innerHTML = '<tr><td colspan="13" class="muted">No open positions in current mode. Execute a confirmed signal from Live Signals or run Demo playback.</td></tr>';
   } else {
     tbody.innerHTML = open.map((t) => {
-      const ltp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
+      const ltp = getTradeMarkPrice(t);
       const upnl = tm.calcUnrealizedPnL(t, ltp);
       const m = t.achievedMilestones || {};
       return `
@@ -1267,8 +1698,7 @@ function renderOpenTrades() {
         if (!t) return;
         const val = prompt(`Modify Stop-Loss for ${t.instrument} (${t.direction}, Current SL: ${t.currentSL}):`, String(t.currentSL));
         if (!val) return;
-        const ltp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
-        const res = tm.modifyStopLoss(t.tradeId, Number(val), ltp);
+        const res = tm.modifyStopLoss(t.tradeId, Number(val), getTradeMarkPrice(t));
         if (!res.ok) alert(`SL Modification Rejected: ${res.reason}`);
         else showToast({ type: 'SL_TO_COST', title: 'Stop-Loss Modified', body: `${t.instrument} SL updated to ${res.newSL}` });
         renderAll();
@@ -1279,9 +1709,9 @@ function renderOpenTrades() {
       b.onclick = () => {
         const t = open.find((x) => x.tradeId === b.dataset.trdTick);
         if (!t) return;
-        const ltp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
-        const val = prompt(`Evaluate price tick on ${t.instrument} (tests T1→Cost, T2→T1, T3/SL exit):`, String(ltp));
+        const val = prompt(`Evaluate price tick on ${t.instrument} (tests T1→Cost, T2→T1, T3/SL exit):`, String(getTradeMarkPrice(t)));
         if (!val) return;
+        t.lastMarkedPrice = Number(val);
         ex.evaluatePriceTick(t.tradeId, Number(val));
         renderAll();
       };
@@ -1296,15 +1726,13 @@ function renderOpenTrades() {
         const t = open.find((x) => x.tradeId === b.dataset.trdExit);
         if (!t) return;
         if (!confirm(`Confirm full exit of ${t.instrument} (Qty ${t.remainingQuantity})?`)) return;
-        const ltp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry);
-        const res = await ex.exitPosition(t.tradeId, ltp, 'MANUAL_EXIT');
+        const res = await ex.exitPosition(t.tradeId, getTradeMarkPrice(t), 'MANUAL_EXIT');
         if (!res.ok) alert(`Exit failed: ${res.reason}`);
         renderAll();
       };
     });
   }
 
-  // Execution logs
   const lBody = document.getElementById('exec-logs-tbody');
   lBody.innerHTML = ex.executionLogs.length
     ? ex.executionLogs.slice(0, 60).map((l) => `
@@ -1350,7 +1778,7 @@ function getTradesByModeFilter(modeFilter) {
   const realClosed = tradeManager.getClosedTrades();
   if (modeFilter === 'PAPER') return realClosed.filter((t) => (t.executionMode || 'PAPER') === 'PAPER');
   if (modeFilter === 'LIVE') return realClosed.filter((t) => t.executionMode === 'LIVE');
-  return realClosed; // NON_DEMO keeps Demo isolated by default
+  return realClosed;
 }
 
 function getFilteredHistoryTrades() {
@@ -1408,11 +1836,11 @@ function renderHistory() {
     b.onclick = () => showTradeDetailModal(list.find((x) => x.tradeId === b.dataset.histDet));
   });
   tbody.querySelectorAll('[data-hist-rep]').forEach((b) => {
-    b.onclick = () => {
+    b.onclick = async () => {
       const t = list.find((x) => x.tradeId === b.dataset.histRep);
       if (!t) return;
-      state.activeSymbol = t.underlying || t.instrument;
       navigateTo('dashboard');
+      await selectActiveSymbol(t.underlying || t.instrument, { autoFetch: false });
       mainChart.focusTimestamp(t.timestamps?.openedAt);
     };
   });
@@ -1497,7 +1925,7 @@ function renderStrategyCentre() {
       name: 'Supertrend Pro V2 (1:1 Pine Port)',
       desc: 'Non-repainting closed-candle Flip, EMA21 Pullback, Breakout & Reversal signals gated by EMA200, 60m HTF EMA50, ADX, ATR volatility bands, session window, and VWAP confluence.',
       instruments: 'Indices (via CE/PE Options), NSE Stocks, Index/Stock Futures & Options',
-      timeframes: '5m Primary + 60m Completed HTF',
+      timeframes: '5m Primary + 60m Completed HTF (Overlays on all TFs)',
       params: `ST(${cfg.stLen}, ${cfg.stMult}) · EMA${cfg.emaLen} · PB${cfg.pbLen} · ADX>${cfg.adxMin} · SL ${cfg.slMult}xATR · R ${cfg.t1R}/${cfg.t2R}/${cfg.t3R}`,
       configurable: true
     },
@@ -1505,7 +1933,7 @@ function renderStrategyCentre() {
       key: 'cleanLevelsIntraday',
       id: 'CLEAN_LEVELS_INTRADAY',
       name: 'Clean Levels — 5m Intraday Playbook',
-      desc: 'Computes 6 locked high-to-low daily confluence zones from completed previous-day OHLC (PDH/PDL, Pivot, CPR, Classic R1-S2, Camarilla) and generates 4 intraday 5m entry setups with 14% Daily ATR SL buffer.',
+      desc: 'Computes 6 locked high-to-low daily Resistance/Support confluence zones from completed previous-day OHLC and generates 4 intraday 5m entry setups with 14% Daily ATR SL buffer.',
       instruments: 'Indices & NSE Cash/F&O Stocks',
       timeframes: 'Daily Completed OHLC → 5m Execution',
       params: 'Cluster Tol 0.18% · Min Spacing 0.32% · Half-Zone 0.0465% · SL 14% Daily ATR14',
@@ -1566,8 +1994,8 @@ function renderStrategyCentre() {
 
 function openStrategyConfigModal() {
   const c = getActiveStrategyConfig();
-  openModal('Configure Supertrend Pro V2 Parameters (Requires Confirmation)', `
-    <p class="muted" style="font-size:12px;">Default values match <code>Supertrend_Pro_Nifty_Signal_V2 (Final).pine</code> 1:1. Changes are never applied silently.</p>
+  openModal('Configure Supertrend Pro V2 Parameters (Propagates Everywhere)', `
+    <p class="muted" style="font-size:12px;">Default values match <code>Supertrend_Pro_Nifty_Signal_V2 (Final).pine</code> 1:1. Saving immediately re-evaluates all cached charts, signals, and scanner rows.</p>
     <div class="grid-3">
       <div><label class="field-lbl">ST ATR Length</label><input id="sc-stLen" type="number" class="inp num" value="${c.stLen}" /></div>
       <div><label class="field-lbl">ST Multiplier</label><input id="sc-stMult" type="number" step="0.1" class="inp num" value="${c.stMult}" /></div>
@@ -1581,7 +2009,7 @@ function openStrategyConfigModal() {
     </div>
   `, `
     <button class="btn btn-sm btn-ghost" id="btn-sc-reset-def">Reset Exact Pine V2 Defaults</button>
-    <button class="btn btn-sm" id="btn-sc-save-cfg">Confirm &amp; Save Parameters</button>
+    <button class="btn btn-sm" id="btn-sc-save-cfg">Confirm &amp; Apply Everywhere</button>
   `);
 
   document.getElementById('btn-sc-reset-def').onclick = () => {
@@ -1589,10 +2017,10 @@ function openStrategyConfigModal() {
     strategyCfgOverrides = {};
     localStorage.removeItem(STRAT_CFG_KEY);
     closeModal('modal-generic');
-    renderAll();
+    reEvaluateAllCachedSymbols();
   };
   document.getElementById('btn-sc-save-cfg').onclick = () => {
-    if (!confirm('Confirm updating Supertrend Pro V2 parameters? Future evaluations will use these values.')) return;
+    if (!confirm('Confirm updating Supertrend Pro V2 parameters across all views?')) return;
     strategyCfgOverrides = {
       stLen: Number(document.getElementById('sc-stLen').value) || DEFAULT_STRATEGY_CONFIG.stLen,
       stMult: Number(document.getElementById('sc-stMult').value) || DEFAULT_STRATEGY_CONFIG.stMult,
@@ -1606,8 +2034,8 @@ function openStrategyConfigModal() {
     };
     localStorage.setItem(STRAT_CFG_KEY, JSON.stringify(strategyCfgOverrides));
     closeModal('modal-generic');
-    showToast({ type: 'NEW_SIGNAL', title: 'Strategy Config Updated', body: 'Supertrend Pro V2 parameters saved.' });
-    renderAll();
+    showToast({ type: 'NEW_SIGNAL', title: 'Strategy Config Applied', body: 'Re-evaluated all cached symbols & charts.' });
+    reEvaluateAllCachedSymbols();
   };
 }
 
@@ -1630,7 +2058,7 @@ function renderDemoPage() {
   const open = dtm.getOpenTrades();
   const closed = dtm.getClosedTrades();
   const realPnL = closed.reduce((s, t) => s + (t.netPnL ?? t.realizedPnL ?? 0), 0);
-  const unreal = open.reduce((s, t) => s + dtm.calcUnrealizedPnL(t, demoEngine.getCurrentLTP() ?? t.originalEntry), 0);
+  const unreal = open.reduce((s, t) => s + dtm.calcUnrealizedPnL(t, Number.isFinite(t.lastMarkedPrice) ? t.lastMarkedPrice : t.originalEntry), 0);
 
   document.getElementById('demo-kpi-strip').innerHTML = [
     { lbl: 'Demo Capital', val: fmtINR(dex.riskCfg.availableCapital), sub: 'Isolated Virtual Funds' },
@@ -1642,12 +2070,12 @@ function renderDemoPage() {
 
   const oBody = document.getElementById('demo-open-tbody');
   oBody.innerHTML = open.length ? open.map((t) => {
-    const ltp = demoEngine.getCurrentLTP() ?? t.originalEntry;
-    const u = dtm.calcUnrealizedPnL(t, ltp);
+    const mark = Number.isFinite(t.lastMarkedPrice) ? t.lastMarkedPrice : t.originalEntry;
+    const u = dtm.calcUnrealizedPnL(t, mark);
     return `<tr>
       <td><strong>${t.instrument}</strong></td>
       <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
-      <td class="num">${t.originalEntry} / ${ltp}</td>
+      <td class="num">${t.originalEntry} / ${mark}</td>
       <td class="num">${t.remainingQuantity}</td>
       <td class="num bear">${t.currentSL}</td>
       <td class="num">${t.targets.t1}/${t.targets.t2}/${t.targets.t3}</td>
@@ -1657,7 +2085,11 @@ function renderDemoPage() {
   }).join('') : '<tr><td colspan="8" class="muted">Click Play or +1 Bar to simulate signals and demo execution.</td></tr>';
 
   oBody.querySelectorAll('[data-demo-exit]').forEach((b) => {
-    b.onclick = async () => { await dex.exitPosition(b.dataset.demoExit, demoEngine.getCurrentLTP() || 100, 'DEMO_MANUAL_EXIT'); renderAll(); };
+    b.onclick = async () => {
+      const t = open.find((x) => x.tradeId === b.dataset.demoExit);
+      await dex.exitPosition(b.dataset.demoExit, t?.lastMarkedPrice ?? t?.originalEntry ?? 100, 'DEMO_MANUAL_EXIT');
+      renderAll();
+    };
   });
 
   const cBody = document.getElementById('demo-closed-tbody');
@@ -1734,7 +2166,6 @@ function selectSettingsSection(sec) {
   document.querySelectorAll('#settings-nav button').forEach((b) => b.classList.toggle('active', b.dataset.set === sec));
   document.querySelectorAll('.set-sec').forEach((p) => p.classList.toggle('hidden', p.dataset.setPanel !== sec));
 }
-
 document.querySelectorAll('#settings-nav button').forEach((b) => {
   b.addEventListener('click', () => selectSettingsSection(b.dataset.set));
 });
@@ -1760,14 +2191,13 @@ function syncSettingsInputs() {
   setVal('cfg-spread-bps', r.spreadBps);
   setVal('cfg-slippage-bps', r.slippageBps);
 
-  setChk('cfg-auto-rev', execEngine.autoReversalEnabled);
-  setChk('cfg-enforce-ip', uiPrefs.enforceStaticIpGate);
   setVal('inp-worker', state.workerUrl);
   setVal('inp-worker-key', state.workerApiKey);
   setVal('cfg-data-adapter', uiPrefs.dataAdapter);
-  setVal('cfg-poll-sec', uiPrefs.pollSeconds);
+  setVal('cfg-theme', uiPrefs.theme);
   setVal('cfg-density', uiPrefs.density);
   setVal('cfg-chart-grid', String(uiPrefs.chartGrid !== false));
+  setVal('cfg-animations', String(uiPrefs.animations !== false));
 
   ['supertrend', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => setChk(`eng-${k}`, state.engines[k]));
   setChk('notif-inapp', notifMgr.prefs.inAppEnabled);
@@ -1776,7 +2206,8 @@ function syncSettingsInputs() {
   setChk('notif-email', notifMgr.prefs.emailEnabled);
   setVal('notif-email-to', notifMgr.prefs.emailTo || '');
 
-  // Live pre-flight status readout
+  syncAutomationControlsUI();
+
   const pf = document.getElementById('set-live-preflight');
   if (pf) {
     pf.innerHTML = `
@@ -1804,7 +2235,7 @@ function renderInstrumentSearch(q = '') {
       state.watchlist = state.watchlist.includes(sym) ? state.watchlist.filter((s) => s !== sym) : [...state.watchlist, sym];
       localStorage.setItem('st_watchlist', JSON.stringify(state.watchlist));
       renderInstrumentSearch(document.getElementById('inp-inst-search').value);
-      renderDashboard();
+      renderAll();
     };
   });
 }
@@ -1832,12 +2263,12 @@ document.getElementById('btn-trades-emergency')?.addEventListener('click', openE
 
 document.getElementById('btn-emg-pause')?.addEventListener('click', () => {
   activeExec().pauseAutomation();
-  reportEmergencyResult('Pause Automation', 'PAUSED', 'Local execution controller paused.');
+  reportEmergencyResult('Pause Automation', 'PAUSED', 'Execution controller paused.');
   renderAll();
 });
 document.getElementById('btn-emg-resume')?.addEventListener('click', () => {
   activeExec().resumeAutomation();
-  reportEmergencyResult('Resume Automation', 'ACTIVE', 'Local execution controller resumed.');
+  reportEmergencyResult('Resume Automation', 'ACTIVE', 'Execution controller resumed.');
   renderAll();
 });
 document.getElementById('btn-emg-cancel')?.addEventListener('click', async () => {
@@ -1848,7 +2279,7 @@ document.getElementById('btn-emg-cancel')?.addEventListener('click', async () =>
 });
 document.getElementById('btn-emg-exit-all')?.addEventListener('click', async () => {
   if (!confirm('CRITICAL: Confirm immediate exit of ALL active positions?')) return;
-  const results = await activeExec().exitAllPositions((t) => (isDemoActive() ? demoEngine.getCurrentLTP() : state.marketQuotes.get(t.instrument)?.ltp) ?? t.originalEntry);
+  const results = await activeExec().exitAllPositions((t) => getTradeMarkPrice(t));
   const failed = results.filter((x) => !x.ok);
   reportEmergencyResult(
     'Exit All Positions',
@@ -1864,7 +2295,7 @@ document.getElementById('btn-emg-kill-live')?.addEventListener('click', () => {
   reportEmergencyResult('Disable Live Trading', 'CONFIRMED', 'Switched to PAPER mode.');
 });
 
-// ---------- System Health, Docs, Notifications & Mobile More Drawers ----------
+// ---------- System Health, Docs, Notifications & Upgraded Mobile More Drawer ----------
 document.getElementById('btn-open-health')?.addEventListener('click', async () => {
   const h = await verifyWorkerHealth(true);
   openModal('System Health & Diagnostics', `
@@ -1882,12 +2313,12 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Application Information (v2.0.0)', `
+  openModal('Documentation & Workstation Info (v2.1.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.0.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
-      <div><strong>Preserved Engines:</strong> Supertrend Pro V2 (1:1 Pine v6), Clean Levels Pro v6.10 (6 locked daily levels + 5m Intraday &amp; Swing Playbooks), Fixed/Risk-Based Quantity Engine, Central Trade Manager (T1→Cost, T2→T1, T3→Exit), 15-Step Close-First Reversal State Machine.</div>
-      <div><strong>Sahi Static IP Rule:</strong> Order placement/modify/cancel via Sahi API v1 requires a registered static egress IP. Deploy <code>worker/sahi-static-ip-gateway/server.mjs</code> on a static-IP VPS and set Worker secrets before activating Live mode.</div>
-      <div><strong>Keyboard Shortcuts (Desktop):</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog/Fullscreen.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.1.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
+      <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
+      <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
     </div>
   `);
 });
@@ -1905,42 +2336,119 @@ document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
 });
 
 document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
-  openModal('More Workspaces & Tools', `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-      <button class="btn btn-ghost" data-more-go="history">Trade History</button>
-      <button class="btn btn-ghost" data-more-go="analytics">Analytics</button>
-      <button class="btn btn-ghost" data-more-go="strategies">Strategy Centre</button>
-      <button class="btn btn-ghost" data-more-go="demo">Demo Trading</button>
-      <button class="btn btn-ghost" data-more-go="paper">Paper Trading</button>
-      <button class="btn btn-ghost" data-more-go="settings">Settings</button>
-      <button class="btn btn-ghost" id="more-health">System Health</button>
-      <button class="btn btn-ghost" id="more-docs">Docs &amp; Info</button>
+  openModal('Workspaces, Theme & Tools', `
+    <div class="more-tile-grid">
+      <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
+      <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
+      <button class="more-tile" data-more-go="strategies"><span>Strategy Centre</span><span>→</span></button>
+      <button class="more-tile" data-more-go="demo"><span>Demo Trading</span><span>▶</span></button>
+      <button class="more-tile" data-more-go="paper"><span>Paper Trading</span><span>→</span></button>
+      <button class="more-tile" data-more-go="settings"><span>Settings (13)</span><span>⚙</span></button>
+      <button class="more-tile" id="more-theme"><span>Theme: ${uiPrefs.theme.toUpperCase()}</span><span>◐</span></button>
+      <button class="more-tile" id="more-health"><span>System Health</span><span>●</span></button>
+      <button class="more-tile" id="more-docs"><span>Docs &amp; Info</span><span>?</span></button>
+      <button class="more-tile" id="more-emg" style="border-color:var(--bear-border);color:var(--bear-text);"><span>Emergency Panel</span><span>!</span></button>
     </div>
   `);
   document.querySelectorAll('[data-more-go]').forEach((b) => {
     b.onclick = () => { closeModal('modal-generic'); navigateTo(b.dataset.moreGo); };
   });
+  document.getElementById('more-theme').onclick = () => { cycleTheme(); closeModal('modal-generic'); };
   document.getElementById('more-health').onclick = () => { closeModal('modal-generic'); document.getElementById('btn-open-health').click(); };
   document.getElementById('more-docs').onclick = () => { closeModal('modal-generic'); document.getElementById('btn-open-docs').click(); };
+  document.getElementById('more-emg').onclick = () => { closeModal('modal-generic'); openEmergencyPanel(); };
 });
 
-// ---------- Wire All Controls & Listeners ----------
-// Dashboard & Chart toolbar
-document.getElementById('chart-sym-select')?.addEventListener('change', async (e) => {
-  state.activeSymbol = e.target.value;
-  if (isDemoActive()) demoEngine.loadScenario(demoEngine.scenarioId, state.activeSymbol, false);
-  else if (!state.barsBySymbol.has(state.activeSymbol) && state.workerUrl) {
-    await fetchInstrumentData(state.activeSymbol, true).catch(() => {});
+// ---------- Chart Resize Handle (Broker-Grade Vertical Height Drag) ----------
+(function initChartResizer() {
+  const handle = document.getElementById('chart-resize-handle');
+  const stage = document.getElementById('chart-stage');
+  if (!handle || !stage) return;
+  let resizing = false, startY = 0, startH = 440;
+  handle.addEventListener('mousedown', (e) => {
+    resizing = true; startY = e.clientY; startH = stage.clientHeight;
+    document.body.style.userSelect = 'none';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!resizing) return;
+    const h = Math.max(280, Math.min(760, startH + (e.clientY - startY)));
+    stage.style.height = `${h}px`;
+    uiPrefs.chartHeight = h;
+    mainChart.render();
+  });
+  window.addEventListener('mouseup', () => {
+    if (resizing) { resizing = false; document.body.style.userSelect = ''; saveUIPrefs(); }
+  });
+})();
+
+// ---------- Real-Market Auto-Polling Engine ----------
+let pollTimer = null;
+function configurePolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  syncAutomationControlsUI();
+  if (uiPrefs.autoPollEnabled && uiPrefs.pollSeconds >= 5 && state.workerUrl && !isDemoActive()) {
+    pollTimer = setInterval(async () => {
+      if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused) return;
+      try {
+        await fetchInstrumentData(state.activeSymbol, true, true);
+        renderAll();
+      } catch (_) {}
+    }, uiPrefs.pollSeconds * 1000);
   }
+}
+
+// ---------- Wire All Interactive Controls ----------
+document.getElementById('chk-live-autopoll')?.addEventListener('change', (e) => {
+  uiPrefs.autoPollEnabled = e.target.checked;
+  saveUIPrefs();
+  configurePolling();
+  syncSettingsInputs();
+  if (uiPrefs.autoPollEnabled && !state.workerUrl && !isDemoActive()) {
+    showToast({ type: 'BROKER_FAILURE', title: 'Worker URL Required', body: 'Set Worker URL in Settings for real-market auto-poll, or use Demo Mode.' });
+  }
+});
+document.getElementById('sel-autopoll-sec')?.addEventListener('change', (e) => {
+  uiPrefs.pollSeconds = Math.max(5, Number(e.target.value) || 15);
+  saveUIPrefs();
+  configurePolling();
+  syncSettingsInputs();
+});
+document.getElementById('chk-live-autoexec')?.addEventListener('change', (e) => {
+  if (e.target.checked && state.workspaceMode === 'LIVE') {
+    if (!confirm('Enable automatic LIVE order execution on confirmed signals?')) { e.target.checked = false; return; }
+  }
+  uiPrefs.autoExecuteSignals = e.target.checked;
+  saveUIPrefs();
+  syncSettingsInputs();
+  showToast({ type: 'NEW_SIGNAL', title: 'Auto-Execute Updated', body: `Auto-Execute Signals is now ${uiPrefs.autoExecuteSignals ? 'ON' : 'OFF'}.` });
+});
+document.getElementById('chk-live-automoni')?.addEventListener('change', (e) => {
+  uiPrefs.autoMonitorTrades = e.target.checked;
+  saveUIPrefs();
+  syncSettingsInputs();
+});
+document.getElementById('btn-quick-pause-auto')?.addEventListener('click', () => {
+  const ex = activeExec();
+  if (ex.automationPaused) ex.resumeAutomation();
+  else ex.pauseAutomation();
   renderAll();
 });
-document.getElementById('chart-sym-search')?.addEventListener('input', () => renderDashboard());
+
+// Chart toolbar controls
+document.getElementById('chart-sym-select')?.addEventListener('change', (e) => selectActiveSymbol(e.target.value, { autoFetch: true }));
+document.getElementById('chart-sym-search')?.addEventListener('input', () => populateSymbolDropdown());
+document.getElementById('chart-type-select')?.addEventListener('change', (e) => {
+  uiPrefs.chartType = e.target.value;
+  saveUIPrefs();
+  mainChart.setChartType(uiPrefs.chartType);
+});
 
 document.querySelectorAll('[data-tf]').forEach((b) => {
   b.addEventListener('click', () => {
     state.activeTimeframe = b.dataset.tf;
     document.querySelectorAll('[data-tf]').forEach((x) => x.classList.toggle('on', x === b));
     syncMainChart(true);
+    renderDashboard();
   });
 });
 
@@ -1949,31 +2457,38 @@ document.querySelectorAll('[data-ov]').forEach((b) => {
     const key = b.dataset.ov;
     const next = !b.classList.contains('on');
     b.classList.toggle('on', next);
+    uiPrefs.chartOverlays = { ...(uiPrefs.chartOverlays || {}), [key]: next };
+    saveUIPrefs();
     mainChart.setOverlay(key, next);
   });
 });
 
+document.getElementById('btn-chart-autoy')?.addEventListener('click', () => mainChart.setAutoScaleY(true));
 document.getElementById('btn-chart-zin')?.addEventListener('click', () => mainChart.zoom(0.8));
 document.getElementById('btn-chart-zout')?.addEventListener('click', () => mainChart.zoom(1.25));
 document.getElementById('btn-chart-reset')?.addEventListener('click', () => mainChart.resetZoom());
 document.getElementById('btn-chart-fs')?.addEventListener('click', () => {
   document.getElementById('main-chart-panel')?.classList.toggle('is-fullscreen');
-  mainChart.render();
+  setTimeout(() => mainChart.render(), 40);
 });
 
-document.getElementById('btn-run-fetch')?.addEventListener('click', async () => {
+async function handleManualFetch() {
   const btn = document.getElementById('btn-run-fetch');
-  btn.disabled = true; btn.textContent = 'Fetching...';
+  const mBtn = document.getElementById('mob-btn-fetch');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Fetching...'; }
+  if (mBtn) { mBtn.disabled = true; mBtn.textContent = '...'; }
   try {
-    await fetchInstrumentData(state.activeSymbol, false);
+    await fetchInstrumentData(state.activeSymbol, false, false);
     renderAll();
   } catch (err) {
     alert(`Fetch error: ${err.message}`);
   } finally {
-    btn.disabled = false; btn.textContent = 'Fetch & Evaluate';
+    if (btn) { btn.disabled = false; btn.textContent = 'Fetch & Evaluate'; }
+    if (mBtn) { mBtn.disabled = false; mBtn.textContent = 'Fetch'; }
   }
-});
-
+}
+document.getElementById('btn-run-fetch')?.addEventListener('click', handleManualFetch);
+document.getElementById('mob-btn-fetch')?.addEventListener('click', handleManualFetch);
 document.getElementById('btn-refresh-overview')?.addEventListener('click', () => runBatchedScan(MARKET_OVERVIEW_SYMBOLS));
 
 document.getElementById('csv-file')?.addEventListener('change', async (e) => {
@@ -1984,12 +2499,14 @@ document.getElementById('csv-file')?.addEventListener('change', async (e) => {
     const inst = getInstrumentBySymbol(state.activeSymbol) || { symbol: state.activeSymbol, category: 'INDEX', precision: 2, levelDecimals: 0 };
     const htf = resampleToHTF(bars, 60);
     const daily = resampleToDaily(bars);
-    state.barsBySymbol.set(inst.symbol, { bars5m: bars, bars15m: resampleToHTF(bars, 15), bars60m: htf, bars1d: daily, fetchedAt: Date.now(), source: 'CSV_VALIDATION' });
-    runUnifiedEvaluation(inst, bars, htf, daily, bars[bars.length - 1]?.close, 'CSV_VALIDATION');
+    const ltp = bars[bars.length - 1]?.close;
+    state.barsBySymbol.set(inst.symbol, { bars5m: bars, bars15m: resampleToHTF(bars, 15), bars60m: htf, bars1d: daily, ltp, fetchedAt: Date.now(), source: 'CSV_VALIDATION' });
+    runUnifiedEvaluation(inst, bars, htf, daily, ltp, 'CSV_VALIDATION');
     const out = document.getElementById('csv-validation-out');
     if (out) out.textContent = `Validated ${bars.length} CSV bars for ${inst.symbol}. Found ${state.lastResult.signals.length} Supertrend signals & 6 Clean Levels.`;
     showToast({ type: 'NEW_SIGNAL', title: 'CSV Validated', body: `${bars.length} bars · ${state.lastResult.signals.length} signals on ${inst.symbol}` });
     renderAll();
+    syncMainChart(true);
   } catch (err) {
     alert(`CSV Error: ${err.message}`);
   }
@@ -2016,21 +2533,17 @@ document.querySelectorAll('th.sortable[data-sort]').forEach((th) => {
 document.getElementById('btn-scan-watchlist')?.addEventListener('click', () => runBatchedScan(state.watchlist));
 document.getElementById('btn-scan-all')?.addEventListener('click', () => runBatchedScan(INSTRUMENT_MASTER.filter((i) => i.yahoo).map((i) => i.symbol)));
 
-// Signals listeners
+// Signals listeners + subtabs
+document.querySelectorAll('[data-sigtab]').forEach((b) => {
+  b.addEventListener('click', () => {
+    state.activeSignalSubtab = b.dataset.sigtab;
+    renderSignals();
+  });
+});
 document.getElementById('sig-filter-dir')?.addEventListener('change', renderSignals);
 document.getElementById('sig-filter-tier')?.addEventListener('change', renderSignals);
-document.getElementById('btn-sig-view-table')?.addEventListener('click', () => {
-  state.signalView = 'table';
-  document.getElementById('btn-sig-view-table').classList.add('on');
-  document.getElementById('btn-sig-view-cards').classList.remove('on');
-  renderSignals();
-});
-document.getElementById('btn-sig-view-cards')?.addEventListener('click', () => {
-  state.signalView = 'cards';
-  document.getElementById('btn-sig-view-cards').classList.add('on');
-  document.getElementById('btn-sig-view-table').classList.remove('on');
-  renderSignals();
-});
+document.getElementById('btn-sig-view-table')?.addEventListener('click', () => { state.signalView = 'table'; renderSignals(); });
+document.getElementById('btn-sig-view-cards')?.addEventListener('click', () => { state.signalView = 'cards'; renderSignals(); });
 
 // History & Analytics listeners
 ['hist-search', 'hist-from', 'hist-to', 'hist-strategy', 'hist-mode'].forEach((id) => {
@@ -2045,11 +2558,13 @@ document.getElementById('demo-scenario')?.addEventListener('change', (e) => {
   demoEngine.loadScenario(e.target.value, null, false);
   if (isDemoActive()) state.activeSymbol = demoEngine.symbol;
   renderAll();
+  syncMainChart(true);
 });
 document.getElementById('demo-symbol')?.addEventListener('change', (e) => {
   demoEngine.loadScenario(demoEngine.scenarioId, e.target.value, false);
   if (isDemoActive()) state.activeSymbol = demoEngine.symbol;
   renderAll();
+  syncMainChart(true);
 });
 document.getElementById('btn-demo-set-cap')?.addEventListener('click', () => {
   demoEngine.setCapital(Number(document.getElementById('demo-capital').value));
@@ -2076,7 +2591,7 @@ document.getElementById('btn-paper-reset')?.addEventListener('click', () => {
   renderAll();
 });
 
-// Settings listeners
+// Settings listeners (Every save propagates globally)
 document.getElementById('set-mode-demo')?.addEventListener('click', () => switchWorkspaceMode('DEMO'));
 document.getElementById('set-mode-paper')?.addEventListener('click', () => switchWorkspaceMode('PAPER'));
 document.getElementById('set-mode-live')?.addEventListener('click', () => switchWorkspaceMode('LIVE'));
@@ -2102,6 +2617,7 @@ document.getElementById('btn-save-worker')?.addEventListener('click', () => {
   execEngine.liveAdapter.workerUrl = state.workerUrl.replace(/\/+$/, '');
   execEngine.liveAdapter.apiSecret = state.workerApiKey;
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+  configurePolling();
   verifyWorkerHealth(false);
 });
 document.getElementById('btn-worker-health')?.addEventListener('click', async () => {
@@ -2115,34 +2631,29 @@ document.getElementById('btn-worker-health')?.addEventListener('click', async ()
 });
 document.getElementById('btn-worker-backup')?.addEventListener('click', async () => {
   if (!state.workerUrl) { alert('Set Worker URL first.'); return; }
-  const headers = state.workerApiKey ? { 'X-API-Key': state.workerApiKey } : {};
-  const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/backup`, { headers });
-  const text = await res.text();
-  const blob = new Blob([text], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = `st-pro-d1-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
-  URL.revokeObjectURL(url);
-});
-
-let pollTimer = null;
-function configurePolling() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  if (uiPrefs.pollSeconds >= 10 && state.workerUrl && !isDemoActive()) {
-    pollTimer = setInterval(() => {
-      if (!isDemoActive() && document.visibilityState === 'visible') {
-        fetchInstrumentData(state.activeSymbol, true).then(() => renderAll()).catch(() => {});
-      }
-    }, uiPrefs.pollSeconds * 1000);
+  try {
+    const headers = state.workerApiKey ? { 'X-API-Key': state.workerApiKey } : {};
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/backup`, { headers });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `st-pro-d1-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+    URL.revokeObjectURL(url);
+    showToast({ type: 'NEW_SIGNAL', title: 'Backup Downloaded', body: 'D1 trade backup JSON saved.' });
+  } catch (err) {
+    alert(`Backup download failed: ${err.message}`);
   }
-}
+});
 
 document.getElementById('btn-save-market')?.addEventListener('click', () => {
   uiPrefs.dataAdapter = document.getElementById('cfg-data-adapter').value;
-  uiPrefs.pollSeconds = Math.max(0, Number(document.getElementById('cfg-poll-sec').value) || 0);
+  uiPrefs.pollSeconds = Math.max(5, Number(document.getElementById('cfg-poll-sec').value) || 15);
   saveUIPrefs();
   configurePolling();
-  showToast({ type: 'NEW_SIGNAL', title: 'Market Data Saved', body: `Adapter: ${uiPrefs.dataAdapter}, Poll: ${uiPrefs.pollSeconds}s` });
+  syncSettingsInputs();
+  showToast({ type: 'NEW_SIGNAL', title: 'Market Data Saved', body: `Adapter: ${uiPrefs.dataAdapter}, Interval: ${uiPrefs.pollSeconds}s` });
 });
 
 ['supertrend', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => {
@@ -2166,7 +2677,7 @@ document.getElementById('btn-save-risk')?.addEventListener('click', () => {
   r.maxPerStrategyExposure = Number(document.getElementById('cfg-max-strat').value) || 150000;
   execEngine.paperAdapter.riskCfg = r;
   execEngine.saveConfig();
-  showToast({ type: 'NEW_SIGNAL', title: 'Risk Settings Saved', body: `Capital ₹${r.availableCapital.toLocaleString('en-IN')} · Max Loss ₹${r.maxDailyLoss}` });
+  showToast({ type: 'NEW_SIGNAL', title: 'Risk Settings Applied', body: `Propagated across Dashboard, Signals & Execution.` });
   renderAll();
 });
 
@@ -2180,17 +2691,21 @@ document.getElementById('btn-save-qty')?.addEventListener('click', () => {
   r.slippageBps = Number(document.getElementById('cfg-slippage-bps').value) ?? 5;
   execEngine.paperAdapter.riskCfg = r;
   execEngine.saveConfig();
-  showToast({ type: 'NEW_SIGNAL', title: 'Quantity Settings Saved', body: `Mode: ${r.quantityMode}` });
+  showToast({ type: 'NEW_SIGNAL', title: 'Quantity Settings Applied', body: `Mode: ${r.quantityMode} synced across Signals & Paper desk.` });
   renderAll();
 });
 
 document.getElementById('btn-save-auto')?.addEventListener('click', () => {
+  uiPrefs.autoPollEnabled = document.getElementById('cfg-auto-poll').checked;
+  uiPrefs.autoExecuteSignals = document.getElementById('cfg-auto-exec').checked;
+  uiPrefs.autoMonitorTrades = document.getElementById('cfg-auto-moni').checked;
   execEngine.autoReversalEnabled = document.getElementById('cfg-auto-rev').checked;
   uiPrefs.enforceStaticIpGate = document.getElementById('cfg-enforce-ip').checked;
   execEngine.requireStaticIpForLive = uiPrefs.enforceStaticIpGate;
   execEngine.saveConfig();
   saveUIPrefs();
-  showToast({ type: 'NEW_SIGNAL', title: 'Automation Saved', body: `Auto-Reversal: ${execEngine.autoReversalEnabled ? 'ON' : 'OFF'}` });
+  configurePolling();
+  showToast({ type: 'NEW_SIGNAL', title: 'Automation Updated', body: `Auto-Poll: ${uiPrefs.autoPollEnabled ? 'ON' : 'OFF'} · Auto-Exec: ${uiPrefs.autoExecuteSignals ? 'ON' : 'OFF'}` });
   renderAll();
 });
 
@@ -2221,11 +2736,13 @@ document.getElementById('btn-test-notif')?.addEventListener('click', async () =>
 
 document.getElementById('inp-inst-search')?.addEventListener('input', (e) => renderInstrumentSearch(e.target.value));
 document.getElementById('btn-save-appearance')?.addEventListener('click', () => {
+  uiPrefs.theme = document.getElementById('cfg-theme').value;
   uiPrefs.density = document.getElementById('cfg-density').value;
   uiPrefs.chartGrid = document.getElementById('cfg-chart-grid').value === 'true';
+  uiPrefs.animations = document.getElementById('cfg-animations').value === 'true';
   saveUIPrefs();
   applyUIPrefs();
-  showToast({ type: 'NEW_SIGNAL', title: 'Appearance Updated', body: `Density: ${uiPrefs.density}` });
+  showToast({ type: 'NEW_SIGNAL', title: 'Appearance Applied', body: `Theme: ${uiPrefs.theme.toUpperCase()} · Density: ${uiPrefs.density}` });
 });
 document.getElementById('btn-export-prefs')?.addEventListener('click', () => {
   const blob = new Blob([JSON.stringify({ uiPrefs, watchlist: state.watchlist, engines: state.engines, riskCfg: execEngine.riskCfg }, null, 2)], { type: 'application/json' });
@@ -2236,10 +2753,14 @@ document.getElementById('btn-export-prefs')?.addEventListener('click', () => {
 });
 document.getElementById('btn-reset-layout')?.addEventListener('click', () => {
   uiPrefs.sidebarCollapsed = false;
+  uiPrefs.theme = 'light';
   uiPrefs.density = 'compact';
+  uiPrefs.animations = true;
   uiPrefs.chartGrid = true;
+  uiPrefs.chartHeight = 440;
   saveUIPrefs();
   applyUIPrefs();
+  syncSettingsInputs();
   renderAll();
 });
 
@@ -2262,6 +2783,7 @@ document.getElementById('btn-install')?.addEventListener('click', async () => {
 function renderCurrentPage() {
   renderTopbarStatuses();
   renderNotifBadge();
+  renderLiveTicker();
   switch (state.activePage) {
     case 'dashboard': renderDashboard(); break;
     case 'scanner': renderScanner(); break;

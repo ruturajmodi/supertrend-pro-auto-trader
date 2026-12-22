@@ -1,4 +1,4 @@
-const CACHE_NAME = 'st-pro-workstation-v2.0.1';
+const CACHE_NAME = 'st-pro-workstation-v2.1.0';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/icon.svg',
   './css/tokens.css', './css/workstation.css',
@@ -25,8 +25,10 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     fetch(e.request)
       .then((r) => {
-        const c = r.clone();
-        caches.open(CACHE_NAME).then((ca) => ca.put(e.request, c)).catch(() => {});
+        if (r && r.ok) {
+          const c = r.clone();
+          caches.open(CACHE_NAME).then((ca) => ca.put(e.request, c)).catch(() => {});
+        }
         return r;
       })
       .catch(() => caches.match(e.request))

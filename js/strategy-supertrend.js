@@ -1,7 +1,8 @@
 // js/strategy-supertrend.js
 // Exact 1:1 JavaScript port of Supertrend_Pro_Nifty_Signal_V2 (Final).pine
 // All calculation logic, thresholds, and non-repainting rules preserved unchanged.
-// Non-breaking addition: returns `series` arrays (st, dir, emaTrend, emaFast, vwap) for chart overlays.
+// v2.1.0 addition: `computeChartIndicators()` computes EMA 8, EMA 13, EMA 21, EMA 50, EMA 200,
+// Supertrend, Session VWAP, Bollinger Bands (20,2), and RSI (14) on ANY timeframe (5m/15m/60m/1D).
 
 export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   stLen: 10,
@@ -122,6 +123,47 @@ function calcRMA(src, len) {
     }
   }
   return out;
+}
+
+function calcRSI(closes, len = 14) {
+  const n = closes.length;
+  const gains = new Array(n).fill(0);
+  const losses = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const diff = closes[i] - closes[i - 1];
+    gains[i] = diff > 0 ? diff : 0;
+    losses[i] = diff < 0 ? -diff : 0;
+  }
+  const avgGain = calcRMA(gains, len);
+  const avgLoss = calcRMA(losses, len);
+  const rsi = new Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(avgGain[i]) || !Number.isFinite(avgLoss[i])) continue;
+    if (avgLoss[i] === 0) rsi[i] = 100;
+    else {
+      const rs = avgGain[i] / avgLoss[i];
+      rsi[i] = 100 - (100 / (1 + rs));
+    }
+  }
+  return rsi;
+}
+
+function calcBollinger(closes, len = 20, mult = 2.0) {
+  const mid = calcSMA(closes, len);
+  const upper = new Array(closes.length).fill(NaN);
+  const lower = new Array(closes.length).fill(NaN);
+  for (let i = len - 1; i < closes.length; i++) {
+    if (!Number.isFinite(mid[i])) continue;
+    let sumSq = 0;
+    for (let j = i - len + 1; j <= i; j++) {
+      const d = closes[j] - mid[i];
+      sumSq += d * d;
+    }
+    const sd = Math.sqrt(sumSq / len);
+    upper[i] = mid[i] + mult * sd;
+    lower[i] = mid[i] - mult * sd;
+  }
+  return { upper, mid, lower };
 }
 
 function calcTrueRange(bars) {
@@ -293,6 +335,33 @@ function alignCompletedHTF(bars, htfBars, htfMinutes, htfEmaLen) {
   return { htfCloseAligned, htfEmaAligned };
 }
 
+/**
+ * Compute full chart indicator overlays on ANY timeframe (5m, 15m, 60m, 1D).
+ * Does not alter Pine V2 signal evaluation rules.
+ */
+export function computeChartIndicators(bars, userCfg = {}) {
+  if (!Array.isArray(bars) || !bars.length) return null;
+  const cfg = { ...DEFAULT_STRATEGY_CONFIG, ...userCfg };
+  const closes = bars.map((b) => b.close);
+  const { st, dir } = calcSupertrend(bars, cfg.stMult, cfg.stLen);
+  const ema8 = calcEMA(closes, 8);
+  const ema13 = calcEMA(closes, 13);
+  const emaFast = calcEMA(closes, cfg.pbLen);
+  const ema50 = calcEMA(closes, 50);
+  const emaTrend = calcEMA(closes, cfg.emaLen);
+  const vwap = calcSessionVWAP(bars);
+  const bb = calcBollinger(closes, 20, 2.0);
+  const rsi = calcRSI(closes, 14);
+  const { adx } = calcDMI(bars, cfg.adxLen);
+  const atr = calcATR(bars, cfg.atrLen);
+
+  return {
+    st, dir, ema8, ema13, emaFast, ema50, emaTrend, vwap,
+    bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower,
+    rsi, adx, atr
+  };
+}
+
 export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = {}) {
   const cfg = {
     ...DEFAULT_STRATEGY_CONFIG,
@@ -307,6 +376,9 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   const lows = bars.map((b) => b.low);
 
   const { st, dir } = calcSupertrend(bars, cfg.stMult, cfg.stLen);
+  const ema8 = calcEMA(closes, 8);
+  const ema13 = calcEMA(closes, 13);
+  const ema50 = calcEMA(closes, 50);
   const emaTrend = calcEMA(closes, cfg.emaLen);
   const emaFast = calcEMA(closes, cfg.pbLen);
   const { adx } = calcDMI(bars, cfg.adxLen);
@@ -317,6 +389,8 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   const hiRev = calcHighest(highs, cfg.revLen);
   const loRev = calcLowest(lows, cfg.revLen);
   const vwapV = calcSessionVWAP(bars);
+  const bb = calcBollinger(closes, 20, 2.0);
+  const rsiV = calcRSI(closes, 14);
   const { htfCloseAligned, htfEmaAligned } = alignCompletedHTF(bars, htfBars, cfg.htfMinutes, cfg.htfEmaLen);
 
   let lastLongBar = -100000;
@@ -488,6 +562,8 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
             htfOk: isL ? htfBullOk : htfBearOk,
             adx: Number(adx[i]?.toFixed(2)),
             atr: Number(atrV[i]?.toFixed(2)),
+            rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
+            ema8Bias: Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (ema8[i] >= ema13[i] ? 'BULL' : 'BEAR') : 'N/A',
             atrState: volLow ? 'LOW' : volExt ? 'EXTREME' : volHigh ? 'HIGH' : 'NORMAL',
             vwapState: !vwapAvail ? 'N/A' : (b.close > vwapV[i] ? 'BULLISH' : 'BEARISH'),
             momentumOk: isL ? momBull : momBear,
@@ -503,9 +579,13 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
         close: b.close,
         supertrend: st[i],
         supertrendDir: upTrend ? 'BULLISH' : 'BEARISH',
-        emaTrend: emaTrend[i],
+        ema8: ema8[i],
+        ema13: ema13[i],
         emaFast: emaFast[i],
+        ema50: ema50[i],
+        emaTrend: emaTrend[i],
         vwap: vwapV[i],
+        rsi: rsiV[i],
         adx: adx[i],
         atr: atrV[i],
         atrState: volLow ? 'LOW' : volExt ? 'EXTREME' : volHigh ? 'HIGH' : 'NORMAL',
@@ -528,11 +608,8 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     signals,
     latest: latestSnapshot,
     series: {
-      st,
-      dir,
-      emaTrend,
-      emaFast,
-      vwap: vwapV
+      st, dir, ema8, ema13, emaFast, ema50, emaTrend, vwap: vwapV,
+      bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV
     }
   };
 }

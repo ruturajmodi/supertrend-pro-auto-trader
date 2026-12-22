@@ -1,6 +1,5 @@
-// js/analytics-engine.js
+// js/analytics-engine.js — v2.1.0
 // Institutional Trading Analytics Engine (Gross vs Net P&L, Equity Curve, Drawdown, Streaks, Breakdowns)
-// Uses ONLY actual stored trade records — zero hardcoded or fabricated metrics.
 
 function istDateKey(tsMs) {
   return new Date((tsMs || Date.now()) + 19800000).toISOString().slice(0, 10);
@@ -19,6 +18,21 @@ function getGross(t) {
 
 function getCharges(t) {
   return Number((Number(t.charges) || 0).toFixed(2));
+}
+
+function getCanvasTheme() {
+  if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') {
+    return { bg: '#FFFFFF', grid: '#EEF1F5', text: '#64748B', bull: '#059669', bear: '#DC2626' };
+  }
+  const cs = getComputedStyle(document.documentElement);
+  const g = (v, fb) => (cs.getPropertyValue(v) || '').trim() || fb;
+  return {
+    bg: g('--chart-bg', '#FFFFFF'),
+    grid: g('--chart-grid', '#EEF1F5'),
+    text: g('--chart-axis-text', '#64748B'),
+    bull: g('--bull', '#059669'),
+    bear: g('--bear', '#DC2626')
+  };
 }
 
 export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
@@ -104,7 +118,6 @@ export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
       curLossStreak = 0;
     }
 
-    // Realized R:R based on initial SL distance
     const initRiskPerUnit = Math.abs((t.originalEntry || 0) - (t.initialSL || 0));
     if (initRiskPerUnit > 0 && Number.isFinite(t.exitPrice)) {
       const move = t.direction === 'LONG' ? (t.exitPrice - t.originalEntry) : (t.originalEntry - t.exitPrice);
@@ -132,7 +145,6 @@ export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
     const mKey = dKey.slice(0, 7);
     monthlyMap.set(mKey, Number(((monthlyMap.get(mKey) || 0) + net).toFixed(2)));
 
-    // ISO week bucket key
     const dObj = new Date(closeTs + 19800000);
     const jan1 = new Date(Date.UTC(dObj.getUTCFullYear(), 0, 1));
     const wk = Math.ceil((((dObj - jan1) / 86400000) + jan1.getUTCDay() + 1) / 7);
@@ -172,25 +184,17 @@ export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
   const avgRR = rrCount > 0 ? Number((rrSum / rrCount).toFixed(2)) : 0;
 
   return {
-    totalTrades,
-    wins,
-    losses,
-    breakeven,
+    totalTrades, wins, losses, breakeven,
     grossPnL: Number(grossPnL.toFixed(2)),
     totalCharges: Number(totalCharges.toFixed(2)),
     netPnL: Number(netPnL.toFixed(2)),
     dailyNetPnL: Number(dailyNetPnL.toFixed(2)),
     weeklyNetPnL: Number(weeklyNetPnL.toFixed(2)),
     monthlyNetPnL: Number(monthlyNetPnL.toFixed(2)),
-    winRate,
-    profitFactor,
-    avgWin,
-    avgLoss,
-    avgRR,
+    winRate, profitFactor, avgWin, avgLoss, avgRR,
     maxDrawdown: Number(maxDrawdown.toFixed(2)),
     maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
-    maxConsecutiveWins,
-    maxConsecutiveLosses,
+    maxConsecutiveWins, maxConsecutiveLosses,
     equityCurve,
     dailySeries: Array.from(dailyMap.entries()).map(([date, pnl]) => ({ date, pnl })),
     weeklySeries: Array.from(weeklyMap.entries()).map(([week, pnl]) => ({ week, pnl })),
@@ -203,6 +207,7 @@ export function computeAnalytics(closedTrades = [], startingCapital = 200000) {
 
 export function renderEquityCanvas(canvas, equityCurve = []) {
   if (!canvas) return;
+  const th = getCanvasTheme();
   const ctx = canvas.getContext('2d');
   const w = Math.max(280, canvas.parentElement?.clientWidth || 500);
   const h = 220;
@@ -212,11 +217,11 @@ export function renderEquityCanvas(canvas, equityCurve = []) {
   canvas.style.width = `${w}px`;
   canvas.style.height = `${h}px`;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#FFFFFF';
+  ctx.fillStyle = th.bg;
   ctx.fillRect(0, 0, w, h);
 
   if (equityCurve.length < 2) {
-    ctx.fillStyle = '#64748B';
+    ctx.fillStyle = th.text;
     ctx.font = '500 12px Inter, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('Close at least 1 trade to render Equity Curve.', w / 2, h / 2);
@@ -237,9 +242,9 @@ export function renderEquityCanvas(canvas, equityCurve = []) {
   const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ph;
   const xOf = (i) => padL + (i / (equityCurve.length - 1)) * pw;
 
-  ctx.strokeStyle = '#EEF1F5';
+  ctx.strokeStyle = th.grid;
   ctx.font = '500 10px "JetBrains Mono", monospace';
-  ctx.fillStyle = '#64748B';
+  ctx.fillStyle = th.text;
   ctx.textAlign = 'right';
   for (let r = 0; r <= 4; r++) {
     const y = padT + (ph / 4) * r;
@@ -251,7 +256,6 @@ export function renderEquityCanvas(canvas, equityCurve = []) {
     ctx.fillText(`₹${Math.round(v).toLocaleString('en-IN')}`, padL - 6, y + 3);
   }
 
-  // Gross dashed line
   ctx.save();
   ctx.strokeStyle = '#94A3B8';
   ctx.lineWidth = 1.2;
@@ -264,10 +268,9 @@ export function renderEquityCanvas(canvas, equityCurve = []) {
   ctx.stroke();
   ctx.restore();
 
-  // Net solid line + light area fill
   const lastNet = equityCurve[equityCurve.length - 1].netEquity;
   const startNet = equityCurve[0].netEquity;
-  const strokeCol = lastNet >= startNet ? '#059669' : '#DC2626';
+  const strokeCol = lastNet >= startNet ? th.bull : th.bear;
   ctx.strokeStyle = strokeCol;
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -280,12 +283,13 @@ export function renderEquityCanvas(canvas, equityCurve = []) {
   ctx.lineTo(xOf(equityCurve.length - 1), padT + ph);
   ctx.lineTo(xOf(0), padT + ph);
   ctx.closePath();
-  ctx.fillStyle = lastNet >= startNet ? 'rgba(5, 150, 105, 0.08)' : 'rgba(220, 38, 38, 0.08)';
+  ctx.fillStyle = lastNet >= startNet ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)';
   ctx.fill();
 }
 
 export function renderDailyPnLCanvas(canvas, dailySeries = []) {
   if (!canvas) return;
+  const th = getCanvasTheme();
   const ctx = canvas.getContext('2d');
   const w = Math.max(280, canvas.parentElement?.clientWidth || 500);
   const h = 220;
@@ -295,11 +299,11 @@ export function renderDailyPnLCanvas(canvas, dailySeries = []) {
   canvas.style.width = `${w}px`;
   canvas.style.height = `${h}px`;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#FFFFFF';
+  ctx.fillStyle = th.bg;
   ctx.fillRect(0, 0, w, h);
 
   if (!dailySeries.length) {
-    ctx.fillStyle = '#64748B';
+    ctx.fillStyle = th.text;
     ctx.font = '500 12px Inter, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('No closed daily P&L records yet.', w / 2, h / 2);
@@ -312,7 +316,7 @@ export function renderDailyPnLCanvas(canvas, dailySeries = []) {
   const maxAbs = Math.max(100, ...dailySeries.map((d) => Math.abs(d.pnl)));
   const zeroY = padT + ph / 2;
 
-  ctx.strokeStyle = '#CBD5E1';
+  ctx.strokeStyle = th.grid;
   ctx.beginPath();
   ctx.moveTo(padL, zeroY);
   ctx.lineTo(w - padR, zeroY);
@@ -326,10 +330,10 @@ export function renderDailyPnLCanvas(canvas, dailySeries = []) {
   dailySeries.forEach((d, idx) => {
     const cx = padL + (idx + 0.5) * barStep;
     const bh = (Math.abs(d.pnl) / maxAbs) * (ph / 2 - 8);
-    ctx.fillStyle = d.pnl >= 0 ? '#059669' : '#DC2626';
+    ctx.fillStyle = d.pnl >= 0 ? th.bull : th.bear;
     const y = d.pnl >= 0 ? zeroY - bh : zeroY;
     ctx.fillRect(cx - barW / 2, y, barW, Math.max(2, bh));
-    ctx.fillStyle = '#64748B';
+    ctx.fillStyle = th.text;
     ctx.fillText(d.date.slice(5), cx, h - 8);
   });
 }
@@ -366,5 +370,5 @@ export function buildTradesCSV(trades = []) {
     t.executionMode || 'PAPER'
   ].map(esc).join(','));
 
-  return '﻿' + [headers.map(esc).join(','), ...rows].join('\r\n');
+  return '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
 }
