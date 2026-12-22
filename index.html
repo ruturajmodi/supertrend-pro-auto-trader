@@ -23,19 +23,22 @@
     .brand { font-weight: 800; font-size: 15px; }
     .badge { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; text-transform: uppercase; display: inline-block; }
     .b-paper { background: var(--indigo-bg); color: var(--indigo); }
+    .b-live { background: var(--red-bg); color: var(--red); }
     .b-green { background: var(--green-bg); color: var(--green); }
     .b-red { background: var(--red-bg); color: var(--red); }
     .b-amber { background: var(--amber-bg); color: var(--amber); }
     main { max-width: 980px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
     .card-title { font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
     .kpi { font-size: 18px; font-weight: 800; }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .btn { border: none; border-radius: 10px; padding: 8px 12px; font-weight: 700; font-size: 12px; cursor: pointer; background: var(--indigo); color: #fff; }
-    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .btn-red { background: var(--red); color: #fff; }
+    .btn-amber { background: var(--amber); color: #fff; }
     .btn-ghost { background: var(--sub); color: var(--text); border: 1px solid var(--border); }
     .inp { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; background: var(--bg); }
+    .field-lbl { font-size: 11px; font-weight: 700; color: var(--muted); display: block; margin-bottom: 4px; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { font-size: 10px; text-transform: uppercase; color: var(--muted); }
@@ -49,10 +52,11 @@
   <header>
     <div>
       <div class="brand">Supertrend Pro Auto Trader</div>
-      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 2 · Feed: AWAITING DATA</div>
+      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 3 · Paper Mode</div>
     </div>
     <div style="display:flex; gap:6px; align-items:center;">
-      <span class="badge b-paper">PAPER MODE</span>
+      <span id="hdr-mode-badge" class="badge b-paper">PAPER MODE</span>
+      <span id="hdr-auto-badge" class="badge b-green">AUTO ON</span>
       <button id="btn-install" class="btn btn-ghost hidden">Install</button>
     </div>
   </header>
@@ -62,9 +66,9 @@
     <section id="tab-dashboard">
       <div class="grid">
         <div class="card"><div class="card-title">Active Instrument</div><div class="kpi" id="dash-symbol">NIFTY</div><div style="font-size:11px;color:var(--muted);" id="dash-meta">NSE · INDEX · Lot 65</div></div>
+        <div class="card"><div class="card-title">Daily Net P&amp;L</div><div class="kpi num" id="dash-pnl">Rs 0.00</div><div style="font-size:11px;color:var(--muted);" id="dash-trades-today">Trades: 0 / 6</div></div>
         <div class="card"><div class="card-title">Supertrend (10,3)</div><div class="kpi" id="dash-st">--</div><div style="font-size:11px;color:var(--muted);" id="dash-htf">HTF 60m: --</div></div>
-        <div class="card"><div class="card-title">ADX / ATR Regime</div><div class="kpi num" id="dash-adx">--</div><div style="font-size:11px;color:var(--muted);" id="dash-atr">ATR: --</div></div>
-        <div class="card"><div class="card-title">Confirmed Signals</div><div class="kpi num" id="dash-sig-count">0</div><div style="font-size:11px;color:var(--muted);" id="dash-warmup">Warm-up: --</div></div>
+        <div class="card"><div class="card-title">Capital / Margin</div><div class="kpi num" id="dash-cap">Rs 2,00,000</div><div style="font-size:11px;color:var(--muted);" id="dash-qty-mode">Mode: RISK_BASED</div></div>
       </div>
 
       <div class="card" style="margin-top:12px;">
@@ -76,7 +80,6 @@
         <div id="dash-rejection" style="margin-top:10px; font-size:12px; color:var(--muted);"></div>
       </div>
 
-      <!-- Phase 2: Clean Levels 6-Level Context Card -->
       <div class="card" style="margin-top:12px;">
         <div class="row" style="margin-bottom:8px;">
           <div class="card-title" style="margin:0;">Clean Levels — 6 Locked Daily Levels (High → Low)</div>
@@ -93,11 +96,11 @@
       </div>
     </section>
 
-    <!-- TAB 2: SIGNALS (Supertrend + Clean Levels Intraday + Swing) -->
+    <!-- TAB 2: SIGNALS -->
     <section id="tab-signals" class="hidden">
       <div class="card">
         <div class="row" style="margin-bottom:10px;">
-          <div class="card-title" style="margin:0;">Primary Engine — Supertrend Pro Signals</div>
+          <div class="card-title" style="margin:0;">Confirmed Signals (Unified Execution)</div>
           <span class="badge b-amber">Quality = Confluence, Not Win %</span>
         </div>
         <div style="overflow-x:auto;">
@@ -105,7 +108,7 @@
             <thead>
               <tr>
                 <th>Time (IST)</th><th>Instrument</th><th>Dir / Tier</th><th>Setup</th>
-                <th>Quality</th><th>Level Context</th><th>Entry / SL</th><th>T1 / T2 / T3</th><th>Action</th>
+                <th>Quality</th><th>Level Context</th><th>Entry / SL</th><th>T1 / T2 / T3</th><th>Execute</th>
               </tr>
             </thead>
             <tbody id="signals-tbody">
@@ -116,22 +119,33 @@
       </div>
 
       <div class="card" style="margin-top:12px;">
-        <div class="card-title">Clean Levels — 5m Intraday Entry Playbook</div>
+        <div class="card-title">Clean Levels — 5m Intraday Playbook</div>
         <div id="playbook-list"></div>
       </div>
 
       <div class="card" style="margin-top:12px;">
-        <div class="card-title">Clean Levels — Multi-Day Swing Setups (Daily Close SL)</div>
+        <div class="card-title">Clean Levels — Multi-Day Swing Setups</div>
         <div id="swing-list"></div>
       </div>
     </section>
 
-    <!-- TAB 3: OPEN TRADES (Central Position Management Engine) -->
+    <!-- TAB 3: OPEN TRADES + EMERGENCY CONTROLS -->
     <section id="tab-trades" class="hidden">
       <div class="card">
+        <div class="card-title">Emergency Execution Controls</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="btn-emg-pause" class="btn btn-amber">Pause Automation</button>
+          <button id="btn-emg-resume" class="btn">Resume Automation</button>
+          <button id="btn-emg-cancel" class="btn btn-ghost">Cancel Pending Orders</button>
+          <button id="btn-emg-exit-all" class="btn btn-red">Exit All Positions</button>
+          <button id="btn-emg-kill-live" class="btn btn-red">Disable Live Mode</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
         <div class="row" style="margin-bottom:10px;">
           <div class="card-title" style="margin:0;">Active Positions (T1→Cost · T2→T1 · T3→Full Exit)</div>
-          <span class="badge b-paper">No Partial Exit by Default</span>
+          <span class="badge b-paper" id="trades-rev-badge">Auto-Reversal: ON</span>
         </div>
         <div id="open-trades-list"></div>
       </div>
@@ -140,21 +154,58 @@
         <div class="card-title">Closed Trade History</div>
         <div id="closed-trades-list"></div>
       </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Execution &amp; Reversal Logs</div>
+        <div id="exec-logs-list" style="max-height:220px; overflow-y:auto; font-size:11.5px;"></div>
+      </div>
     </section>
 
     <!-- TAB 4: SETTINGS -->
     <section id="tab-settings" class="hidden">
       <div class="card">
-        <div class="card-title">Strategy Engine Controls</div>
-        <label class="row" style="padding:6px 0;font-size:13px;"><span>Supertrend Pro Primary Engine</span><input type="checkbox" id="eng-supertrend" /></label>
-        <label class="row" style="padding:6px 0;font-size:13px;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
-        <label class="row" style="padding:6px 0;font-size:13px;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
+        <div class="card-title">Quantity &amp; Risk Management (Both Modes)</div>
+        <div class="grid">
+          <div>
+            <label class="field-lbl">Quantity Mode</label>
+            <select id="cfg-qty-mode" class="inp">
+              <option value="RISK_BASED">Automatic Risk-Based</option>
+              <option value="FIXED">Fixed Lots / Shares</option>
+            </select>
+          </div>
+          <div><label class="field-lbl">Available Capital (Rs)</label><input id="cfg-capital" type="number" class="inp num" /></div>
+          <div><label class="field-lbl">Risk % Per Trade</label><input id="cfg-risk-pct" type="number" step="0.1" class="inp num" /></div>
+          <div><label class="field-lbl">Fixed F&amp;O Lots</label><input id="cfg-fixed-lots" type="number" class="inp num" /></div>
+          <div><label class="field-lbl">Fixed Stock Shares</label><input id="cfg-fixed-shares" type="number" class="inp num" /></div>
+          <div><label class="field-lbl">Max Daily Trades</label><input id="cfg-max-trades" type="number" class="inp num" /></div>
+          <div><label class="field-lbl">Max Daily Loss (Rs)</label><input id="cfg-max-loss" type="number" class="inp num" /></div>
+          <div><label class="field-lbl">Max Open Positions</label><input id="cfg-max-open" type="number" class="inp num" /></div>
+        </div>
+        <label class="row" style="margin-top:10px; font-size:13px;">
+          <span>Automatic Opposite-Signal Reversal (Close-First)</span>
+          <input type="checkbox" id="cfg-auto-rev" />
+        </label>
+        <button id="btn-save-risk" class="btn" style="margin-top:10px;">Save Quantity &amp; Risk Settings</button>
       </div>
 
       <div class="card" style="margin-top:12px;">
-        <div class="card-title">Cloudflare Worker (Market Data &amp; D1 Trade Persistence)</div>
-        <label style="font-size:11px;font-weight:700;color:var(--muted);">Worker URL</label>
-        <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" style="margin:4px 0 10px;" />
+        <div class="card-title">Paper / Live Execution Mode</div>
+        <p style="font-size:12px; color:var(--muted); margin-bottom:10px;">
+          Paper trading is active by default. Live broker execution routes through your Cloudflare Worker (secrets never stored in frontend) and requires explicit activation after every restart.
+        </p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="btn-activate-live" class="btn btn-red">Activate LIVE Broker Mode</button>
+          <button id="btn-switch-paper" class="btn btn-ghost">Switch to PAPER Mode</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Strategy Engine Toggles &amp; Cloudflare Worker</div>
+        <label class="row" style="padding:5px 0;font-size:13px;"><span>Supertrend Pro Primary Engine</span><input type="checkbox" id="eng-supertrend" /></label>
+        <label class="row" style="padding:5px 0;font-size:13px;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
+        <label class="row" style="padding:5px 0;font-size:13px;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
+        <label class="field-lbl" style="margin-top:10px;">Cloudflare Worker URL</label>
+        <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" style="margin-bottom:8px;" />
         <button id="btn-save-worker" class="btn">Save Worker URL</button>
       </div>
 
