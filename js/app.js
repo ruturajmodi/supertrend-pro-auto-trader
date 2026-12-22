@@ -1,3 +1,4 @@
+import { NotificationManager } from './notifications.js';
 // js/app.js — Phase 1 + Phase 2 + Phase 3 Unified Controller
 import { evaluateSupertrendStrategy } from './strategy-supertrend.js';
 import {
@@ -61,7 +62,7 @@ function renderHeader() {
   autoBadge.className = `badge ${execEngine.automationPaused ? 'b-amber' : 'b-green'}`;
 
   document.getElementById('hdr-data-status').textContent =
-    `Phase 3 · Feed: ${state.dataSource} · Store: ${tradeManager.persistenceSource}`;
+    `Phase 4 · Feed: ${state.dataSource} · Store: ${tradeManager.persistenceSource}`;
 }
 
 function renderWatchlist() {
@@ -417,4 +418,71 @@ tradeManager.restoreAndReconcile().then(() => {
   syncSettingsInputs();
   renderAll();
   renderInstrumentSearch();
+});
+
+
+// ---------- Phase 4: Notification Manager & Worker Health Wiring ----------
+function showToast(rec) {
+  const bar = document.getElementById('toast-bar');
+  if (!bar) return;
+  const el = document.createElement('div');
+  el.style.cssText = 'background:#0F172A;color:#F8FAFC;padding:10px 12px;border-radius:10px;font-size:12px;box-shadow:0 8px 20px rgba(0,0,0,0.2);';
+  el.innerHTML = `<strong>${rec.title}</strong><div style="opacity:0.85;margin-top:2px;">${rec.body}</div>`;
+  bar.prepend(el);
+  setTimeout(() => el.remove(), 4500);
+}
+
+const notifMgr = new NotificationManager({
+  workerUrl: state.workerUrl,
+  onInApp: showToast
+});
+
+function syncNotifUI() {
+  document.getElementById('notif-inapp').checked = notifMgr.prefs.inAppEnabled;
+  document.getElementById('notif-tg').checked = notifMgr.prefs.telegramEnabled;
+  document.getElementById('notif-tg-chat').value = notifMgr.prefs.telegramChatId || '';
+  document.getElementById('notif-email').checked = notifMgr.prefs.emailEnabled;
+  document.getElementById('notif-email-to').value = notifMgr.prefs.emailTo || '';
+}
+syncNotifUI();
+
+document.getElementById('btn-enable-push')?.addEventListener('click', async () => {
+  const res = await notifMgr.requestPushPermission();
+  alert(res.ok ? 'Browser Push Notifications enabled!' : `Push not enabled: ${res.reason || res.permission}`);
+});
+
+document.getElementById('btn-save-notif')?.addEventListener('click', () => {
+  notifMgr.setWorkerConfig(state.workerUrl);
+  notifMgr.savePrefs({
+    inAppEnabled: document.getElementById('notif-inapp').checked,
+    telegramEnabled: document.getElementById('notif-tg').checked,
+    telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
+    emailEnabled: document.getElementById('notif-email').checked,
+    emailTo: document.getElementById('notif-email-to').value.trim()
+  });
+  alert('Notification preferences saved.');
+});
+
+document.getElementById('btn-test-notif')?.addEventListener('click', async () => {
+  notifMgr.setWorkerConfig(state.workerUrl);
+  const res = await notifMgr.notify({
+    eventId: `TEST_${Date.now()}`,
+    type: 'NEW_SIGNAL',
+    title: 'Supertrend Pro Test Alert',
+    body: `Channels active for ${state.activeSymbol} (${execEngine.executionMode} mode).`
+  });
+  if (!res.ok) alert(`Notification skipped: ${res.reason}`);
+});
+
+document.getElementById('btn-worker-health')?.addEventListener('click', async () => {
+  const out = document.getElementById('worker-health-out');
+  if (!state.workerUrl) { out.textContent = 'Set Cloudflare Worker URL first.'; return; }
+  out.textContent = 'Checking Worker health...';
+  try {
+    const r = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/health`);
+    const d = await r.json();
+    out.textContent = `Worker OK | D1: ${d.d1Bound} | Telegram: ${d.telegramConfigured} | Email: ${d.emailConfigured} | Broker: ${d.brokerConfigured}`;
+  } catch (err) {
+    out.textContent = `Worker health check failed: ${err.message}`;
+  }
 });

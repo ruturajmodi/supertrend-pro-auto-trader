@@ -1,0 +1,30 @@
+name = "supertrend-pro-auto-trader-worker"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Scheduled Cron Trigger: runs every 1 minute (UTC) for background trade monitoring
+[triggers]
+crons = ["* * * * *"]
+
+# Cloudflare D1 Database Binding (create via: wrangler d1 create st_pro_trader_db)
+[[d1_databases]]
+binding = "DB"
+database_name = "st_pro_trader_db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Durable Object for coordinated position locking & reversal serialization
+[[durable_objects.bindings]]
+name = "TRADE_COORDINATOR"
+class_name = "TradeCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TradeCoordinator"]
+
+# Required Secrets (configure via `wrangler secret put <NAME>` — NEVER commit to GitHub):
+# - APP_API_SECRET          (optional API key to protect write endpoints)
+# - TELEGRAM_BOT_TOKEN      (from @BotFather)
+# - TELEGRAM_CHAT_ID        (default Telegram chat ID)
+# - RESEND_API_KEY          (for email notifications via Resend)
+# - EMAIL_FROM              (verified sender, e.g. alerts@yourdomain.com)
+# - BROKER_ACCESS_TOKEN     (Upstox / Dhan / Kite live token)
