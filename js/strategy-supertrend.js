@@ -1,8 +1,8 @@
 // js/strategy-supertrend.js
 // Exact 1:1 JavaScript port of Supertrend_Pro_Nifty_Signal_V2 (Final).pine
+// Phase 1 module retained unchanged in Phase 2.
 
 export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
-  // Setups
   stLen: 10,
   stMult: 3.0,
   useFlip: true,
@@ -14,7 +14,6 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   revLen: 20,
   gapBars: 5,
 
-  // Trend & strength gates
   useTrendEma: true,
   emaLen: 200,
   useHtf: true,
@@ -23,7 +22,6 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   adxLen: 14,
   adxMin: 18.0,
 
-  // Volatility regime
   atrLen: 14,
   atrAvgLen: 50,
   atrLowR: 0.6,
@@ -32,7 +30,6 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   blockLow: true,
   blockExt: true,
 
-  // Quality score (confluence count, not a win probability)
   useVwap: true,
   bodyMinPct: 50.0,
   closeLocPct: 65.0,
@@ -40,23 +37,20 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   minScore: 5,
   strongScore: 6,
 
-  // Session (IST exchange time)
   useSess: true,
-  sessStartMin: 9 * 60 + 30,  // 09:30
-  sessEndMin: 15 * 60 + 15,   // 15:15
+  sessStartMin: 9 * 60 + 30,
+  sessEndMin: 15 * 60 + 15,
   skipExpiry: false,
-  expiryDow: 3, // Pine dayofweek: 1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat
+  expiryDow: 3,
 
-  // Reference levels
   slMult: 1.5,
   t1R: 1.0,
   t2R: 2.0,
   t3R: 3.0,
   strikeStp: 50,
-  strikeMode: 'ATM', // 'ATM' | '1-step ITM' | '1-step OTM'
+  strikeMode: 'ATM',
   basisAdj: 0.0,
 
-  // Warm-up requirement (EMA 200 + ATR 50)
   minWarmupBars: 205
 });
 
@@ -147,7 +141,6 @@ function calcATR(bars, len) {
   return calcRMA(calcTrueRange(bars), len);
 }
 
-// Pine v6 ta.supertrend(factor, atrPeriod): dir < 0 is uptrend, dir > 0 is downtrend
 function calcSupertrend(bars, factor, atrLen) {
   const n = bars.length;
   const atr = calcATR(bars, atrLen);
@@ -468,6 +461,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
         seenSignalIds.add(signalId);
         signals.push({
           id: signalId,
+          strategyId: 'SUPERTREND_PRO_V2',
           instrument: instrument.symbol,
           category: instrument.category,
           direction: isL ? 'LONG' : 'SHORT',

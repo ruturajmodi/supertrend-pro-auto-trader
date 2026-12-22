@@ -1,19 +1,12 @@
-# Supertrend Pro Auto Trader — Phase 1
+# Supertrend Pro Auto Trader — Phase 2
 
-Mobile-first PWA trading workstation powered by `Supertrend_Pro_Nifty_Signal_V2 (Final).pine`.
+Retains all Phase 1 features and adds:
+- **Clean Levels Engine** (`js/clean-levels.js`): Exact v6.10 Daily Pivots, CPR, Classic R1/R2/S1/S2, Camarilla H3/H4/H5/L3/L4, 0.18% confluence clustering, 6 locked levels, 5m Intraday Playbook, and Multi-Day Swing Setups.
+- **Unified Strategy View**: Supertrend Pro remains the primary signal engine (unmodified); Clean Levels adds market context, S/R confluence tags, and independent intraday/swing setups with individual engine toggles.
+- **Central Trade Management** (`js/trade-manager.js`): Unified position manager with T1→Cost trailing SL, T2→T1 trailing SL, T3→Full Exit, SL→Full Exit, safe same-direction signal updates, close-first opposite-signal reversal hook, and D1/localStorage persistence.
+- **Cloudflare Worker + D1 Schema** (`worker/worker.js`, `worker/schema.sql`).
 
-## Quick Deploy (GitHub Desktop + GitHub Pages)
-1. Extract this ZIP into your local GitHub repository folder.
-2. Open **GitHub Desktop**, commit all files, and click **Push origin**.
-3. On GitHub, go to **Settings → Pages → Build and deployment**, set **Source** to **Deploy from a branch**, choose `main` / `/ (root)`, and click **Save**.
-4. Open your live GitHub Pages URL (`https://<username>.github.io/<repo>/`).
-
-## Cloudflare Worker Setup (Optional Live/Delayed OHLC)
-1. Open Cloudflare Dashboard → **Workers & Pages** → **Create Worker**.
-2. Paste the code from `worker/worker.js` and deploy.
-3. Copy your `https://...workers.dev` URL into the app's **Settings → Cloudflare Worker URL**.
-
-## Phase 1 Validation (TradingView CSV)
-1. In TradingView (5m NIFTY chart), click **Export chart data...** (at least 250 bars).
-2. Upload the CSV in the app's **Dashboard → Phase 1 Validation** card.
-3. Verify timestamps, direction, quality score, SL, and T1/T2/T3 in the **Signals** tab.
+## Deploy via GitHub Desktop
+1. Extract this ZIP into your repository root (overwriting Phase 1 files).
+2. Commit and Push in **GitHub Desktop**.
+3. Update your Cloudflare Worker with `worker/worker.js` (and run `worker/schema.sql` on your D1 database if enabling backend trade persistence).

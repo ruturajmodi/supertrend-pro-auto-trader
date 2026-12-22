@@ -1,4 +1,4 @@
-const CACHE_NAME = 'st-pro-trader-phase1-v1';
+const CACHE_NAME = 'st-pro-trader-phase2-v1';
 const ASSETS = [
   './',
   './index.html',
@@ -6,7 +6,9 @@ const ASSETS = [
   './assets/icon.svg',
   './js/app.js',
   './js/market-data.js',
-  './js/strategy-supertrend.js'
+  './js/strategy-supertrend.js',
+  './js/clean-levels.js',
+  './js/trade-manager.js'
 ];
 
 self.addEventListener('install', (event) => {

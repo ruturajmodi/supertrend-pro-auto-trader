@@ -1,26 +1,23 @@
 // js/market-data.js
-// Unified Instrument Master & Market Data Adapters (Phase 1)
+// Unified Instrument Master & Market Data Adapters (Phase 1 + Phase 2 Daily OHLC)
 
 export const INSTRUMENT_MASTER = [
-  // Indices (2026 NSE/BSE Lot Sizes)
-  { symbol: 'NIFTY', yahoo: '^NSEI', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, expiry: 'TUE (Weekly)', status: 'ACTIVE' },
-  { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, expiry: 'TUE (Monthly)', status: 'ACTIVE' },
-  { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, expiry: 'TUE (Monthly)', status: 'ACTIVE' },
-  { symbol: 'SENSEX', yahoo: '^BSESN', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, expiry: 'THU (Weekly)', status: 'ACTIVE' },
+  { symbol: 'NIFTY', yahoo: '^NSEI', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Weekly)', status: 'ACTIVE' },
+  { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', status: 'ACTIVE' },
+  { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', status: 'ACTIVE' },
+  { symbol: 'SENSEX', yahoo: '^BSESN', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'THU (Weekly)', status: 'ACTIVE' },
 
-  // NSE / F&O Stocks
-  { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
-  { symbol: 'HDFCBANK', yahoo: 'HDFCBANK.NS', name: 'HDFC Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 650, strikeStep: 20, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
-  { symbol: 'ICICIBANK', yahoo: 'ICICIBANK.NS', name: 'ICICI Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 700, strikeStep: 20, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
-  { symbol: 'INFY', yahoo: 'INFY.NS', name: 'Infosys', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 400, strikeStep: 20, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
-  { symbol: 'TCS', yahoo: 'TCS.NS', name: 'TCS', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 225, strikeStep: 50, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
-  { symbol: 'SBIN', yahoo: 'SBIN.NS', name: 'State Bank of India', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 750, strikeStep: 10, precision: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'HDFCBANK', yahoo: 'HDFCBANK.NS', name: 'HDFC Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 650, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'ICICIBANK', yahoo: 'ICICIBANK.NS', name: 'ICICI Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 700, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'INFY', yahoo: 'INFY.NS', name: 'Infosys', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 400, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'TCS', yahoo: 'TCS.NS', name: 'TCS', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 225, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
+  { symbol: 'SBIN', yahoo: 'SBIN.NS', name: 'State Bank of India', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 750, strikeStep: 10, precision: 2, levelDecimals: 2, expiry: 'N/A', status: 'ACTIVE' },
 
-  // Index & Stock Option Contracts
-  { symbol: 'NIFTY29DEC2625800CE', underlying: 'NIFTY', name: 'NIFTY 25800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'CE', lotSize: 65, precision: 2, status: 'ACTIVE' },
-  { symbol: 'NIFTY29DEC2625800PE', underlying: 'NIFTY', name: 'NIFTY 25800 PE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'PE', lotSize: 65, precision: 2, status: 'ACTIVE' },
-  { symbol: 'BANKNIFTY29DEC2657800CE', underlying: 'BANKNIFTY', name: 'BANKNIFTY 57800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 57800, optionType: 'CE', lotSize: 30, precision: 2, status: 'ACTIVE' },
-  { symbol: 'HDFCBANK29DEC261740CE', underlying: 'HDFCBANK', name: 'HDFCBANK 1740 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1740, optionType: 'CE', lotSize: 650, precision: 2, status: 'ACTIVE' }
+  { symbol: 'NIFTY29DEC2625800CE', underlying: 'NIFTY', name: 'NIFTY 25800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'CE', lotSize: 65, precision: 2, levelDecimals: 2, status: 'ACTIVE' },
+  { symbol: 'NIFTY29DEC2625800PE', underlying: 'NIFTY', name: 'NIFTY 25800 PE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 25800, optionType: 'PE', lotSize: 65, precision: 2, levelDecimals: 2, status: 'ACTIVE' },
+  { symbol: 'BANKNIFTY29DEC2657800CE', underlying: 'BANKNIFTY', name: 'BANKNIFTY 57800 CE', category: 'INDEX_OPT', type: 'OPTIDX', exchange: 'NFO', expiry: '2026-12-29', strike: 57800, optionType: 'CE', lotSize: 30, precision: 2, levelDecimals: 2, status: 'ACTIVE' },
+  { symbol: 'HDFCBANK29DEC261740CE', underlying: 'HDFCBANK', name: 'HDFCBANK 1740 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1740, optionType: 'CE', lotSize: 650, precision: 2, levelDecimals: 2, status: 'ACTIVE' }
 ];
 
 export function searchInstruments(query, category = 'ALL') {
@@ -54,6 +51,7 @@ export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', r
     if ([o, h, l, c].some((x) => x == null || !Number.isFinite(x))) continue;
     bars.push({
       time: ts[i] * 1000,
+      date: new Date(ts[i] * 1000 + 19800000).toISOString().slice(0, 10),
       open: o,
       high: h,
       low: l,
@@ -103,7 +101,11 @@ export function parseTradingViewCSV(csvText) {
     const volume = idx.volume >= 0 ? (Number(cols[idx.volume]) || 0) : 0;
 
     if (!Number.isFinite(ts) || !Number.isFinite(close)) continue;
-    bars.push({ time: ts, open, high, low, close, volume, confirmed: true });
+    bars.push({
+      time: ts,
+      date: new Date(ts + 19800000).toISOString().slice(0, 10),
+      open, high, low, close, volume, confirmed: true
+    });
   }
   return { source: 'CSV_VALIDATION', bars };
 }
@@ -111,18 +113,10 @@ export function parseTradingViewCSV(csvText) {
 export function resampleToHTF(bars, htfMinutes = 60) {
   const bucketMs = htfMinutes * 60 * 1000;
   const map = new Map();
-
   for (const b of bars) {
     const bucketStart = Math.floor(b.time / bucketMs) * bucketMs;
     if (!map.has(bucketStart)) {
-      map.set(bucketStart, {
-        time: bucketStart,
-        open: b.open,
-        high: b.high,
-        low: b.low,
-        close: b.close,
-        volume: b.volume || 0
-      });
+      map.set(bucketStart, { time: bucketStart, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume || 0 });
     } else {
       const cur = map.get(bucketStart);
       cur.high = Math.max(cur.high, b.high);
@@ -132,4 +126,23 @@ export function resampleToHTF(bars, htfMinutes = 60) {
     }
   }
   return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Derive completed daily OHLC candles from intraday bars when only an intraday CSV is uploaded.
+ */
+export function resampleToDaily(bars) {
+  const map = new Map();
+  for (const b of bars) {
+    const dateKey = b.date || new Date(b.time + 19800000).toISOString().slice(0, 10);
+    if (!map.has(dateKey)) {
+      map.set(dateKey, { date: dateKey, time: b.time, open: b.open, high: b.high, low: b.low, close: b.close });
+    } else {
+      const cur = map.get(dateKey);
+      cur.high = Math.max(cur.high, b.high);
+      cur.low = Math.min(cur.low, b.low);
+      cur.close = b.close;
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
 }

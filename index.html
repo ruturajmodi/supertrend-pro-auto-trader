@@ -26,11 +26,11 @@
     .b-green { background: var(--green-bg); color: var(--green); }
     .b-red { background: var(--red-bg); color: var(--red); }
     .b-amber { background: var(--amber-bg); color: var(--amber); }
-    main { max-width: 960px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    main { max-width: 980px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
     .card-title { font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
-    .kpi { font-size: 19px; font-weight: 800; }
+    .kpi { font-size: 18px; font-weight: 800; }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .btn { border: none; border-radius: 10px; padding: 8px 12px; font-weight: 700; font-size: 12px; cursor: pointer; background: var(--indigo); color: #fff; }
     .btn:disabled { opacity: 0.6; cursor: wait; }
@@ -49,7 +49,7 @@
   <header>
     <div>
       <div class="brand">Supertrend Pro Auto Trader</div>
-      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 1 · Feed: AWAITING DATA</div>
+      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 2 · Feed: AWAITING DATA</div>
     </div>
     <div style="display:flex; gap:6px; align-items:center;">
       <span class="badge b-paper">PAPER MODE</span>
@@ -76,22 +76,28 @@
         <div id="dash-rejection" style="margin-top:10px; font-size:12px; color:var(--muted);"></div>
       </div>
 
+      <!-- Phase 2: Clean Levels 6-Level Context Card -->
       <div class="card" style="margin-top:12px;">
-        <div class="card-title">Phase 1 Validation — TradingView OHLC CSV Comparator</div>
-        <p style="font-size:12px; color:var(--muted); margin-bottom:8px;">
-          Upload TradingView exported CSV (<code>time,open,high,low,close,Volume</code>) to verify Supertrend, EMA 200/21, ADX, ATR, HTF, Quality Score, and Signals 1:1 against TradingView.
-        </p>
+        <div class="row" style="margin-bottom:8px;">
+          <div class="card-title" style="margin:0;">Clean Levels — 6 Locked Daily Levels (High → Low)</div>
+          <span style="font-size:11px;color:var(--muted);" class="num" id="cl-ohlc-meta">--</span>
+        </div>
+        <div id="cl-ladder-body"></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">CSV Validation (Supertrend + Clean Levels)</div>
         <input type="file" id="csv-file" accept=".csv" class="inp" style="margin-bottom:8px;" />
-        <button id="btn-validate-csv" class="btn">Run Phase 1 CSV Validation</button>
+        <button id="btn-validate-csv" class="btn">Run CSV Validation</button>
         <div id="csv-validation-out" style="margin-top:10px; font-size:12px;"></div>
       </div>
     </section>
 
-    <!-- TAB 2: SIGNALS -->
+    <!-- TAB 2: SIGNALS (Supertrend + Clean Levels Intraday + Swing) -->
     <section id="tab-signals" class="hidden">
       <div class="card">
         <div class="row" style="margin-bottom:10px;">
-          <div class="card-title" style="margin:0;">Confirmed Signals (Closed-Candle Only)</div>
+          <div class="card-title" style="margin:0;">Primary Engine — Supertrend Pro Signals</div>
           <span class="badge b-amber">Quality = Confluence, Not Win %</span>
         </div>
         <div style="overflow-x:auto;">
@@ -99,38 +105,61 @@
             <thead>
               <tr>
                 <th>Time (IST)</th><th>Instrument</th><th>Dir / Tier</th><th>Setup</th>
-                <th>Quality</th><th>Entry</th><th>SL</th><th>T1 / T2 / T3</th>
+                <th>Quality</th><th>Level Context</th><th>Entry / SL</th><th>T1 / T2 / T3</th><th>Action</th>
               </tr>
             </thead>
             <tbody id="signals-tbody">
-              <tr><td colspan="8" style="color:var(--muted);">No signals evaluated yet.</td></tr>
+              <tr><td colspan="9" style="color:var(--muted);">No signals evaluated yet.</td></tr>
             </tbody>
           </table>
         </div>
       </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Clean Levels — 5m Intraday Entry Playbook</div>
+        <div id="playbook-list"></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Clean Levels — Multi-Day Swing Setups (Daily Close SL)</div>
+        <div id="swing-list"></div>
+      </div>
     </section>
 
-    <!-- TAB 3: OPEN TRADES -->
+    <!-- TAB 3: OPEN TRADES (Central Position Management Engine) -->
     <section id="tab-trades" class="hidden">
       <div class="card">
-        <div class="card-title">Open Trades &amp; Central Position Manager</div>
-        <p style="font-size:12px; color:var(--muted);">
-          Trade execution, T1/T2 trailing SL, T3 full exit, and opposite-signal reversal state machine activate in Phase 2 &amp; Phase 3 after Phase 1 signal validation passes.
-        </p>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="card-title" style="margin:0;">Active Positions (T1→Cost · T2→T1 · T3→Full Exit)</div>
+          <span class="badge b-paper">No Partial Exit by Default</span>
+        </div>
+        <div id="open-trades-list"></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Closed Trade History</div>
+        <div id="closed-trades-list"></div>
       </div>
     </section>
 
     <!-- TAB 4: SETTINGS -->
     <section id="tab-settings" class="hidden">
       <div class="card">
-        <div class="card-title">Market Data Worker</div>
-        <label style="font-size:11px;font-weight:700;color:var(--muted);">Cloudflare Worker URL (OHLC Proxy)</label>
+        <div class="card-title">Strategy Engine Controls</div>
+        <label class="row" style="padding:6px 0;font-size:13px;"><span>Supertrend Pro Primary Engine</span><input type="checkbox" id="eng-supertrend" /></label>
+        <label class="row" style="padding:6px 0;font-size:13px;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
+        <label class="row" style="padding:6px 0;font-size:13px;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Cloudflare Worker (Market Data &amp; D1 Trade Persistence)</div>
+        <label style="font-size:11px;font-weight:700;color:var(--muted);">Worker URL</label>
         <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" style="margin:4px 0 10px;" />
         <button id="btn-save-worker" class="btn">Save Worker URL</button>
       </div>
 
       <div class="card" style="margin-top:12px;">
-        <div class="card-title">Instrument Master Search (Stocks, Indices, Options)</div>
+        <div class="card-title">Instrument Master Search</div>
         <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, HDFCBANK, CE/PE..." style="margin-bottom:10px;" />
         <div id="inst-search-results" style="display:flex; flex-direction:column; gap:6px;"></div>
       </div>

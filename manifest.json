@@ -1,7 +1,7 @@
 {
   "name": "Supertrend Pro Auto Trader",
   "short_name": "ST Pro Trader",
-  "description": "Lightweight, responsive PWA trading workstation powered by Supertrend Pro V2",
+  "description": "Lightweight, responsive PWA trading workstation powered by Supertrend Pro V2 and Clean Levels",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
