@@ -366,6 +366,5 @@ export function buildTradesCSV(trades = []) {
     t.executionMode || 'PAPER'
   ].map(esc).join(','));
 
-  return '﻿' + [headers.map(esc).join(','), ...rows].join('
-');
+  return '﻿' + [headers.map(esc).join(','), ...rows].join('\r\n');
 }

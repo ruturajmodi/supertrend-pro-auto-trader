@@ -1,4 +1,4 @@
-const CACHE_NAME = 'st-pro-workstation-v2.0.0';
+const CACHE_NAME = 'st-pro-workstation-v2.0.1';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/icon.svg',
   './css/tokens.css', './css/workstation.css',

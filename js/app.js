@@ -456,14 +456,7 @@ function switchWorkspaceMode(targetMode) {
       alert('Configure and verify your Cloudflare Worker URL first.');
       return false;
     }
-    const ok = confirm(
-      'LIVE TRADING ACTIVATION WARNING:
-
-' +
-      'Real orders will be submitted to Sahi via your Cloudflare Worker & registered Static-IP Execution Gateway.
-' +
-      'Confirm you have verified broker authentication, risk limits, and static IP registration.'
-    );
+    const ok = confirm('LIVE TRADING ACTIVATION WARNING:\n\nReal orders will be submitted to Sahi via your Cloudflare Worker & registered Static-IP Execution Gateway.\nConfirm you have verified broker authentication, risk limits, and static IP registration.');
     if (!ok) return false;
     const res = execEngine.enableLiveMode(true, {
       requireStaticIp: uiPrefs.enforceStaticIpGate,

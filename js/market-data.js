@@ -128,8 +128,7 @@ export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MIN
 }
 
 export function parseTradingViewCSV(csvText) {
-  const lines = csvText.trim().split(/?
-/);
+  const lines = csvText.trim().split(/\r?\n/);
   if (lines.length < 2) throw new Error('CSV must include header and OHLC rows');
   const headers = lines[0].toLowerCase().split(',').map((h) => h.trim());
 
