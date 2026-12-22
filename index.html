@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#F8FAFC" />
+  <title>Supertrend Pro Auto Trader</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #F8FAFC; --card: #FFFFFF; --sub: #F1F5F9; --border: #E2E8F0;
+      --text: #0F172A; --muted: #64748B; --indigo: #4F46E5; --indigo-bg: #EEF2FF;
+      --green: #059669; --green-bg: #ECFDF5; --red: #E11D48; --red-bg: #FFF1F2;
+      --amber: #D97706; --amber-bg: #FEF3C7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: var(--bg); color: var(--text); padding-bottom: 76px; }
+    .num { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    header { background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 16px; position: sticky; top: 0; z-index: 20; display: flex; justify-content: space-between; align-items: center; }
+    .brand { font-weight: 800; font-size: 15px; }
+    .badge { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; text-transform: uppercase; display: inline-block; }
+    .b-paper { background: var(--indigo-bg); color: var(--indigo); }
+    .b-green { background: var(--green-bg); color: var(--green); }
+    .b-red { background: var(--red-bg); color: var(--red); }
+    .b-amber { background: var(--amber-bg); color: var(--amber); }
+    main { max-width: 960px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
+    .card-title { font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
+    .kpi { font-size: 19px; font-weight: 800; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn { border: none; border-radius: 10px; padding: 8px 12px; font-weight: 700; font-size: 12px; cursor: pointer; background: var(--indigo); color: #fff; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .btn-ghost { background: var(--sub); color: var(--text); border: 1px solid var(--border); }
+    .inp { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; background: var(--bg); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+    .hidden { display: none !important; }
+    nav.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px; z-index: 30; }
+    nav.bottom-nav button { border: none; background: none; padding: 9px 4px; font-size: 11px; font-weight: 700; color: var(--muted); cursor: pointer; border-radius: 10px; }
+    nav.bottom-nav button.active { background: var(--indigo-bg); color: var(--indigo); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand">Supertrend Pro Auto Trader</div>
+      <div style="font-size:11px; color:var(--muted);" id="hdr-data-status">Phase 1 · Feed: AWAITING DATA</div>
+    </div>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <span class="badge b-paper">PAPER MODE</span>
+      <button id="btn-install" class="btn btn-ghost hidden">Install</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- TAB 1: DASHBOARD -->
+    <section id="tab-dashboard">
+      <div class="grid">
+        <div class="card"><div class="card-title">Active Instrument</div><div class="kpi" id="dash-symbol">NIFTY</div><div style="font-size:11px;color:var(--muted);" id="dash-meta">NSE · INDEX · Lot 65</div></div>
+        <div class="card"><div class="card-title">Supertrend (10,3)</div><div class="kpi" id="dash-st">--</div><div style="font-size:11px;color:var(--muted);" id="dash-htf">HTF 60m: --</div></div>
+        <div class="card"><div class="card-title">ADX / ATR Regime</div><div class="kpi num" id="dash-adx">--</div><div style="font-size:11px;color:var(--muted);" id="dash-atr">ATR: --</div></div>
+        <div class="card"><div class="card-title">Confirmed Signals</div><div class="kpi num" id="dash-sig-count">0</div><div style="font-size:11px;color:var(--muted);" id="dash-warmup">Warm-up: --</div></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="row" style="margin-bottom:8px;">
+          <div class="card-title" style="margin:0;">Watchlist</div>
+          <button id="btn-run-fetch" class="btn">Fetch &amp; Evaluate</button>
+        </div>
+        <div id="watchlist-chips" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+        <div id="dash-rejection" style="margin-top:10px; font-size:12px; color:var(--muted);"></div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Phase 1 Validation — TradingView OHLC CSV Comparator</div>
+        <p style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+          Upload TradingView exported CSV (<code>time,open,high,low,close,Volume</code>) to verify Supertrend, EMA 200/21, ADX, ATR, HTF, Quality Score, and Signals 1:1 against TradingView.
+        </p>
+        <input type="file" id="csv-file" accept=".csv" class="inp" style="margin-bottom:8px;" />
+        <button id="btn-validate-csv" class="btn">Run Phase 1 CSV Validation</button>
+        <div id="csv-validation-out" style="margin-top:10px; font-size:12px;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SIGNALS -->
+    <section id="tab-signals" class="hidden">
+      <div class="card">
+        <div class="row" style="margin-bottom:10px;">
+          <div class="card-title" style="margin:0;">Confirmed Signals (Closed-Candle Only)</div>
+          <span class="badge b-amber">Quality = Confluence, Not Win %</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (IST)</th><th>Instrument</th><th>Dir / Tier</th><th>Setup</th>
+                <th>Quality</th><th>Entry</th><th>SL</th><th>T1 / T2 / T3</th>
+              </tr>
+            </thead>
+            <tbody id="signals-tbody">
+              <tr><td colspan="8" style="color:var(--muted);">No signals evaluated yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: OPEN TRADES -->
+    <section id="tab-trades" class="hidden">
+      <div class="card">
+        <div class="card-title">Open Trades &amp; Central Position Manager</div>
+        <p style="font-size:12px; color:var(--muted);">
+          Trade execution, T1/T2 trailing SL, T3 full exit, and opposite-signal reversal state machine activate in Phase 2 &amp; Phase 3 after Phase 1 signal validation passes.
+        </p>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS -->
+    <section id="tab-settings" class="hidden">
+      <div class="card">
+        <div class="card-title">Market Data Worker</div>
+        <label style="font-size:11px;font-weight:700;color:var(--muted);">Cloudflare Worker URL (OHLC Proxy)</label>
+        <input id="inp-worker" class="inp" placeholder="https://your-worker.workers.dev" style="margin:4px 0 10px;" />
+        <button id="btn-save-worker" class="btn">Save Worker URL</button>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">Instrument Master Search (Stocks, Indices, Options)</div>
+        <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, HDFCBANK, CE/PE..." style="margin-bottom:10px;" />
+        <div id="inst-search-results" style="display:flex; flex-direction:column; gap:6px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button data-nav="dashboard" class="active">Dashboard</button>
+    <button data-nav="signals">Signals</button>
+    <button data-nav="trades">Open Trades</button>
+    <button data-nav="settings">Settings</button>
+  </nav>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
