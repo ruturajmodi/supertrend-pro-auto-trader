@@ -1,11 +1,14 @@
-// js/market-data.js — v2.1.0
-// Unified Instrument Master & Market Data Adapters (Yahoo via Worker + Angel One via Worker + CSV)
+// js/market-data.js — v2.2.0
+// Unified Instrument Master & Multi-Tier Live Market Data Adapters
+// Supports Angel One SmartAPI via Worker, Cloudflare Worker Batch /api/quotes,
+// Worker Legacy Proxy, Zero-Config Public Proxy fallback (never fake prices), and CSV.
 
 export const INSTRUMENT_MASTER = [
   { symbol: 'NIFTY', yahoo: '^NSEI', angelToken: '99926000', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', angelToken: '99926009', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', angelToken: '99926037', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'SENSEX', yahoo: '^BSESN', angelToken: '99919000', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'THU (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'MIDCPNIFTY', yahoo: 'NIFTY_MID_SELECT.NS', angelToken: '99926074', name: 'MIDCAP NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 120, strikeStep: 25, precision: 2, levelDecimals: 0, expiry: 'MON (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
   { symbol: 'INDIAVIX', yahoo: '^INDIAVIX', angelToken: '99926017', name: 'India VIX', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 1, strikeStep: 1, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: [], status: 'ACTIVE' },
 
   { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', angelToken: '2885', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
@@ -29,7 +32,12 @@ export const INSTRUMENT_MASTER = [
   { symbol: 'RELIANCE29DEC261300CE', underlying: 'RELIANCE', name: 'RELIANCE 1300 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1300, optionType: 'CE', lotSize: 500, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' }
 ];
 
-export const MARKET_OVERVIEW_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'INDIAVIX', 'SENSEX'];
+export const MARKET_OVERVIEW_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MIDCPNIFTY', 'INDIAVIX'];
+
+const PUBLIC_PROXIES = [
+  (targetUrl) => `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
+  (targetUrl) => `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`
+];
 
 export function searchInstruments(query, category = 'ALL') {
   const q = String(query || '').trim().toUpperCase();
@@ -49,12 +57,7 @@ export function getInstrumentBySymbol(symbol) {
   return INSTRUMENT_MASTER.find((i) => i.symbol === symbol) || null;
 }
 
-export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', range = '5d') {
-  const cleanUrl = workerUrl.replace(/\/+$/, '');
-  const url = `${cleanUrl}/?symbol=${encodeURIComponent(yahooSymbol)}&range=${range}&interval=${interval}&_t=${Date.now()}`;
-  const res = await fetch(url, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`Worker HTTP ${res.status}`);
-  const json = await res.json();
+function parseYahooChartJson(json, sourceLabel) {
   const result = json?.chart?.result?.[0];
   if (!result) throw new Error('Invalid OHLC payload');
 
@@ -68,10 +71,7 @@ export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', r
     bars.push({
       time: ts[i] * 1000,
       date: new Date(ts[i] * 1000 + 19800000).toISOString().slice(0, 10),
-      open: o,
-      high: h,
-      low: l,
-      close: c,
+      open: o, high: h, low: l, close: c,
       volume: Number.isFinite(v) ? v : 0,
       confirmed: i < ts.length - 1
     });
@@ -83,15 +83,45 @@ export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', r
   const change = (Number.isFinite(ltp) && Number.isFinite(prevClose)) ? Number((ltp - prevClose).toFixed(2)) : null;
   const changePct = (Number.isFinite(change) && prevClose > 0) ? Number(((change / prevClose) * 100).toFixed(2)) : null;
 
-  return {
-    source: 'DELAYED (Yahoo)',
-    bars,
-    ltp,
-    prevClose,
-    change,
-    changePct,
-    fetchedAt: Date.now()
-  };
+  return { source: sourceLabel, bars, ltp, prevClose, change, changePct, fetchedAt: Date.now() };
+}
+
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
+  const ctrl = new AbortController();
+  const id = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(id);
+  }
+}
+
+async function fetchYahooViaPublicProxy(yahooSymbol, interval = '5m', range = '5d') {
+  const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+  let lastErr = null;
+  for (const build of PUBLIC_PROXIES) {
+    try {
+      const res = await fetchWithTimeout(build(upstream), {}, 4500);
+      if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
+      const json = await res.json();
+      return parseYahooChartJson(json, 'PUBLIC FEED (Delayed)');
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Public market feed unavailable — configure Cloudflare Worker URL in Settings.');
+}
+
+export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', range = '5d') {
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl) {
+    return fetchYahooViaPublicProxy(yahooSymbol, interval, range);
+  }
+  const url = `${cleanUrl}/?symbol=${encodeURIComponent(yahooSymbol)}&range=${range}&interval=${interval}&_t=${Date.now()}`;
+  const res = await fetchWithTimeout(url, {}, 6500);
+  if (!res.ok) throw new Error(`Worker HTTP ${res.status}`);
+  const json = await res.json();
+  return parseYahooChartJson(json, 'DELAYED (Yahoo via Worker)');
 }
 
 export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '') {
@@ -99,11 +129,9 @@ export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MIN
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
   const url = `${cleanUrl}/api/angel/candles?exchange=${encodeURIComponent(instrument.exchange)}&symboltoken=${encodeURIComponent(instrument.angelToken || '')}&interval=${encodeURIComponent(interval)}`;
-  const res = await fetch(url, { cache: 'no-store', headers });
+  const res = await fetchWithTimeout(url, { headers }, 6000);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || `Angel One proxy HTTP ${res.status}`);
-  }
+  if (!res.ok || !data.ok) throw new Error(data.error || `Angel One proxy HTTP ${res.status}`);
   return {
     source: 'LIVE (Angel One)',
     bars: data.bars || [],
@@ -113,6 +141,135 @@ export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MIN
     changePct: data.changePct ?? null,
     fetchedAt: Date.now()
   };
+}
+
+/**
+ * Ultra-fast batch live quote fetcher for 0.5s / 1s broker-like live streaming.
+ * Priority:
+ * 1. Angel One SmartAPI batch quote via Worker (when connected & selected)
+ * 2. Cloudflare Worker v2.2 `/api/quotes` single-call batch endpoint
+ * 3. Cloudflare Worker legacy `/?symbol=...&fast=1` parallel fallback
+ * 4. Public read-only CORS proxy fallback when Worker URL is not configured yet (never fake prices)
+ */
+export async function fetchBatchQuotes(workerUrl, symbols = MARKET_OVERVIEW_SYMBOLS, options = {}) {
+  const t0 = performance.now();
+  const insts = symbols.map((s) => getInstrumentBySymbol(s)).filter((i) => i && (i.yahoo || i.angelToken));
+  if (!insts.length) return { ok: false, quotes: {}, source: 'NONE', latencyMs: 0 };
+
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  const apiSecret = options.apiSecret || '';
+
+  // 1. Angel One SmartAPI Batch Quote (True real-time broker LTP)
+  if (cleanUrl && options.useAngel && options.angelConnected) {
+    try {
+      const exchangeTokens = {};
+      const tokenToSym = new Map();
+      insts.forEach((i) => {
+        if (!i.angelToken) return;
+        const ex = i.exchange === 'BSE' ? 'BSE' : 'NSE';
+        if (!exchangeTokens[ex]) exchangeTokens[ex] = [];
+        exchangeTokens[ex].push(i.angelToken);
+        tokenToSym.set(String(i.angelToken), i.symbol);
+      });
+      if (tokenToSym.size > 0) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiSecret) headers['X-API-Key'] = apiSecret;
+        const res = await fetchWithTimeout(`${cleanUrl}/api/angel/quotes`, {
+          method: 'POST', headers, body: JSON.stringify({ exchangeTokens })
+        }, 3000);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.ok && Array.isArray(data.fetched) && data.fetched.length) {
+            const quotes = {};
+            data.fetched.forEach((f) => {
+              const sym = tokenToSym.get(String(f.symbolToken));
+              if (!sym) return;
+              const ltp = Number(f.ltp);
+              const prevClose = Number(f.close || ltp);
+              const change = Number((ltp - prevClose).toFixed(2));
+              const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+              quotes[sym] = {
+                ltp, prevClose, change, changePct,
+                volume: Number(f.tradeVolume) || 0,
+                updatedAt: Date.now(), source: 'LIVE (Angel One)'
+              };
+            });
+            return { ok: true, quotes, source: 'LIVE (Angel One)', latencyMs: Math.round(performance.now() - t0) };
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2. Worker v2.2 single-request batch `/api/quotes`
+  const yahooInsts = insts.filter((i) => i.yahoo);
+  if (cleanUrl && yahooInsts.length) {
+    try {
+      const yList = yahooInsts.map((i) => i.yahoo).join(',');
+      const res = await fetchWithTimeout(`${cleanUrl}/api/quotes?symbols=${encodeURIComponent(yList)}&_t=${Date.now()}`, {}, 3500);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ok && data.quotes && Object.keys(data.quotes).length) {
+          const quotes = {};
+          yahooInsts.forEach((i) => {
+            const q = data.quotes[i.yahoo];
+            if (q && Number.isFinite(q.ltp)) {
+              quotes[i.symbol] = { ...q, updatedAt: Date.now(), source: 'WORKER (Fast)' };
+            }
+          });
+          if (Object.keys(quotes).length) {
+            return { ok: true, quotes, source: 'WORKER (Fast)', latencyMs: Math.round(performance.now() - t0) };
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 3. Legacy Worker fallback (`/?symbol=...&fast=1` in parallel)
+    const settled = await Promise.allSettled(
+      yahooInsts.map((i) => fetchWithTimeout(`${cleanUrl}/?symbol=${encodeURIComponent(i.yahoo)}&fast=1&_t=${Date.now()}`, {}, 4000).then((r) => r.json()))
+    );
+    const quotes = {};
+    settled.forEach((res, idx) => {
+      if (res.status !== 'fulfilled') return;
+      try {
+        const parsed = parseYahooChartJson(res.value, 'WORKER (Yahoo)');
+        if (Number.isFinite(parsed.ltp)) {
+          quotes[yahooInsts[idx].symbol] = {
+            ltp: parsed.ltp, prevClose: parsed.prevClose, change: parsed.change, changePct: parsed.changePct,
+            volume: parsed.bars[parsed.bars.length - 1]?.volume ?? 0,
+            updatedAt: Date.now(), source: 'WORKER (Yahoo)'
+          };
+        }
+      } catch (_) {}
+    });
+    if (Object.keys(quotes).length) {
+      return { ok: true, quotes, source: 'WORKER (Yahoo)', latencyMs: Math.round(performance.now() - t0) };
+    }
+  }
+
+  // 4. Zero-config Public CORS proxy fallback (so a fresh phone shows live real index prices immediately)
+  if (yahooInsts.length) {
+    const settled = await Promise.allSettled(
+      yahooInsts.map((i) => fetchYahooViaPublicProxy(i.yahoo, '1m', '1d'))
+    );
+    const quotes = {};
+    settled.forEach((res, idx) => {
+      if (res.status !== 'fulfilled') return;
+      const p = res.value;
+      if (Number.isFinite(p.ltp)) {
+        quotes[yahooInsts[idx].symbol] = {
+          ltp: p.ltp, prevClose: p.prevClose, change: p.change, changePct: p.changePct,
+          volume: p.bars[p.bars.length - 1]?.volume ?? 0,
+          updatedAt: Date.now(), source: 'PUBLIC FEED (Delayed)'
+        };
+      }
+    });
+    if (Object.keys(quotes).length) {
+      return { ok: true, quotes, source: 'PUBLIC FEED (Delayed)', latencyMs: Math.round(performance.now() - t0) };
+    }
+  }
+
+  return { ok: false, quotes: {}, source: 'UNAVAILABLE', latencyMs: Math.round(performance.now() - t0) };
 }
 
 export function parseTradingViewCSV(csvText) {

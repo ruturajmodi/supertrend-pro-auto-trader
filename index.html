@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.1</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.2</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -21,7 +21,7 @@
       </button>
       <div class="brand-wrap">
         <img src="./assets/icon.svg" alt="ST Pro" />
-        <span class="brand-title">Supertrend Pro</span>
+        <span class="brand-title brand-full">Supertrend Pro</span><span class="brand-title brand-short">ST Pro</span>
       </div>
       <span id="hdr-market-status" class="badge b-neutral">NSE CLOSED</span>
       <span id="hdr-ist-clock" class="num muted" style="font-size:11.5px;font-weight:600;">--:--:-- IST</span>
@@ -50,22 +50,30 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
         <span id="hdr-notif-count" class="notif-count hidden">0</span>
       </button>
-      <button id="btn-emergency-open" class="btn btn-sm btn-bear" title="Emergency Control Panel">Emergency</button>
+      <button id="btn-emergency-open" class="btn btn-sm btn-bear" title="Emergency Control Panel"><span class="emg-full">Emergency</span><span class="emg-short">SOS</span></button>
     </div>
   </header>
 
   <div id="toast-bar" class="toast-stack"></div>
 
   <div class="app-shell">
-    <!-- MOBILE STATUS BAR (Visible <= 960px so nothing is hidden on Android) -->
+    <!-- MOBILE STATUS BAR (Visible <= 960px: zero topbar clipping) -->
     <div class="mobile-status-strip">
-      <div class="flex" style="flex-wrap:nowrap;">
-        <span id="mob-ist-clock" class="num muted" style="font-weight:700;">--:-- IST</span>
-        <button id="mob-pill-worker" class="status-pill st-disconnected"><span class="status-dot"></span><span>Worker</span></button>
-        <button id="mob-pill-angel" class="status-pill st-disconnected"><span class="status-dot"></span><span>Angel</span></button>
-        <button id="mob-pill-sahi" class="status-pill st-disconnected"><span class="status-dot"></span><span>Sahi</span></button>
+      <div class="mob-row">
+        <div class="flex" style="gap:5px;flex-wrap:nowrap;">
+          <span id="mob-market-status" class="badge b-neutral">NSE CLOSED</span>
+          <span id="mob-auto-badge" class="badge b-bull">AUTO ON</span>
+        </div>
+        <span id="mob-ist-clock" class="num muted" style="font-weight:700;font-size:11px;">--:--:-- IST</span>
       </div>
-      <button id="mob-btn-fetch" class="btn btn-sm">Fetch</button>
+      <div class="mob-row">
+        <div class="mob-pills-scroll">
+          <button id="mob-pill-worker" class="status-pill st-disconnected"><span class="status-dot"></span><span>Worker</span></button>
+          <button id="mob-pill-angel" class="status-pill st-disconnected"><span class="status-dot"></span><span>Angel</span></button>
+          <button id="mob-pill-sahi" class="status-pill st-disconnected"><span class="status-dot"></span><span>Sahi</span></button>
+        </div>
+        <button id="mob-btn-fetch" class="btn btn-sm">Sync Live</button>
+      </div>
     </div>
 
     <!-- COLLAPSIBLE LEFT SIDEBAR -->
@@ -124,7 +132,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.1.0</span>
+          <span class="num">v2.2.0</span>
         </div>
       </div>
     </aside>
@@ -143,7 +151,7 @@
             <h1 class="page-title">Trading Workstation</h1>
             <div class="page-sub" id="dash-feed-meta">Feed: Awaiting Data · Persistence: Local</div>
           </div>
-          <div class="flex">
+          <div class="flex dash-actions-wrap">
             <label class="btn btn-sm btn-ghost" style="cursor:pointer;">
               Import CSV
               <input type="file" id="csv-file" accept=".csv" class="hidden" />
@@ -153,32 +161,35 @@
           </div>
         </div>
 
-        <!-- REAL-MARKET AUTOMATION & LIVE POLLING CONTROLLER (Manually Adjustable) -->
+        <!-- REAL-MARKET LIVE STREAM & AUTOMATION CONTROLLER (0.5s, 1s, 2s... Manually Adjustable) -->
         <div class="auto-bar" id="automation-control-bar">
-          <div class="flex">
-            <span id="auto-live-indicator" class="badge b-neutral">MANUAL POLL</span>
-            <label class="switch-lbl" title="Continuously fetch live candles & update Clean Levels, Signals, and Open Trades">
-              <input type="checkbox" id="chk-live-autopoll" />
-              <span>Live Auto-Poll</span>
+          <div class="flex auto-bar-controls">
+            <span id="auto-live-indicator" class="badge b-bull"><span class="pulse-dot"></span> LIVE 1s</span>
+            <label class="switch-lbl" title="Stream live index & watchlist prices like a real broker app">
+              <input type="checkbox" id="chk-live-autopoll" checked />
+              <span>Live Stream</span>
             </label>
-            <select id="sel-autopoll-sec" class="sel sel-sm num" title="Poll Refresh Interval">
-              <option value="5">Every 5s</option>
-              <option value="10">Every 10s</option>
-              <option value="15" selected>Every 15s</option>
-              <option value="30">Every 30s</option>
-              <option value="60">Every 60s</option>
+            <select id="sel-autopoll-sec" class="sel sel-sm num" title="Live Tick Update Speed">
+              <option value="0.5">0.5s (Ultra Fast)</option>
+              <option value="1" selected>1s (Broker Live)</option>
+              <option value="2">2s (Fast)</option>
+              <option value="3">3s</option>
+              <option value="5">5s</option>
+              <option value="10">10s</option>
+              <option value="15">15s</option>
+              <option value="30">30s</option>
             </select>
-            <label class="switch-lbl" title="Automatically execute newly confirmed closed-candle signals through risk & reversal engine">
+            <label class="switch-lbl" title="Automatically execute newly confirmed closed-candle signals">
               <input type="checkbox" id="chk-live-autoexec" />
-              <span>Auto-Execute Signals</span>
+              <span>Auto-Execute</span>
             </label>
-            <label class="switch-lbl" title="Automatically check open positions for T1→Cost, T2→T1, T3 & SL exits on every live tick">
+            <label class="switch-lbl" title="Automatically check open positions for T1→Cost, T2→T1, T3 & SL exits on every tick">
               <input type="checkbox" id="chk-live-automoni" checked />
-              <span>Auto-Trail Open Trades</span>
+              <span>Auto-Trail SL</span>
             </label>
           </div>
-          <div class="flex">
-            <span id="auto-poll-status" class="num muted" style="font-size:11px;">Idle · Manual Mode</span>
+          <div class="flex auto-bar-footer">
+            <span id="auto-poll-status" class="num muted" style="font-size:11px;">Initializing live prices...</span>
             <button id="btn-quick-pause-auto" class="btn btn-sm btn-ghost">Pause Auto</button>
           </div>
         </div>
@@ -821,8 +832,8 @@
                   </select>
                 </div>
                 <div>
-                  <label class="field-lbl">Auto-Poll Refresh Interval (Seconds, min 5s)</label>
-                  <input id="cfg-poll-sec" type="number" min="5" max="300" class="inp num" value="15" />
+                  <label class="field-lbl">Live Tick Interval (Seconds: 0.5, 1, 2, 3, 5...)</label>
+                  <input id="cfg-poll-sec" type="number" step="0.5" min="0.5" max="300" class="inp num" value="1" />
                 </div>
               </div>
               <button id="btn-save-market" class="btn btn-sm">Save Market Data Settings</button>

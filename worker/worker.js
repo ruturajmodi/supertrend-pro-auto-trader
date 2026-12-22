@@ -1,14 +1,15 @@
-// Cloudflare Worker (Production v2.0 — Preserved Phase 4 routes + Angel One + Sahi v1 Static-IP Gate)
+// Cloudflare Worker (Production v2.2.0):
 // - Preserves ALL existing endpoints: /api/health, /api/notify, /api/backup, /api/trades,
-//   /api/trades/sync, /api/broker/*, /?symbol=..., TradeCoordinator DO, and Cron reconciliation.
-// - Adds Angel One SmartAPI read-only market-data proxy (/api/angel/status, /api/angel/candles).
-// - Implements Sahi API v1 read-only endpoints directly against https://direct.sahi.com/v1
-//   (per docs.sahi.com: read endpoints are not IP-checked), while STRICTLY routing order mutations
-//   (place/modify/cancel) through a registered Static-IP VPS gateway (SAHI_EXECUTION_GATEWAY_URL)
-//   so dynamic Cloudflare egress IPs never trigger 403 IP_NOT_ALLOWED.
+//   /api/trades/sync, /api/angel/*, /api/broker/*, /?symbol=..., TradeCoordinator DO, Cron monitor.
+// - Adds ultra-fast batch quote endpoint `/api/quotes?symbols=...` (350ms micro-cache) for
+//   sub-second (0.5s / 1s) broker-style live index & watchlist streaming.
 
 const SAHI_DIRECT_BASE = 'https://direct.sahi.com/v1';
 const ANGEL_BASE = 'https://apiconnect.angelone.in';
+
+// Short isolate micro-cache so rapid 0.5s/1s polling stays fast and avoids hammering upstreams
+const QUOTE_CACHE = new Map(); // key -> { ts, payload }
+const QUOTE_CACHE_TTL_MS = 350;
 
 export class TradeCoordinator {
   constructor(state) {
@@ -85,8 +86,7 @@ async function dispatchNotifications(env, payload) {
     if (exists) return { ok: true, duplicate: true };
   }
 
-  const msg = `<b>${title}</b>
-${body}`;
+  const msg = `<b>${title}</b>\n${body}`;
   const results = { ok: true, telegram: null, email: null };
   const channels = [];
 
@@ -119,10 +119,7 @@ async function callSahiRead(env, path) {
   try {
     const res = await fetch(`${SAHI_DIRECT_BASE}${path}`, {
       method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Accept': 'application/json'
-      }
+      headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' }
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
@@ -146,22 +143,15 @@ async function callSahiStaticIpGateway(env, actionPath, body) {
     return {
       ok: false,
       status: 412,
-      error: 'Sahi order placement/modification/cancellation requires a registered Static IP (SEBI & Sahi API rule — Cloudflare Workers use dynamic egress IPs and receive 403 IP_NOT_ALLOWED). Configure SAHI_EXECUTION_GATEWAY_URL on a static-IP VPS and set SAHI_STATIC_IP_VERIFIED=true before Live execution.'
+      error: 'Sahi order placement/modification/cancellation requires a registered Static IP (403 IP_NOT_ALLOWED on dynamic Cloudflare IPs). Configure SAHI_EXECUTION_GATEWAY_URL on a static-IP VPS and set SAHI_STATIC_IP_VERIFIED=true.'
     };
   }
   const gwUrl = env.SAHI_EXECUTION_GATEWAY_URL.replace(/\/+$/, '');
-  const headers = {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${token}`
-  };
+  const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` };
   if (env.SAHI_GATEWAY_SECRET) headers['X-Gateway-Secret'] = env.SAHI_GATEWAY_SECRET;
 
   try {
-    const res = await fetch(`${gwUrl}${actionPath}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body)
-    });
+    const res = await fetch(`${gwUrl}${actionPath}`, { method: 'POST', headers, body: JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       await logAudit(env, 'SAHI_GATEWAY', `${actionPath} failed (${res.status}): ${data.error || data.message || 'unknown'}`);
@@ -174,24 +164,66 @@ async function callSahiStaticIpGateway(env, actionPath, body) {
   }
 }
 
+async function fetchYahooFastQuote(ySym) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=1d&interval=1m`;
+  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  const r0 = json?.chart?.result?.[0];
+  const meta = r0?.meta;
+  if (!meta) throw new Error('No meta');
+  const q = r0?.indicators?.quote?.[0] || {};
+  const vols = (q.volume || []).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const ltp = Number(meta.regularMarketPrice);
+  const prevClose = Number(meta.chartPreviousClose ?? meta.previousClose ?? ltp);
+  const change = Number.isFinite(ltp) && Number.isFinite(prevClose) ? Number((ltp - prevClose).toFixed(2)) : null;
+  const changePct = Number.isFinite(change) && prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : null;
+  return {
+    yahoo: ySym,
+    ltp: Number.isFinite(ltp) ? ltp : null,
+    prevClose: Number.isFinite(prevClose) ? prevClose : null,
+    change,
+    changePct,
+    high: Number.isFinite(Number(meta.regularMarketDayHigh)) ? Number(meta.regularMarketDayHigh) : null,
+    low: Number.isFinite(Number(meta.regularMarketDayLow)) ? Number(meta.regularMarketDayLow) : null,
+    volume: vols.length ? vols[vols.length - 1] : (Number(meta.regularMarketVolume) || 0),
+    marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : Date.now()
+  };
+}
+
+async function fetchAngelBatchQuotes(env, exchangeTokens) {
+  if (!env?.ANGEL_API_KEY || !env?.ANGEL_JWT_TOKEN) return null;
+  const res = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/market/v1/quote/`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
+      'X-PrivateKey': env.ANGEL_API_KEY,
+      'X-UserType': 'USER',
+      'X-SourceID': 'WEB',
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    },
+    body: JSON.stringify({ mode: 'FULL', exchangeTokens })
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.status || !Array.isArray(d.data?.fetched)) return null;
+  return d.data.fetched;
+}
+
 async function runScheduledReconciliation(env) {
   if (!env?.DB) return;
   const rows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING')").all();
   const openTrades = (rows.results || []).map((r) => JSON.parse(r.payload_json));
   if (!openTrades.length) return;
 
-  const yahooMap = { NIFTY: '^NSEI', BANKNIFTY: '^NSEBANK', FINNIFTY: 'NIFTY_FIN_SERVICE.NS', SENSEX: '^BSESN' };
+  const yahooMap = { NIFTY: '^NSEI', BANKNIFTY: '^NSEBANK', FINNIFTY: 'NIFTY_FIN_SERVICE.NS', SENSEX: '^BSESN', MIDCPNIFTY: 'NIFTY_MID_SELECT.NS' };
 
   for (const t of openTrades) {
     try {
       const ySym = yahooMap[t.instrument] || (t.instrument.includes('_') ? null : `${t.instrument}.NS`);
       if (!ySym) continue;
-      const res = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=1d&interval=1m`, {
-        headers: { 'User-Agent': 'Mozilla/5.0' }
-      });
-      if (!res.ok) continue;
-      const json = await res.json();
-      const ltp = Number(json?.chart?.result?.[0]?.meta?.regularMarketPrice);
+      const q = await fetchYahooFastQuote(ySym);
+      const ltp = q.ltp;
       if (!Number.isFinite(ltp)) continue;
 
       const isLong = t.direction === 'LONG';
@@ -256,11 +288,11 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     const u = new URL(request.url);
 
-    // Health check (expanded while preserving all original Phase 4 keys)
+    // Health check
     if (u.pathname === '/api/health') {
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.0.0',
+        version: '2.2.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -270,14 +302,45 @@ export default {
         sahiConfigured: Boolean(getSahiToken(env)),
         sahiStaticIpGatewayConfigured: Boolean(env?.SAHI_EXECUTION_GATEWAY_URL),
         sahiStaticIpVerified: env?.SAHI_STATIC_IP_VERIFIED === 'true',
+        batchQuotesSupported: true,
         timestamp: Date.now()
       }), { status: 200, headers: cors });
+    }
+
+    // Fast Batch Live Quotes (Public read-only market quotes for 0.5s/1s live ticker)
+    if (u.pathname === '/api/quotes' && request.method === 'GET') {
+      const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^NSEBANK,NIFTY_FIN_SERVICE.NS,^BSESN,^INDIAVIX')
+        .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
+      const cacheKey = rawSyms.join(',');
+      const cached = QUOTE_CACHE.get(cacheKey);
+      if (cached && (Date.now() - cached.ts) < QUOTE_CACHE_TTL_MS) {
+        return new Response(JSON.stringify({ ...cached.payload, cached: true }), { status: 200, headers: cors });
+      }
+
+      const settled = await Promise.allSettled(rawSyms.map((s) => fetchYahooFastQuote(s)));
+      const quotes = {};
+      settled.forEach((res, idx) => {
+        if (res.status === 'fulfilled') quotes[rawSyms[idx]] = res.value;
+      });
+      const payload = { ok: true, source: 'WORKER (Yahoo Fast)', quotes, timestamp: Date.now() };
+      QUOTE_CACHE.set(cacheKey, { ts: Date.now(), payload });
+      return new Response(JSON.stringify(payload), { status: 200, headers: cors });
     }
 
     if (u.pathname.startsWith('/api/')) {
       if (!checkAuth(request, env)) {
         return new Response(JSON.stringify({ ok: false, error: 'Unauthorized (invalid X-API-Key)' }), { status: 401, headers: cors });
       }
+    }
+
+    // Angel One Batch Live Quote (when Angel One JWT is bound)
+    if (u.pathname === '/api/angel/quotes' && request.method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      const fetched = await fetchAngelBatchQuotes(env, body.exchangeTokens || {});
+      if (!fetched) {
+        return new Response(JSON.stringify({ ok: false, error: 'Angel One batch quote unavailable' }), { status: 503, headers: cors });
+      }
+      return new Response(JSON.stringify({ ok: true, source: 'LIVE (Angel One)', fetched, timestamp: Date.now() }), { status: 200, headers: cors });
     }
 
     if (u.pathname === '/api/notify' && request.method === 'POST') {
@@ -315,28 +378,22 @@ export default {
       return new Response(JSON.stringify({ ok: true, synced: batch.length }), { status: 200, headers: cors });
     }
 
-    // ---------- Angel One SmartAPI Read-Only Proxy ----------
+    // Angel One Status & Candles
     if (u.pathname === '/api/angel/status') {
       if (!env?.ANGEL_API_KEY || !env?.ANGEL_JWT_TOKEN) {
-        return new Response(JSON.stringify({
-          ok: false,
-          state: 'DISCONNECTED',
-          error: 'Angel One SmartAPI secrets (ANGEL_API_KEY, ANGEL_JWT_TOKEN) not configured in Worker.'
-        }), { status: 200, headers: cors });
+        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One SmartAPI secrets not configured in Worker.' }), { status: 200, headers: cors });
       }
       try {
         const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/user/v1/getProfile`, {
           headers: {
             'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
             'X-PrivateKey': env.ANGEL_API_KEY,
-            'X-UserType': 'USER',
-            'X-SourceID': 'WEB',
-            'Accept': 'application/json'
+            'X-UserType': 'USER', 'X-SourceID': 'WEB', 'Accept': 'application/json'
           }
         });
         const d = await r.json().catch(() => ({}));
         if (r.status === 401 || d.errorcode === 'AG8001' || d.errorcode === 'AG8002') {
-          return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d.message || 'Angel One JWT expired (sessions expire at midnight IST).' }), { status: 200, headers: cors });
+          return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d.message || 'Angel One JWT expired.' }), { status: 200, headers: cors });
         }
         return new Response(JSON.stringify({
           ok: Boolean(r.ok && d.status),
@@ -356,9 +413,7 @@ export default {
       const exchange = u.searchParams.get('exchange') || 'NSE';
       const symboltoken = u.searchParams.get('symboltoken') || '';
       const interval = u.searchParams.get('interval') || 'FIVE_MINUTE';
-      if (!symboltoken) {
-        return new Response(JSON.stringify({ ok: false, error: 'Missing symboltoken for Angel One historical candles.' }), { status: 400, headers: cors });
-      }
+      if (!symboltoken) return new Response(JSON.stringify({ ok: false, error: 'Missing symboltoken.' }), { status: 400, headers: cors });
       const now = new Date();
       const from = new Date(now.getTime() - 5 * 86400000);
       const fmt = (d) => {
@@ -371,10 +426,8 @@ export default {
           headers: {
             'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
             'X-PrivateKey': env.ANGEL_API_KEY,
-            'X-UserType': 'USER',
-            'X-SourceID': 'WEB',
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
+            'X-UserType': 'USER', 'X-SourceID': 'WEB',
+            'Content-Type': 'application/json', 'Accept': 'application/json'
           },
           body: JSON.stringify({ exchange, symboltoken, interval, fromdate: fmt(from), todate: fmt(now) })
         });
@@ -387,12 +440,8 @@ export default {
           return {
             time: ts,
             date: new Date(ts + 19800000).toISOString().slice(0, 10),
-            open: Number(row[1]),
-            high: Number(row[2]),
-            low: Number(row[3]),
-            close: Number(row[4]),
-            volume: Number(row[5]) || 0,
-            confirmed: idx < arr.length - 1
+            open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]),
+            volume: Number(row[5]) || 0, confirmed: idx < arr.length - 1
           };
         });
         return new Response(JSON.stringify({ ok: true, bars, ltp: bars[bars.length - 1]?.close ?? null }), { status: 200, headers: cors });
@@ -401,25 +450,20 @@ export default {
       }
     }
 
-    // ---------- Sahi Broker Gateway (Read-Only Direct + Static-IP Execution Gate) ----------
+    // Sahi Broker Gateway
     if (u.pathname === '/api/broker/status') {
       const hasToken = Boolean(getSahiToken(env));
       const gwConfigured = Boolean(env?.SAHI_EXECUTION_GATEWAY_URL);
       const ipVerified = env?.SAHI_STATIC_IP_VERIFIED === 'true';
       if (!hasToken) {
-        return new Response(JSON.stringify({
-          ok: false, state: 'DISCONNECTED', staticIpVerified: ipVerified, gatewayConfigured: gwConfigured,
-          error: 'SAHI_ACCESS_TOKEN not configured in Worker.'
-        }), { status: 200, headers: cors });
+        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', staticIpVerified: ipVerified, gatewayConfigured: gwConfigured, error: 'SAHI_ACCESS_TOKEN not configured in Worker.' }), { status: 200, headers: cors });
       }
       const probe = await callSahiRead(env, '/profile');
       return new Response(JSON.stringify({
         ok: probe.ok,
         state: probe.ok ? 'CONNECTED' : (probe.authExpired ? 'AUTH_EXPIRED' : 'ERROR'),
-        staticIpVerified: ipVerified,
-        gatewayConfigured: gwConfigured,
-        profile: probe.ok ? probe.data : null,
-        error: probe.ok ? null : probe.error
+        staticIpVerified: ipVerified, gatewayConfigured: gwConfigured,
+        profile: probe.ok ? probe.data : null, error: probe.ok ? null : probe.error
       }), { status: 200, headers: cors });
     }
 
@@ -444,10 +488,8 @@ export default {
       const r = await callSahiRead(env, `/orders/${encodeURIComponent(oid)}`);
       return new Response(JSON.stringify(r.ok ? { ok: true, order: r.data } : { ok: false, error: r.error }), { status: r.status || 200, headers: cors });
     }
-
     if (u.pathname === '/api/broker/order' && request.method === 'POST') {
       const body = await request.json();
-      // Convert INR price to integer paise per Sahi API v1 convention
       const sahiPayload = {
         exchange_segment: body.exchange || 'NFO',
         symbol: body.symbol,
@@ -462,25 +504,20 @@ export default {
       const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders', sahiPayload);
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
-
     if (u.pathname === '/api/broker/modify' && request.method === 'POST') {
-      const body = await request.json();
-      const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders/modify', body);
+      const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders/modify', await request.json());
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
-
     if (u.pathname === '/api/broker/cancel' && request.method === 'POST') {
-      const body = await request.json();
-      const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders/cancel', body);
+      const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders/cancel', await request.json());
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
-
     if (u.pathname === '/api/broker/cancel-all' && request.method === 'POST') {
       const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders/cancel-all', {});
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
 
-    // ---------- Market Data OHLC Proxy (Yahoo Finance Fallback) ----------
+    // Legacy single-symbol Yahoo OHLC proxy
     const symbol = u.searchParams.get('symbol') || '^NSEI';
     const fast = u.searchParams.get('fast') === '1';
     const range = fast ? '1d' : (u.searchParams.get('range') || '5d');

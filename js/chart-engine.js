@@ -103,6 +103,20 @@ export class WorkstationChart {
     this.render();
   }
 
+
+  /**
+   * Smoothly update the forming last candle on sub-second (0.5s / 1s) live ticks
+   * without resetting zoom, pan, or triggering DOM reflow.
+   */
+  updateLiveTick(ltp) {
+    if (!Number.isFinite(ltp) || !this.bars.length) return;
+    const last = this.bars[this.bars.length - 1];
+    last.close = ltp;
+    if (ltp > last.high) last.high = ltp;
+    if (ltp < last.low) last.low = ltp;
+    this.render();
+  }
+
   setChartType(type) {
     if (['candles', 'hollow', 'line', 'area'].includes(type)) {
       this.chartType = type;

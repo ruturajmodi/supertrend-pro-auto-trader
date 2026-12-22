@@ -23,6 +23,7 @@ import {
   searchInstruments,
   fetchWorkerOHLC,
   fetchAngelOHLC,
+  fetchBatchQuotes,
   parseTradingViewCSV,
   resampleToHTF,
   resampleToDaily
@@ -55,8 +56,8 @@ const uiPrefs = {
     cleanLevels: true, signals: true, trades: true, volume: true
   },
   dataAdapter: 'YAHOO_WORKER',
-  autoPollEnabled: false,
-  pollSeconds: 15,
+  autoPollEnabled: true,
+  pollSeconds: 1,
   autoExecuteSignals: false,
   autoMonitorTrades: true,
   enforceStaticIpGate: true,
@@ -90,6 +91,10 @@ const state = {
   dataSource: 'AWAITING DATA',
   lastEvalTime: null,
   loadingSymbol: null,
+  lastLatencyMs: null,
+  lastQuoteSource: null,
+  tickCount: 0,
+  quoteInFlight: false,
 
   rejectedSignalIds: new Set(),
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
@@ -261,29 +266,23 @@ function updateMarketClock() {
   const clockEl = document.getElementById('hdr-ist-clock');
   if (clockEl) clockEl.textContent = `${hh}:${mi}:${ss} IST`;
   const mobClock = document.getElementById('mob-ist-clock');
-  if (mobClock) mobClock.textContent = `${hh}:${mi} IST`;
+  if (mobClock) mobClock.textContent = `${hh}:${mi}:${ss} IST`;
 
   const dow = ist.getUTCDay();
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  const mEl = document.getElementById('hdr-market-status');
-  if (!mEl) return;
+  const targets = [document.getElementById('hdr-market-status'), document.getElementById('mob-market-status')].filter(Boolean);
+  let htmlBadge = 'NSE CLOSED', clsBadge = 'badge b-neutral';
 
   if (dow === 0 || dow === 6) {
-    mEl.textContent = 'NSE CLOSED (WKND)';
-    mEl.className = 'badge b-neutral';
+    htmlBadge = 'NSE CLOSED (WKND)';
   } else if (mins >= 540 && mins < 555) {
-    mEl.textContent = 'PRE-OPEN';
-    mEl.className = 'badge b-warn';
+    htmlBadge = 'PRE-OPEN'; clsBadge = 'badge b-warn';
   } else if (mins >= 555 && mins <= 930) {
-    mEl.innerHTML = '<span class="pulse-dot"></span> NSE LIVE';
-    mEl.className = 'badge b-bull';
+    htmlBadge = '<span class="pulse-dot"></span> NSE LIVE'; clsBadge = 'badge b-bull';
   } else if (mins > 930 && mins <= 960) {
-    mEl.textContent = 'POST-CLOSE';
-    mEl.className = 'badge b-neutral';
-  } else {
-    mEl.textContent = 'NSE CLOSED';
-    mEl.className = 'badge b-neutral';
+    htmlBadge = 'POST-CLOSE';
   }
+  targets.forEach((el) => { el.innerHTML = htmlBadge; el.className = clsBadge; });
 }
 updateMarketClock();
 setInterval(updateMarketClock, 1000);
@@ -392,10 +391,11 @@ function renderTopbarStatuses() {
   modeBadge.textContent = mode;
   modeBadge.className = `badge ${mode === 'LIVE' ? 'b-live' : mode === 'DEMO' ? 'b-demo' : 'b-accent'}`;
 
-  const autoBadge = document.getElementById('hdr-auto-badge');
   const paused = activeExec().automationPaused;
-  autoBadge.innerHTML = paused ? 'AUTO PAUSED' : '<span class="pulse-dot"></span> AUTO ON';
-  autoBadge.className = `badge ${paused ? 'b-warn' : 'b-bull'}`;
+  [document.getElementById('hdr-auto-badge'), document.getElementById('mob-auto-badge')].filter(Boolean).forEach((el) => {
+    el.innerHTML = paused ? 'AUTO PAUSED' : '<span class="pulse-dot"></span> AUTO ON';
+    el.className = `badge ${paused ? 'b-warn' : 'b-bull'}`;
+  });
 
   const banner = document.getElementById('global-mode-banner');
   if (mode === 'DEMO') {
@@ -552,7 +552,7 @@ async function selectActiveSymbol(symbol, { autoFetch = true } = {}) {
   renderAll();
   syncMainChart(true);
 
-  if (autoFetch && state.workerUrl && !state.barsBySymbol.has(symbol)) {
+  if (autoFetch && !state.barsBySymbol.has(symbol)) {
     const inst = getInstrumentBySymbol(symbol);
     if (inst && (inst.yahoo || inst.angelToken)) {
       state.loadingSymbol = symbol;
@@ -614,14 +614,16 @@ function syncAutomationControlsUI() {
       ind.className = demoEngine.playing ? 'badge b-bull' : 'badge b-accent';
       ind.innerHTML = demoEngine.playing ? '<span class="pulse-dot"></span> DEMO LIVE' : 'DEMO READY';
       stTxt.textContent = `Demo ${demoEngine.speed}x · Bar ${demoEngine.cursor}/${demoEngine.allBars.length}`;
-    } else if (uiPrefs.autoPollEnabled && state.workerUrl) {
+    } else if (uiPrefs.autoPollEnabled) {
       ind.className = 'badge b-bull';
-      ind.innerHTML = '<span class="pulse-dot"></span> LIVE AUTO';
-      stTxt.textContent = `Polling ${state.activeSymbol} every ${uiPrefs.pollSeconds}s` + (uiPrefs.autoExecuteSignals ? ' · Auto-Exec ON' : '');
+      ind.innerHTML = `<span class="pulse-dot"></span> LIVE ${uiPrefs.pollSeconds}s`;
+      const lat = state.lastLatencyMs != null ? ` · ${state.lastLatencyMs}ms` : '';
+      const src = state.lastQuoteSource || (state.workerUrl ? 'Worker' : 'Public Feed');
+      stTxt.textContent = `${src}${lat}` + (uiPrefs.autoExecuteSignals ? ' · Auto-Exec ON' : '');
     } else {
       ind.className = 'badge b-neutral';
-      ind.textContent = 'MANUAL';
-      stTxt.textContent = state.workerUrl ? 'Toggle Live Auto-Poll to automate' : 'Set Worker URL or use Demo';
+      ind.textContent = 'PAUSED';
+      stTxt.textContent = 'Live Stream OFF — tap Live Stream to resume';
     }
   }
 }
@@ -733,10 +735,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     renderAll();
     return;
   }
-  if (!state.workerUrl) {
-    if (!silent) alert('Configure your Cloudflare Worker URL in Settings (or import a TradingView CSV / switch to Demo Mode).');
-    return;
-  }
+
   const inst = getInstrumentBySymbol(symbol);
   if (!inst || (!inst.yahoo && !inst.angelToken)) {
     if (!silent) alert(`${symbol} requires broker option/futures feed or CSV import.`);
@@ -864,24 +863,91 @@ function renderLiveTicker() {
   const strip = document.getElementById('live-ticker-strip');
   if (!strip) return;
   const symbols = Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, ...state.watchlist]));
-  strip.innerHTML = symbols.map((sym) => {
+  const streaming = isDemoActive() ? demoEngine.playing : (uiPrefs.autoPollEnabled && !execEngine.automationPaused);
+  const tagHtml = `<span id="ticker-live-tag" class="ticker-live-tag ${streaming ? '' : 'is-paused'}">${streaming ? '<span class="pulse-dot"></span>' : ''}<span>${isDemoActive() ? 'DEMO' : (streaming ? `LIVE ${uiPrefs.pollSeconds}s` : 'PAUSED')}</span></span>`;
+
+  strip.innerHTML = tagHtml + symbols.map((sym) => {
     const q = (isDemoActive() && sym === demoEngine.symbol)
       ? demoEngine.getQuoteSnapshot()
       : state.marketQuotes.get(sym);
     const chgCls = (q?.change ?? 0) >= 0 ? 'bull' : 'bear';
-    const flashCls = q?.tickDir === 'up' ? 'tick-up' : q?.tickDir === 'dn' ? 'tick-dn' : '';
     const activeCls = sym === state.activeSymbol ? 'active' : '';
     return `
-      <button class="ticker-item ${activeCls} ${flashCls}" data-ticker-sym="${sym}">
+      <button class="ticker-item ${activeCls}" data-ticker-sym="${sym}">
         <strong>${sym}</strong>
-        <span class="num" style="font-weight:700;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</span>
-        ${q?.changePct != null ? `<span class="num ${chgCls}" style="font-size:10.5px;">${q.changePct >= 0 ? '+' : ''}${q.changePct}%</span>` : '<span class="muted" style="font-size:10px;">--</span>'}
+        <span class="num" data-tk-px style="font-weight:700;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</span>
+        <span class="num ${q?.changePct != null ? chgCls : 'muted'}" data-tk-chg style="font-size:10.5px;">${q?.changePct != null ? `${q.changePct >= 0 ? '+' : ''}${q.changePct}%` : '--'}</span>
       </button>`;
   }).join('');
 
   strip.querySelectorAll('[data-ticker-sym]').forEach((b) => {
     b.onclick = () => selectActiveSymbol(b.dataset.tickerSym, { autoFetch: true });
   });
+}
+
+/**
+ * High-frequency in-place DOM patcher (runs at 0.5s / 1s without rebuilding buttons or breaking mobile taps).
+ */
+function patchLiveQuotesDOM(updatedSymbols = []) {
+  for (const sym of updatedSymbols) {
+    const q = state.marketQuotes.get(sym);
+    if (!q || !Number.isFinite(q.ltp)) continue;
+    const pxStr = q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const chgCls = (q.change ?? 0) >= 0 ? 'bull' : 'bear';
+    const flash = q.tickDir === 'up' ? 'tick-up' : q.tickDir === 'dn' ? 'tick-dn' : '';
+
+    // 1. Patch Live Ticker item in-place
+    const tkEl = document.querySelector(`[data-ticker-sym="${sym}"]`);
+    if (tkEl) {
+      const pxNode = tkEl.querySelector('[data-tk-px]');
+      const chgNode = tkEl.querySelector('[data-tk-chg]');
+      if (pxNode) pxNode.textContent = pxStr;
+      if (chgNode && q.changePct != null) {
+        chgNode.textContent = `${q.changePct >= 0 ? '+' : ''}${q.changePct}%`;
+        chgNode.className = `num ${chgCls}`;
+      }
+      if (flash) {
+        tkEl.classList.remove('tick-up', 'tick-dn');
+        void tkEl.offsetWidth;
+        tkEl.classList.add(flash);
+      }
+    }
+
+    // 2. Patch Market Overview tile in-place
+    const mktEl = document.querySelector(`[data-mkt-sym="${sym}"]`);
+    if (mktEl) {
+      const pxNode = mktEl.querySelector('[data-mkt-px]');
+      const chgNode = mktEl.querySelector('[data-mkt-chg]');
+      const tmNode = mktEl.querySelector('[data-mkt-tm]');
+      if (pxNode) pxNode.textContent = pxStr;
+      if (chgNode && q.change != null) {
+        chgNode.textContent = `${q.change >= 0 ? '+' : ''}${q.change} (${q.changePct >= 0 ? '+' : ''}${q.changePct}%)`;
+        chgNode.className = `num ${chgCls}`;
+      }
+      if (tmNode) tmNode.textContent = fmtISTTime(q.updatedAt);
+      if (flash) {
+        mktEl.classList.remove('tick-up', 'tick-dn');
+        void mktEl.offsetWidth;
+        mktEl.classList.add(flash);
+      }
+    }
+  }
+
+  // 3. Smoothly update active chart forming candle + Clean Levels live ticker stage
+  const actQ = state.marketQuotes.get(state.activeSymbol);
+  if (actQ && Number.isFinite(actQ.ltp) && !isDemoActive()) {
+    state.ltp = actQ.ltp;
+    if (state.activePage === 'dashboard') {
+      mainChart.updateLiveTick(actQ.ltp);
+      renderCleanLevelsPanel();
+    } else if (state.activePage === 'signals') {
+      const ltpPill = document.getElementById('sig-live-ltp-pill');
+      if (ltpPill) ltpPill.textContent = `${state.activeSymbol} LTP: ${actQ.ltp.toFixed(2)}`;
+    }
+  }
+
+  // 4. Update live status bar text without rebuilding selects/checkboxes
+  syncAutomationControlsUI();
 }
 
 // ---------- Clean Levels Live Market Stage & R/S Analyzer ----------
@@ -1136,10 +1202,10 @@ function renderDashboard() {
           <strong style="font-size:12px;">${inst?.name || sym}</strong>
           <span class="badge ${dir === 'BULLISH' ? 'b-bull' : dir === 'BEARISH' ? 'b-bear' : 'b-neutral'}" style="font-size:9.5px;">${dir}</span>
         </div>
-        <div class="num" style="font-size:15px;font-weight:800;margin-top:3px;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</div>
+        <div class="num" data-mkt-px style="font-size:15px;font-weight:800;margin-top:3px;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</div>
         <div class="row" style="font-size:10.5px;margin-top:2px;">
-          <span class="num ${q?.change != null ? col : 'muted'}">${q?.change != null ? `${q.change >= 0 ? '+' : ''}${q.change} (${q.changePct >= 0 ? '+' : ''}${q.changePct}%)` : 'Tap to Fetch'}</span>
-          <span class="num muted">${q?.updatedAt ? fmtISTTime(q.updatedAt) : '--'}</span>
+          <span class="num ${q?.change != null ? col : 'muted'}" data-mkt-chg>${q?.change != null ? `${q.change >= 0 ? '+' : ''}${q.change} (${q.changePct >= 0 ? '+' : ''}${q.changePct}%)` : 'Loading...'}</span>
+          <span class="num muted" data-mkt-tm>${q?.updatedAt ? fmtISTTime(q.updatedAt) : '--'}</span>
         </div>
       </div>`;
   }).join('');
@@ -1397,10 +1463,7 @@ async function runBatchedScan(symbols) {
     showToast({ type: 'NEW_SIGNAL', title: 'Demo Mode Active', body: `Demo playback evaluates ${demoEngine.symbol}. Switch to Paper mode to scan live Worker feeds.` });
     return;
   }
-  if (!state.workerUrl) {
-    alert('Configure your Cloudflare Worker URL in Settings first to scan live market data.');
-    return;
-  }
+
   const eligible = symbols.filter((s) => {
     const i = getInstrumentBySymbol(s);
     return i && (i.yahoo || (uiPrefs.dataAdapter === 'ANGEL_WORKER' && i.angelToken));
@@ -2381,19 +2444,92 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
   });
 })();
 
-// ---------- Real-Market Auto-Polling Engine ----------
-let pollTimer = null;
+// ---------- Real-Market Sub-Second (0.5s / 1s) Broker Live Stream + 15s Full Candle Sync ----------
+let quoteTimer = null;
+let candleTimer = null;
+
+async function runLiveQuoteTick(forceAll = false) {
+  if (isDemoActive() || state.quoteInFlight) return;
+  if (!forceAll && document.visibilityState !== 'visible') return;
+
+  state.quoteInFlight = true;
+  try {
+    const syms = Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, state.activeSymbol, ...state.watchlist]));
+    const res = await fetchBatchQuotes(state.workerUrl, syms, {
+      apiSecret: state.workerApiKey,
+      useAngel: uiPrefs.dataAdapter === 'ANGEL_WORKER',
+      angelConnected: state.conn.angel.state === 'connected'
+    });
+
+    if (res.ok && res.quotes) {
+      state.lastLatencyMs = res.latencyMs;
+      state.lastQuoteSource = res.source;
+      state.tickCount++;
+      if (state.dataSource === 'AWAITING DATA') state.dataSource = res.source;
+
+      const updated = [];
+      let tradeStateChanged = false;
+
+      for (const [sym, q] of Object.entries(res.quotes)) {
+        const prev = state.marketQuotes.get(sym);
+        const tickDir = (Number.isFinite(q.ltp) && Number.isFinite(prev?.ltp))
+          ? (q.ltp > prev.ltp ? 'up' : q.ltp < prev.ltp ? 'dn' : null)
+          : null;
+        state.marketQuotes.set(sym, { ...q, tickDir });
+        updated.push(sym);
+
+        // Live-evaluate open positions on every fast tick (T1->Cost, T2->T1, T3/SL Exit)
+        if (uiPrefs.autoMonitorTrades && Number.isFinite(q.ltp)) {
+          for (const t of tradeManager.getOpenTrades()) {
+            if (t.instrument === sym) {
+              t.lastMarkedPrice = q.ltp;
+              const tickRes = execEngine.evaluatePriceTick(t.tradeId, q.ltp);
+              if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) {
+                tradeStateChanged = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (updated.length) {
+        patchLiveQuotesDOM(updated);
+        if (tradeStateChanged) renderAll();
+      }
+    }
+  } catch (_) {
+  } finally {
+    state.quoteInFlight = false;
+  }
+}
+
+function scheduleNextQuoteTick() {
+  if (quoteTimer) { clearTimeout(quoteTimer); quoteTimer = null; }
+  if (!uiPrefs.autoPollEnabled || isDemoActive() || execEngine.automationPaused) return;
+  const intervalMs = Math.max(500, Math.round((Number(uiPrefs.pollSeconds) || 1) * 1000));
+  quoteTimer = setTimeout(async () => {
+    await runLiveQuoteTick(false);
+    scheduleNextQuoteTick();
+  }, intervalMs);
+}
+
 function configurePolling() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (quoteTimer) { clearTimeout(quoteTimer); quoteTimer = null; }
+  if (candleTimer) { clearInterval(candleTimer); candleTimer = null; }
   syncAutomationControlsUI();
-  if (uiPrefs.autoPollEnabled && uiPrefs.pollSeconds >= 5 && state.workerUrl && !isDemoActive()) {
-    pollTimer = setInterval(async () => {
+  renderLiveTicker();
+
+  if (uiPrefs.autoPollEnabled && !isDemoActive() && !execEngine.automationPaused) {
+    // 1. Sub-second / 1s non-overlapping fast live quote stream
+    scheduleNextQuoteTick();
+    // 2. Full 5m/60m/1d OHLC + Supertrend & Clean Levels sync every 15s (non-repainting)
+    candleTimer = setInterval(async () => {
       if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused) return;
       try {
         await fetchInstrumentData(state.activeSymbol, true, true);
         renderAll();
       } catch (_) {}
-    }, uiPrefs.pollSeconds * 1000);
+    }, 15000);
   }
 }
 
@@ -2403,12 +2539,12 @@ document.getElementById('chk-live-autopoll')?.addEventListener('change', (e) => 
   saveUIPrefs();
   configurePolling();
   syncSettingsInputs();
-  if (uiPrefs.autoPollEnabled && !state.workerUrl && !isDemoActive()) {
-    showToast({ type: 'BROKER_FAILURE', title: 'Worker URL Required', body: 'Set Worker URL in Settings for real-market auto-poll, or use Demo Mode.' });
+  if (uiPrefs.autoPollEnabled && !isDemoActive()) {
+    runLiveQuoteTick(true);
   }
 });
 document.getElementById('sel-autopoll-sec')?.addEventListener('change', (e) => {
-  uiPrefs.pollSeconds = Math.max(5, Number(e.target.value) || 15);
+  uiPrefs.pollSeconds = Math.max(0.5, Number(e.target.value) || 1);
   saveUIPrefs();
   configurePolling();
   syncSettingsInputs();
@@ -2431,6 +2567,7 @@ document.getElementById('btn-quick-pause-auto')?.addEventListener('click', () =>
   const ex = activeExec();
   if (ex.automationPaused) ex.resumeAutomation();
   else ex.pauseAutomation();
+  configurePolling();
   renderAll();
 });
 
@@ -2489,7 +2626,7 @@ async function handleManualFetch() {
 }
 document.getElementById('btn-run-fetch')?.addEventListener('click', handleManualFetch);
 document.getElementById('mob-btn-fetch')?.addEventListener('click', handleManualFetch);
-document.getElementById('btn-refresh-overview')?.addEventListener('click', () => runBatchedScan(MARKET_OVERVIEW_SYMBOLS));
+document.getElementById('btn-refresh-overview')?.addEventListener('click', async () => { await runLiveQuoteTick(true); runBatchedScan(MARKET_OVERVIEW_SYMBOLS); });
 
 document.getElementById('csv-file')?.addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
@@ -2649,7 +2786,7 @@ document.getElementById('btn-worker-backup')?.addEventListener('click', async ()
 
 document.getElementById('btn-save-market')?.addEventListener('click', () => {
   uiPrefs.dataAdapter = document.getElementById('cfg-data-adapter').value;
-  uiPrefs.pollSeconds = Math.max(5, Number(document.getElementById('cfg-poll-sec').value) || 15);
+  uiPrefs.pollSeconds = Math.max(0.5, Number(document.getElementById('cfg-poll-sec').value) || 1);
   saveUIPrefs();
   configurePolling();
   syncSettingsInputs();
@@ -2805,10 +2942,13 @@ function renderAll() {
   if (state.activePage !== 'dashboard') renderCurrentPage();
 }
 
-// Initial Boot
-tradeManager.restoreAndReconcile().then(() => {
+// Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
+tradeManager.restoreAndReconcile().then(async () => {
   syncSettingsInputs();
   renderAll();
-  configurePolling();
   if (state.workerUrl) verifyWorkerHealth(true);
+  // Immediately populate all 6 Indian indices + Watchlist on open (no stuck '-- --')
+  await runLiveQuoteTick(true);
+  fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
+  configurePolling();
 });
