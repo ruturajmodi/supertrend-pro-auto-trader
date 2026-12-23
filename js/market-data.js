@@ -34,6 +34,17 @@ export const INSTRUMENT_MASTER = [
 
 export const MARKET_OVERVIEW_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MIDCPNIFTY', 'INDIAVIX'];
 
+// Only Index Spot instruments eligible for execution (Stocks & India VIX strictly excluded)
+export const TRADABLE_INDEX_SPOTS = INSTRUMENT_MASTER.filter(
+  (i) => i.category === 'INDEX' && i.symbol !== 'INDIAVIX'
+);
+
+export const TRADABLE_INDEX_SPOT_SYMBOLS = TRADABLE_INDEX_SPOTS.map((i) => i.symbol);
+
+export function isTradableIndexSpot(symbol) {
+  return TRADABLE_INDEX_SPOT_SYMBOLS.includes(symbol);
+}
+
 const PUBLIC_PROXIES = [
   (targetUrl) => `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
   (targetUrl) => `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`

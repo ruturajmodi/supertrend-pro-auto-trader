@@ -83,5 +83,35 @@ assert.equal((await sec.setupPin('2580')).ok, true, 'Valid 4-digit PIN must succ
 assert.equal((await sec.verifyPin('9999')).ok, false, 'Wrong PIN must fail');
 assert.equal((await sec.verifyPin('2580')).ok, true, 'Correct PIN must unlock');
 
-console.log('ALL v2.3.0 REDESIGN TESTS PASSED');
+// 9. Verify Index Spot Trading Instrument Allow-List (Blocks Stocks & Unselected Indices, Allows Selected Index Spots)
+const tmScope = new CentralTradeManager();
+const exScope = new UnifiedExecutionEngine(tmScope, {
+  indexSpotOnly: true,
+  allowedTradeInstruments: ['NIFTY', 'SENSEX'],
+  riskCfg: { quantityMode: 'FIXED', globalFixedLots: 1 }
+});
+const nowTs = Date.now();
+const stockBlocked = await exScope.processConfirmedSignal(
+  { id: 'SC_STK', strategyId: 'SUPERTREND_PRO_V2', instrument: 'HDFCBANK', direction: 'LONG', confirmed: true, timestamp: nowTs, entry: 1700, sl: 1680, t1: 1720, t2: 1740, t3: 1760 },
+  { symbol: 'HDFCBANK', category: 'STOCK', exchange: 'NSE', lotSize: 1 },
+  null, nowTs
+);
+assert.equal(stockBlocked.ok, false, 'Stock must be blocked when indexSpotOnly is true');
+
+const unselectedIdxBlocked = await exScope.processConfirmedSignal(
+  { id: 'SC_BN', strategyId: 'SUPERTREND_PRO_V2', instrument: 'BANKNIFTY', direction: 'LONG', confirmed: true, timestamp: nowTs, entry: 57400, sl: 57200, t1: 57600, t2: 57800, t3: 58000, refStrike: 57400 },
+  { symbol: 'BANKNIFTY', category: 'INDEX', exchange: 'NSE', lotSize: 30 },
+  { contractSymbol: 'BANKNIFTY_57400CE', premium: 250, sl: 210, lotSize: 30 }, nowTs
+);
+assert.equal(unselectedIdxBlocked.ok, false, 'Unselected index (BANKNIFTY) must be blocked');
+
+const selectedIdxAllowed = await exScope.processConfirmedSignal(
+  { id: 'SC_NF', strategyId: 'SUPERTREND_PRO_V2', instrument: 'NIFTY', direction: 'LONG', confirmed: true, timestamp: nowTs, entry: 25800, sl: 25700, t1: 25900, t2: 26000, t3: 26100, refStrike: 25800 },
+  { symbol: 'NIFTY', category: 'INDEX', exchange: 'NSE', lotSize: 65 },
+  { contractSymbol: 'NIFTY_25800CE', premium: 180, sl: 150, lotSize: 65 }, nowTs
+);
+assert.equal(selectedIdxAllowed.ok, true, 'Selected Index Spot (NIFTY) must execute cleanly');
+
+console.log('ALL v2.4.0 REDESIGN TESTS PASSED');
+
 

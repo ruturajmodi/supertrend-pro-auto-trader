@@ -206,6 +206,11 @@ export class UnifiedExecutionEngine {
     this.liveAdapter = new LiveBrokerWorkerAdapter(options.workerUrl || '', options.brokerName || 'SAHI', options.apiSecret || '');
     this.onNotify = typeof options.onNotify === 'function' ? options.onNotify : null;
 
+    this.indexSpotOnly = Boolean(options.indexSpotOnly || false);
+    this.allowedTradeInstruments = Array.isArray(options.allowedTradeInstruments)
+      ? new Set(options.allowedTradeInstruments)
+      : null;
+
     this.processedEventIds = new Set();
     this.blockedInstruments = new Set();
     this.executionLogs = [];
@@ -401,6 +406,41 @@ export class UnifiedExecutionEngine {
     return results;
   }
 
+  setTradeInstrumentScope({ indexSpotOnly = true, allowedSymbols = [] } = {}) {
+    this.indexSpotOnly = Boolean(indexSpotOnly);
+    this.allowedTradeInstruments = Array.isArray(allowedSymbols) ? new Set(allowedSymbols) : null;
+  }
+
+  isInstrumentAllowedForTrade(instrument) {
+    if (!instrument || !instrument.symbol) {
+      return { ok: false, reason: 'Missing instrument metadata.' };
+    }
+    if (this.indexSpotOnly) {
+      if (instrument.category !== 'INDEX' || instrument.symbol === 'INDIAVIX') {
+        return {
+          ok: false,
+          reason: `Trading restricted to Index Spot only — ${instrument.symbol} (${instrument.category}) is view/analysis only.`
+        };
+      }
+    }
+    if (this.allowedTradeInstruments !== null) {
+      if (this.allowedTradeInstruments.size === 0) {
+        return {
+          ok: false,
+          reason: 'No instruments selected in Trading Instruments list. Select at least one Index Spot (e.g. NIFTY, SENSEX).'
+        };
+      }
+      if (!this.allowedTradeInstruments.has(instrument.symbol)) {
+        const listStr = Array.from(this.allowedTradeInstruments).join(', ');
+        return {
+          ok: false,
+          reason: `${instrument.symbol} is not in your active Trading Instruments list (${listStr}).`
+        };
+      }
+    }
+    return { ok: true };
+  }
+
   async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now()) {
     this._ensureTodayStats();
 
@@ -409,6 +449,11 @@ export class UnifiedExecutionEngine {
     }
     if (!signal || !signal.confirmed) {
       return { ok: false, reason: 'Only closed-candle confirmed signals can be executed.' };
+    }
+
+    const scopeCheck = this.isInstrumentAllowedForTrade(instrument);
+    if (!scopeCheck.ok) {
+      return scopeCheck;
     }
 
     const eventKey = `${signal.id}_${signal.direction}`;

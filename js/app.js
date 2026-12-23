@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.3.0)
+// js/app.js — Institutional Workstation Controller (v2.4.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -21,6 +21,9 @@ import { calculateTradeQuantity } from './quantity-risk.js';
 import {
   INSTRUMENT_MASTER,
   MARKET_OVERVIEW_SYMBOLS,
+  TRADABLE_INDEX_SPOTS,
+  TRADABLE_INDEX_SPOT_SYMBOLS,
+  isTradableIndexSpot,
   getInstrumentBySymbol,
   searchInstruments,
   fetchWorkerOHLC,
@@ -64,9 +67,17 @@ const uiPrefs = {
   autoMonitorTrades: true,
   signalFreshnessMin: 25,
   chartHeightCustom: false,
+  tradingInstruments: ['NIFTY', 'SENSEX'],
+  sigTradeListOnly: false,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
 };
+
+
+// Enforce Index Spot Only invariant on persisted Trading Instruments list (no stocks, no India VIX)
+uiPrefs.tradingInstruments = Array.isArray(uiPrefs.tradingInstruments)
+  ? Array.from(new Set(uiPrefs.tradingInstruments.filter((s) => isTradableIndexSpot(s))))
+  : ['NIFTY', 'SENSEX'];
 
 let strategyCfgOverrides = loadJSON(STRAT_CFG_KEY, {});
 
@@ -149,6 +160,8 @@ const execEngine = new UnifiedExecutionEngine(tradeManager, {
   apiSecret: state.workerApiKey,
   brokerName: 'SAHI',
   signalMaxAgeMs: (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000,
+  indexSpotOnly: true,
+  allowedTradeInstruments: uiPrefs.tradingInstruments,
   requireStaticIpForLive: uiPrefs.enforceStaticIpGate,
   onNotify: (payload) => notifMgr.notify(payload)
 });
@@ -617,6 +630,7 @@ function syncAutomationControlsUI() {
   setChk('cfg-auto-moni', uiPrefs.autoMonitorTrades);
   setChk('cfg-auto-rev', execEngine.autoReversalEnabled);
   setChk('cfg-enforce-ip', uiPrefs.enforceStaticIpGate);
+  syncTradingListBadges();
 
   const ind = document.getElementById('auto-live-indicator');
   const stTxt = document.getElementById('auto-poll-status');
@@ -645,6 +659,145 @@ function syncAutomationControlsUI() {
       stTxt.textContent = 'Live Stream OFF — tap Live Stream to resume';
     }
   }
+}
+
+
+// ---------- Index Spot Trading Instruments Allow-List (Strict Execution Scope) ----------
+function isSymbolInTradeList(symbol) {
+  return isTradableIndexSpot(symbol) && uiPrefs.tradingInstruments.includes(symbol);
+}
+
+function updateTradingInstruments(nextSymbols, { silentToast = false } = {}) {
+  const clean = Array.from(new Set((nextSymbols || []).filter((s) => isTradableIndexSpot(s))));
+  uiPrefs.tradingInstruments = clean;
+  saveUIPrefs();
+  execEngine.setTradeInstrumentScope({ indexSpotOnly: true, allowedSymbols: clean });
+  syncTradingListBadges();
+  renderSettingsTradeLists();
+  renderAll();
+  if (!silentToast) {
+    showToast({
+      type: 'NEW_SIGNAL',
+      title: 'Trading Instruments Updated',
+      body: clean.length ? `Active Index Spots: ${clean.join(', ')} (Stocks excluded)` : 'Trade list cleared — no trades will execute until an Index Spot is checked.'
+    });
+  }
+}
+
+function toggleTradingInstrument(symbol, checked) {
+  if (!isTradableIndexSpot(symbol)) return;
+  const set = new Set(uiPrefs.tradingInstruments);
+  if (checked) set.add(symbol);
+  else set.delete(symbol);
+  updateTradingInstruments(Array.from(set), { silentToast: true });
+}
+
+function syncTradingListBadges() {
+  const list = uiPrefs.tradingInstruments;
+  const isEmpty = list.length === 0;
+  const summary = isEmpty
+    ? 'None Selected'
+    : (list.length <= 2 ? list.join(', ') : `${list.slice(0, 2).join(', ')} +${list.length - 2}`);
+
+  const lblDash = document.getElementById('trade-list-btn-label');
+  const btnDash = document.getElementById('btn-trade-list-menu');
+  if (lblDash) lblDash.textContent = `Trade List (Index): ${summary} (${list.length})`;
+  if (btnDash) btnDash.classList.toggle('is-empty', isEmpty);
+
+  const lblSig = document.getElementById('sig-trade-list-label');
+  const btnSig = document.getElementById('btn-sig-trade-list-menu');
+  if (lblSig) lblSig.textContent = `Trade List: ${summary}`;
+  if (btnSig) btnSig.classList.toggle('is-empty', isEmpty);
+
+  const lblTrd = document.getElementById('trades-trade-list-label');
+  const btnTrd = document.getElementById('btn-trades-trade-list-menu');
+  if (lblTrd) lblTrd.textContent = `Trade List: ${summary}`;
+  if (btnTrd) btnTrd.classList.toggle('is-empty', isEmpty);
+
+  const fBtn = document.getElementById('btn-sig-tradelist-only');
+  if (fBtn) fBtn.classList.toggle('on', Boolean(uiPrefs.sigTradeListOnly));
+}
+
+function buildTradeInstChecklistHtml(prefix) {
+  return TRADABLE_INDEX_SPOTS.map((inst) => {
+    const checked = uiPrefs.tradingInstruments.includes(inst.symbol);
+    const q = state.marketQuotes.get(inst.symbol);
+    const pxTxt = Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--';
+    const chgCls = (q?.changePct ?? 0) >= 0 ? 'bull' : 'bear';
+    const chgTxt = q?.changePct != null ? `${q.changePct >= 0 ? '+' : ''}${q.changePct}%` : '--';
+    return `
+      <label class="trade-inst-item ${checked ? 'selected' : ''}" data-ti-row="${inst.symbol}">
+        <div class="trade-inst-left">
+          <input type="checkbox" data-ti-chk="${prefix}" data-ti-sym="${inst.symbol}" ${checked ? 'checked' : ''} />
+          <div>
+            <div><strong>${inst.symbol}</strong> <span class="muted" style="font-size:11px;">(${inst.name})</span></div>
+            <div class="trade-inst-meta">${inst.exchange} Index Spot · Option Lot ${inst.lotSize} · Step ${inst.strikeStep} · ${inst.expiry}</div>
+          </div>
+        </div>
+        <div class="trade-inst-right">
+          <div class="num" style="font-weight:700;font-size:12px;">${pxTxt}</div>
+          <div class="num ${q?.changePct != null ? chgCls : 'muted'}" style="font-size:10.5px;">${chgTxt}</div>
+        </div>
+      </label>`;
+  }).join('');
+}
+
+function bindTradeInstCheckboxes(container, prefix) {
+  if (!container) return;
+  container.querySelectorAll(`[data-ti-chk="${prefix}"]`).forEach((chk) => {
+    chk.addEventListener('change', () => {
+      toggleTradingInstrument(chk.dataset.tiSym, chk.checked);
+      chk.closest('.trade-inst-item')?.classList.toggle('selected', chk.checked);
+    });
+  });
+}
+
+function renderSettingsTradeLists() {
+  const c1 = document.getElementById('settings-auto-tradelist');
+  if (c1) {
+    c1.innerHTML = buildTradeInstChecklistHtml('setauto');
+    bindTradeInstCheckboxes(c1, 'setauto');
+  }
+  const c2 = document.getElementById('settings-inst-tradelist');
+  if (c2) {
+    c2.innerHTML = buildTradeInstChecklistHtml('setinst');
+    bindTradeInstCheckboxes(c2, 'setinst');
+  }
+}
+
+function openTradingInstrumentsMenu() {
+  openModal(
+    'Trading Instruments — Index Spot Only',
+    `
+      <div class="panel" style="background:var(--bg-subtle);font-size:12px;">
+        <strong>Strict Execution Scope (Index Spot Only):</strong><br/>
+        Only the Index Spot instruments checked below can execute automatic or manual trades (via ATM CE/PE options). <strong>Stocks &amp; India VIX are excluded from trading</strong> and remain view-only in Charts &amp; Market Scanner.
+      </div>
+      <div class="flex">
+        <button class="btn btn-sm btn-ghost" id="btn-ti-preset-ns">NIFTY + SENSEX</button>
+        <button class="btn btn-sm btn-ghost" id="btn-ti-preset-nb">NIFTY + BANKNIFTY</button>
+        <button class="btn btn-sm btn-ghost" id="btn-ti-preset-all">Select All 5 Indices</button>
+        <button class="btn btn-sm btn-ghost" id="btn-ti-preset-none">Clear All</button>
+      </div>
+      <div id="modal-ti-list" class="trade-inst-list">${buildTradeInstChecklistHtml('modal')}</div>
+    `,
+    `<button class="btn btn-sm" data-close-modal="modal-generic">Done</button>`
+  );
+
+  const listBox = document.getElementById('modal-ti-list');
+  bindTradeInstCheckboxes(listBox, 'modal');
+
+  const applyPreset = (syms) => {
+    updateTradingInstruments(syms);
+    if (listBox) {
+      listBox.innerHTML = buildTradeInstChecklistHtml('modal');
+      bindTradeInstCheckboxes(listBox, 'modal');
+    }
+  };
+  document.getElementById('btn-ti-preset-ns').onclick = () => applyPreset(['NIFTY', 'SENSEX']);
+  document.getElementById('btn-ti-preset-nb').onclick = () => applyPreset(['NIFTY', 'BANKNIFTY']);
+  document.getElementById('btn-ti-preset-all').onclick = () => applyPreset(TRADABLE_INDEX_SPOT_SYMBOLS);
+  document.getElementById('btn-ti-preset-none').onclick = () => applyPreset([]);
 }
 
 // ---------- Mode Switching ----------
@@ -804,9 +957,14 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
     }
   }
 
-  // 2. Automatic Trade Execution
+  // 2. Automatic Trade Execution — STRICTLY limited to selected Index Spot Trading Instruments (no stocks!)
   if (!allowAutoExec || execEngine.automationPaused || !isFresh) return;
   if (state.rejectedSignalIds.has(latestSig.id)) return;
+  const scopeCheck = execEngine.isInstrumentAllowedForTrade(inst);
+  if (!scopeCheck.ok) {
+    execEngine._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason);
+    return;
+  }
 
   let optQuote = null;
   if (inst.category === 'INDEX') {
@@ -1182,6 +1340,15 @@ function evaluateSignalScenario(sig) {
   }
   if (state.rejectedSignalIds.has(sig.id)) {
     return { label: 'REJECTED', cls: 'b-neutral', detail: 'Dismissed by trader' };
+  }
+  if (!isDemoActive()) {
+    const instObj = getInstrumentBySymbol(sig.instrument) || { symbol: sig.instrument, category: sig.category || 'STOCK' };
+    if (instObj.category !== 'INDEX' || instObj.symbol === 'INDIAVIX') {
+      return { label: 'STOCK · VIEW ONLY', cls: 'b-neutral', detail: 'Stocks excluded — Index Spot only for trading' };
+    }
+    if (!isSymbolInTradeList(instObj.symbol)) {
+      return { label: 'NOT IN TRADE LIST', cls: 'b-warn', detail: `Add ${instObj.symbol} in Trade List menu to trade` };
+    }
   }
   if (ex.automationPaused) {
     return { label: 'PAUSED', cls: 'b-warn', detail: 'Automation paused' };
@@ -1588,6 +1755,22 @@ async function executeSignalPrompt(sig) {
   if (!sig) return;
   const inst = getInstrumentBySymbol(sig.instrument) || { symbol: sig.instrument, category: sig.category || 'STOCK', exchange: 'NSE', lotSize: 1 };
   const ex = activeExec();
+  if (!isDemoActive()) {
+    const scopeCheck = ex.isInstrumentAllowedForTrade(inst);
+    if (!scopeCheck.ok) {
+      showToast({ type: 'REJECTED_ORDER', title: 'Blocked by Trade List', body: scopeCheck.reason });
+      if (isTradableIndexSpot(inst.symbol)) {
+        if (confirm(`${scopeCheck.reason}
+
+Open the Trading Instruments menu to add ${inst.symbol}?`)) {
+          openTradingInstrumentsMenu();
+        }
+      } else {
+        alert(scopeCheck.reason);
+      }
+      return;
+    }
+  }
   let optQuote = null;
   if (inst.category === 'INDEX') {
     const defaultPrem = isDemoActive() ? Math.max(40, Number((sig.riskDistance * 1.8).toFixed(2))) : 180;
@@ -1637,7 +1820,12 @@ function renderSignals() {
   });
 
   let sigs = state.engines.supertrend ? [...(stRes?.signals || [])].reverse() : [];
-  sigs = sigs.filter((s) => (dirF === 'ALL' || s.direction === dirF) && (tierF === 'ALL' || s.tier === tierF));
+  sigs = sigs.filter((s) => {
+    if (dirF !== 'ALL' && s.direction !== dirF) return false;
+    if (tierF !== 'ALL' && s.tier !== tierF) return false;
+    if (!isDemoActive() && uiPrefs.sigTradeListOnly && !isSymbolInTradeList(s.instrument)) return false;
+    return true;
+  });
 
   const tm = activeTM();
   const statusOf = (s) => {
@@ -2373,6 +2561,7 @@ function syncSettingsInputs() {
   }
   syncSoundIcon();
   syncSecurityUI();
+  renderSettingsTradeLists();
 
   syncAutomationControlsUI();
 
@@ -2481,9 +2670,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.3.0)', `
+  openModal('Documentation & Workstation Info (v2.4.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.3.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.4.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -2513,6 +2702,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
       <button class="more-tile" data-more-go="paper"><span>Paper Trading</span><span>→</span></button>
       <button class="more-tile" data-more-go="settings"><span>Settings (13)</span><span>⚙</span></button>
       <button class="more-tile" id="more-theme"><span>Theme: ${uiPrefs.theme.toUpperCase()}</span><span>◐</span></button>
+      <button class="more-tile" id="more-tradelist"><span>Trade List (Index)</span><span>✓</span></button>
       <button class="more-tile" id="more-lock"><span>${securityLock.config.enabled ? 'Lock App Now' : 'Setup App Lock'}</span><span>🔒</span></button>
       <button class="more-tile" id="more-sound"><span>Sound: ${soundEngine.prefs.enabled ? 'ON' : 'MUTED'}</span><span>♪</span></button>
       <button class="more-tile" id="more-health"><span>System Health</span><span>●</span></button>
@@ -2524,6 +2714,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
     b.onclick = () => { closeModal('modal-generic'); navigateTo(b.dataset.moreGo); };
   });
   document.getElementById('more-theme').onclick = () => { cycleTheme(); closeModal('modal-generic'); };
+  document.getElementById('more-tradelist').onclick = () => { closeModal('modal-generic'); openTradingInstrumentsMenu(); };
   document.getElementById('more-lock').onclick = () => {
     closeModal('modal-generic');
     if (securityLock.config.enabled) securityLock.lockNow();
@@ -2636,10 +2827,10 @@ function configurePolling() {
       if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused) return;
       try {
         await fetchInstrumentData(state.activeSymbol, true, true);
-        // Also evaluate 1 additional watchlist instrument per cycle so auto-execution covers the full watchlist cleanly
-        const others = state.watchlist.filter((s) => s !== state.activeSymbol);
-        if (others.length) {
-          const nextSym = others[wlRoundRobinIdx % others.length];
+        // Evaluate every selected Index Spot in the Trading Instruments list on the 15s automation cycle
+        const tradeSpots = uiPrefs.tradingInstruments.filter((s) => s !== state.activeSymbol);
+        if (tradeSpots.length) {
+          const nextSym = tradeSpots[wlRoundRobinIdx % tradeSpots.length];
           wlRoundRobinIdx++;
           await fetchInstrumentData(nextSym, true, true).catch(() => {});
         }
@@ -2674,11 +2865,14 @@ document.getElementById('chk-live-autoexec')?.addEventListener('change', async (
   syncSettingsInputs();
   showToast({ type: 'NEW_SIGNAL', title: 'Auto-Execute Updated', body: `Auto-Execute Signals is now ${uiPrefs.autoExecuteSignals ? 'ON' : 'OFF'}.` });
   if (uiPrefs.autoExecuteSignals && !isDemoActive()) {
-    const inst = getInstrumentBySymbol(state.activeSymbol);
-    if (inst && state.lastResult) {
-      await notifyAndAutoExecuteSignals(inst, state.lastResult, { allowAutoExec: true });
-      renderAll();
+    for (const sym of uiPrefs.tradingInstruments) {
+      const inst = getInstrumentBySymbol(sym);
+      const snap = state.scannerRows.get(sym);
+      if (inst && snap?.stRes) {
+        await notifyAndAutoExecuteSignals(inst, snap.stRes, { allowAutoExec: true });
+      }
     }
+    renderAll();
   }
 });
 document.getElementById('chk-live-automoni')?.addEventListener('change', (e) => {
@@ -2794,6 +2988,18 @@ document.querySelectorAll('th.sortable[data-sort]').forEach((th) => {
 });
 document.getElementById('btn-scan-watchlist')?.addEventListener('click', () => runBatchedScan(state.watchlist));
 document.getElementById('btn-scan-all')?.addEventListener('click', () => runBatchedScan(INSTRUMENT_MASTER.filter((i) => i.yahoo).map((i) => i.symbol)));
+
+
+// Trading Instruments Menu & Filter Buttons
+['btn-trade-list-menu', 'btn-sig-trade-list-menu', 'btn-trades-trade-list-menu', 'btn-inst-open-tradelist'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('click', openTradingInstrumentsMenu);
+});
+document.getElementById('btn-sig-tradelist-only')?.addEventListener('click', () => {
+  uiPrefs.sigTradeListOnly = !uiPrefs.sigTradeListOnly;
+  saveUIPrefs();
+  syncTradingListBadges();
+  renderSignals();
+});
 
 // Signals listeners + subtabs
 document.querySelectorAll('[data-sigtab]').forEach((b) => {

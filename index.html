@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.3</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.4</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.3.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.3.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.4.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.4.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -138,7 +138,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.3.0</span>
+          <span class="num">v2.4.0</span>
         </div>
       </div>
     </aside>
@@ -193,6 +193,10 @@
               <input type="checkbox" id="chk-live-automoni" checked />
               <span>Auto-Trail SL</span>
             </label>
+            <button id="btn-trade-list-menu" class="trade-list-btn" title="Select Index Spot instruments allowed for trade execution (Stocks excluded)">
+              <span id="trade-list-btn-label">Trade List (Index Spot): NIFTY, SENSEX (2)</span>
+              <span>▾</span>
+            </button>
           </div>
           <div class="flex auto-bar-footer">
             <span id="auto-poll-status" class="num muted" style="font-size:11px;">Initializing live prices...</span>
@@ -401,6 +405,10 @@
               <option value="NORMAL">Normal</option>
               <option value="REVERSAL">Reversal</option>
             </select>
+            <button class="chip-toggle" id="btn-sig-tradelist-only" title="Show only signals from your selected Index Spot Trading List">Trade List Only</button>
+            <button class="trade-list-btn" id="btn-sig-trade-list-menu" title="Choose Index Spot instruments enabled for execution">
+              <span id="sig-trade-list-label">Trade List (2)</span> ▾
+            </button>
             <button class="chip-toggle on" id="btn-sig-view-table">Table</button>
             <button class="chip-toggle" id="btn-sig-view-cards">Cards</button>
           </div>
@@ -457,6 +465,9 @@
             <div class="page-sub">T1 → SL to Cost · T2 → SL to T1 · T3 → Full Exit · Opposite Signal → Close-First Reversal</div>
           </div>
           <div class="flex">
+            <button class="trade-list-btn" id="btn-trades-trade-list-menu" title="Active Index Spot Trading List">
+              <span id="trades-trade-list-label">Trade List: NIFTY, SENSEX</span> ▾
+            </button>
             <span class="badge b-accent" id="trades-rev-badge">Auto-Reversal: ON</span>
             <button class="btn btn-sm btn-bear" id="btn-trades-emergency">Emergency Controls</button>
           </div>
@@ -910,6 +921,16 @@
                 <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
               </div>
               <button id="btn-save-auto" class="btn btn-sm" style="margin-top:8px;">Save Automation Settings</button>
+              <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-subtle);">
+                <div class="row" style="margin-bottom:6px;">
+                  <strong style="font-size:12.5px;">Allowed Trading Instruments (Index Spot Only — No Stocks)</strong>
+                  <span class="badge b-accent">Strict Trade Filter</span>
+                </div>
+                <p class="muted" style="font-size:11.5px;margin-bottom:8px;">
+                  Trades are executed ONLY for the checked Index Spot instruments below. Stocks &amp; India VIX remain available in Charts/Scanner for analysis but will never execute trades.
+                </p>
+                <div id="settings-auto-tradelist" class="trade-inst-list"></div>
+              </div>
             </div>
 
             <!-- 10. Notifications & Sound Tunes -->
@@ -958,8 +979,19 @@
 
             <!-- 11. Instruments -->
             <div class="panel set-sec hidden" data-set-panel="instruments">
-              <div class="panel-hdr"><span class="panel-title">11. Instrument Master &amp; Watchlist</span></div>
-              <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, FUT, CE/PE, HDFCBANK..." style="margin-bottom:10px;" />
+              <div class="panel-hdr">
+                <span class="panel-title">11. Index Spot Trading List &amp; Watchlist</span>
+                <span class="badge b-accent">Index Spot Only for Execution</span>
+              </div>
+              <div style="margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle);">
+                <div class="row" style="margin-bottom:6px;">
+                  <strong style="font-size:12px;">Active Trading Instruments (Auto &amp; Manual Execution)</strong>
+                  <button id="btn-inst-open-tradelist" class="btn btn-sm btn-ghost">Quick Presets ▾</button>
+                </div>
+                <div id="settings-inst-tradelist" class="trade-inst-list"></div>
+              </div>
+              <div class="field-lbl">Watchlist &amp; Chart Analysis Master (Indices, Stocks, Futures, Options)</div>
+              <input id="inp-inst-search" class="inp" placeholder="Search NIFTY, BANKNIFTY, SENSEX, HDFCBANK..." style="margin-bottom:10px;" />
               <div id="inst-search-results" style="max-height:360px;overflow-y:auto;"></div>
             </div>
 
@@ -1163,6 +1195,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.3.0"></script>
+  <script type="module" src="./js/app.js?v=2.4.0"></script>
 </body>
 </html>
