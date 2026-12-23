@@ -1,14 +1,11 @@
-// js/chart-engine.js — v2.1.0 Broker-Grade Adjustable Workstation Chart
-// Features:
-// - Chart Styles: Candles, Hollow Candles, Line, Area
-// - Multi-Timeframe Indicators: Supertrend, EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP,
-//   Bollinger Bands (20,2), RSI (14) sub-pane, Volume, Clean Levels R/S, Signals, Active/Historical Trades
-// - Broker-Style Adjustability:
-//   * Right Y-axis vertical drag to stretch/compress price scale (double-click axis -> Auto)
-//   * Bottom X-axis horizontal drag to zoom time range
-//   * Vertical + horizontal drag pan inside plot when manual Y-scale is active
-//   * Cursor-anchored mousewheel zoom + 2-finger touch pinch-zoom on Android
-//   * Live horizontal price line + theme-aware Light/Dark/Midnight rendering
+// js/chart-engine.js — v2.3.0 Broker-Grade X/Y Adjustable Workstation Chart
+// Fixes & Upgrades:
+// - Full X-axis (bottom time rail) and Y-axis (right price rail) dragging on BOTH Desktop Mouse (tracked on window)
+//   AND Android Touch (wide touch hit zones + passive:false preventDefault so page scroll never hijacks axis stretch!)
+// - Visual active highlight + floating "Y-SCALE" / "X-SCALE" badge while stretching axes
+// - Programmatic stretchY(factor) and stretchX(factor) methods for toolbar Y+/Y- and X+/X- buttons
+// - 2-finger pinch zoom, cursor-anchored wheel zoom, double-click/double-tap axis reset, vertical pan when manual Y-scale active
+// - Smooth live forming-candle tick updates via updateLiveTick(ltp)
 // NEVER fabricates candles outside Demo Mode.
 
 export class WorkstationChart {
@@ -24,7 +21,7 @@ export class WorkstationChart {
     this.precision = 2;
     this.symbol = '';
     this.timeframe = '5m';
-    this.chartType = 'candles'; // 'candles' | 'hollow' | 'line' | 'area'
+    this.chartType = 'candles';
 
     this.overlays = {
       supertrend: true,
@@ -43,7 +40,6 @@ export class WorkstationChart {
       grid: true
     };
 
-    // Viewport & Broker Scale Controls
     this.visibleCount = 85;
     this.rightOffset = 0;
     this.autoScaleY = true;
@@ -52,6 +48,7 @@ export class WorkstationChart {
 
     this.crosshair = null;
     this.dragMode = null; // 'pan' | 'yscale' | 'xscale'
+    this.hoverZone = 'pan';
     this.dragStartX = 0;
     this.dragStartY = 0;
     this.dragStartOffset = 0;
@@ -60,6 +57,8 @@ export class WorkstationChart {
     this.dragStartMaxP = 0;
     this._lastBounds = null;
     this._pinchDist = 0;
+    this._lastTapTime = 0;
+    this._lastTapZone = '';
 
     this._bindEvents();
     this._setupResize();
@@ -103,11 +102,6 @@ export class WorkstationChart {
     this.render();
   }
 
-
-  /**
-   * Smoothly update the forming last candle on sub-second (0.5s / 1s) live ticks
-   * without resetting zoom, pan, or triggering DOM reflow.
-   */
   updateLiveTick(ltp) {
     if (!Number.isFinite(ltp) || !this.bars.length) return;
     const last = this.bars[this.bars.length - 1];
@@ -138,13 +132,35 @@ export class WorkstationChart {
     this.render();
   }
 
+  /**
+   * Stretch or compress Y-axis price scale (factor < 1 stretches/zooms price taller; factor > 1 compresses).
+   */
+  stretchY(factor) {
+    if (!this.bars.length || !this._lastBounds) return;
+    this.autoScaleY = false;
+    const minP = Number.isFinite(this.manualMinP) ? this.manualMinP : this._lastBounds.minP;
+    const maxP = Number.isFinite(this.manualMaxP) ? this.manualMaxP : this._lastBounds.maxP;
+    const mid = (minP + maxP) / 2;
+    const half = Math.max(0.01, (maxP - minP) / 2);
+    const nextHalf = Math.max(mid * 0.0004, Math.min(mid * 0.85, half * factor));
+    this.manualMinP = mid - nextHalf;
+    this.manualMaxP = mid + nextHalf;
+    this.render();
+  }
+
+  /**
+   * Stretch or compress X-axis time scale (factor < 1 expands candles wider; factor > 1 fits more bars).
+   */
+  stretchX(factor) {
+    this.zoom(factor, 1.0);
+  }
+
   zoom(factor, anchorRatio = 0.5) {
     if (!this.bars.length) return;
     const oldVis = this.visibleCount;
     const next = Math.round(oldVis * factor);
-    const maxBars = Math.max(40, this.bars.length);
-    this.visibleCount = Math.max(18, Math.min(maxBars, next));
-    // Anchor zoom around cursor position
+    const maxBars = Math.max(40, this.bars.length + 12);
+    this.visibleCount = Math.max(12, Math.min(maxBars, next));
     const delta = oldVis - this.visibleCount;
     this.rightOffset = Math.round(this.rightOffset + delta * (1 - anchorRatio));
     this._clampOffset();
@@ -178,7 +194,7 @@ export class WorkstationChart {
 
   _clampOffset() {
     const maxOffset = Math.max(0, this.bars.length - Math.min(this.bars.length, this.visibleCount));
-    this.rightOffset = Math.max(-10, Math.min(maxOffset, Math.round(this.rightOffset)));
+    this.rightOffset = Math.max(-12, Math.min(maxOffset, Math.round(this.rightOffset)));
   }
 
   _setupResize() {
@@ -189,12 +205,75 @@ export class WorkstationChart {
     window.addEventListener('resize', () => this.render());
   }
 
-  _hitZone(x, y, rect) {
-    const padRight = 80;
-    const padBottom = 26;
-    if (x >= rect.width - padRight) return 'yscale';
-    if (y >= rect.height - padBottom) return 'xscale';
+  _hitZone(x, y, rect, isTouch = false) {
+    const yAxisW = isTouch ? 92 : 84;
+    const xAxisH = isTouch ? 46 : 34;
+    if (x >= rect.width - yAxisW && y < rect.height - xAxisH) return 'yscale';
+    if (y >= rect.height - xAxisH) return 'xscale';
     return 'pan';
+  }
+
+  _beginDrag(clientX, clientY, isTouch = false) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    this.dragMode = this._hitZone(x, y, rect, isTouch);
+    this.dragStartX = clientX;
+    this.dragStartY = clientY;
+    this.dragStartOffset = this.rightOffset;
+    this.dragStartVisible = this.visibleCount;
+    if (this._lastBounds) {
+      this.dragStartMinP = this._lastBounds.minP;
+      this.dragStartMaxP = this._lastBounds.maxP;
+    }
+    this.canvas.style.cursor = this.dragMode === 'yscale' ? 'ns-resize' : this.dragMode === 'xscale' ? 'ew-resize' : 'grabbing';
+    this.render();
+  }
+
+  _moveDrag(clientX, clientY) {
+    if (!this.dragMode || !this.bars.length) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const dx = clientX - this.dragStartX;
+    const dy = clientY - this.dragStartY;
+    const plotW = Math.max(100, rect.width - 92);
+
+    if (this.dragMode === 'pan') {
+      this.rightOffset = this.dragStartOffset + Math.round(dx * (this.visibleCount / plotW));
+      this._clampOffset();
+      if (!this.autoScaleY && this._lastBounds && this._lastBounds.priceH > 20) {
+        const pSpan = this.dragStartMaxP - this.dragStartMinP;
+        const shiftP = (dy / this._lastBounds.priceH) * pSpan;
+        this.manualMinP = this.dragStartMinP + shiftP;
+        this.manualMaxP = this.dragStartMaxP + shiftP;
+      }
+    } else if (this.dragMode === 'yscale' && this._lastBounds) {
+      this.autoScaleY = false;
+      const mid = (this.dragStartMinP + this.dragStartMaxP) / 2;
+      const half = Math.max(0.01, (this.dragStartMaxP - this.dragStartMinP) / 2);
+      // Drag UP (dy < 0) stretches/zooms price taller; drag DOWN (dy > 0) compresses price scale
+      const scale = Math.max(0.15, Math.min(6.0, Math.exp(dy * 0.0095)));
+      this.manualMinP = mid - half * scale;
+      this.manualMaxP = mid + half * scale;
+    } else if (this.dragMode === 'xscale') {
+      // Drag RIGHT (dx > 0) stretches candles wider (fewer visible bars); drag LEFT (dx < 0) compresses more bars
+      const factor = Math.max(0.18, Math.min(5.0, Math.exp(-dx * 0.0075)));
+      const maxBars = Math.max(40, this.bars.length + 12);
+      this.visibleCount = Math.max(12, Math.min(maxBars, Math.round(this.dragStartVisible * factor)));
+      this._clampOffset();
+    }
+
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    this.crosshair = { x, y };
+    this.render();
+  }
+
+  _endDrag() {
+    if (this.dragMode) {
+      this.dragMode = null;
+      this.canvas.style.cursor = 'crosshair';
+      this.render();
+    }
   }
 
   _bindEvents() {
@@ -204,131 +283,108 @@ export class WorkstationChart {
       if (!this.bars.length) return;
       e.preventDefault();
       const rect = c.getBoundingClientRect();
-      const plotW = Math.max(100, rect.width - 90);
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 10) / plotW));
-      this.zoom(e.deltaY > 0 ? 1.14 : 0.88, ratio);
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const zone = this._hitZone(x, y, rect, false);
+      if (zone === 'yscale') {
+        this.stretchY(e.deltaY > 0 ? 1.15 : 0.87);
+      } else {
+        const plotW = Math.max(100, rect.width - 92);
+        const ratio = Math.max(0, Math.min(1, (x - 8) / plotW));
+        this.zoom(e.deltaY > 0 ? 1.14 : 0.88, ratio);
+      }
     }, { passive: false });
 
     c.addEventListener('dblclick', (e) => {
       const rect = c.getBoundingClientRect();
-      const zone = this._hitZone(e.clientX - rect.left, e.clientY - rect.top, rect);
+      const zone = this._hitZone(e.clientX - rect.left, e.clientY - rect.top, rect, false);
       if (zone === 'yscale') this.setAutoScaleY(true);
       else this.resetZoom();
     });
 
+    // Mouse drag — tracked on WINDOW so dragging outside the axis rail edge keeps stretching smoothly!
     c.addEventListener('mousedown', (e) => {
-      if (!this.bars.length) return;
-      const rect = c.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      this.dragMode = this._hitZone(x, y, rect);
-      this.dragStartX = e.clientX;
-      this.dragStartY = e.clientY;
-      this.dragStartOffset = this.rightOffset;
-      this.dragStartVisible = this.visibleCount;
-      if (this._lastBounds) {
-        this.dragStartMinP = this._lastBounds.minP;
-        this.dragStartMaxP = this._lastBounds.maxP;
-      }
-      c.style.cursor = this.dragMode === 'yscale' ? 'ns-resize' : this.dragMode === 'xscale' ? 'ew-resize' : 'grabbing';
+      if (!this.bars.length || e.button !== 0) return;
+      e.preventDefault();
+      this._beginDrag(e.clientX, e.clientY, false);
     });
 
-    window.addEventListener('mouseup', () => {
+    window.addEventListener('mousemove', (e) => {
       if (this.dragMode) {
-        this.dragMode = null;
-        c.style.cursor = 'crosshair';
+        this._moveDrag(e.clientX, e.clientY);
+        return;
       }
-    });
-
-    c.addEventListener('mousemove', (e) => {
       const rect = c.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-
-      if (!this.dragMode) {
-        const z = this._hitZone(x, y, rect);
-        c.style.cursor = z === 'yscale' ? 'ns-resize' : z === 'xscale' ? 'ew-resize' : 'crosshair';
-      }
-
-      if (this.dragMode && this.bars.length) {
-        const dx = e.clientX - this.dragStartX;
-        const dy = e.clientY - this.dragStartY;
-        const plotW = Math.max(100, rect.width - 90);
-
-        if (this.dragMode === 'pan') {
-          this.rightOffset = this.dragStartOffset + Math.round(dx * (this.visibleCount / plotW));
-          this._clampOffset();
-          if (!this.autoScaleY && this._lastBounds && this._lastBounds.priceH > 20) {
-            const pSpan = this.dragStartMaxP - this.dragStartMinP;
-            const shiftP = (dy / this._lastBounds.priceH) * pSpan;
-            this.manualMinP = this.dragStartMinP + shiftP;
-            this.manualMaxP = this.dragStartMaxP + shiftP;
-          }
-        } else if (this.dragMode === 'yscale' && this._lastBounds) {
-          this.autoScaleY = false;
-          const mid = (this.dragStartMinP + this.dragStartMaxP) / 2;
-          const half = Math.max(0.01, (this.dragStartMaxP - this.dragStartMinP) / 2);
-          const scale = Math.max(0.2, Math.min(5.0, Math.exp(dy * 0.008)));
-          this.manualMinP = mid - half * scale;
-          this.manualMaxP = mid + half * scale;
-        } else if (this.dragMode === 'xscale') {
-          const factor = Math.max(0.25, Math.min(4.0, Math.exp(-dx * 0.006)));
-          this.visibleCount = Math.max(18, Math.min(Math.max(40, this.bars.length), Math.round(this.dragStartVisible * factor)));
-          this._clampOffset();
-        }
-      }
-
+      const z = this._hitZone(x, y, rect, false);
+      this.hoverZone = z;
+      c.style.cursor = z === 'yscale' ? 'ns-resize' : z === 'xscale' ? 'ew-resize' : 'crosshair';
       this.crosshair = { x, y };
       this.render();
     });
 
+    window.addEventListener('mouseup', () => this._endDrag());
+
     c.addEventListener('mouseleave', () => {
       if (!this.dragMode) {
         this.crosshair = null;
+        this.hoverZone = 'pan';
         this.render();
       }
     });
 
-    // Touch pan + 2-finger pinch zoom for Android
-    let touchX = 0;
-    let touchY = 0;
+    // Full Android Touch Support: Y-axis vertical stretch, X-axis horizontal stretch, Plot pan, 2-finger pinch, double-tap reset
     c.addEventListener('touchstart', (e) => {
       if (!this.bars.length) return;
       if (e.touches.length === 1) {
-        touchX = e.touches[0].clientX;
-        touchY = e.touches[0].clientY;
-        this.dragStartOffset = this.rightOffset;
+        const t = e.touches[0];
+        const rect = c.getBoundingClientRect();
+        const zone = this._hitZone(t.clientX - rect.left, t.clientY - rect.top, rect, true);
+
+        // Detect double-tap on axis/plot to reset
+        const now = Date.now();
+        if (now - this._lastTapTime < 300 && this._lastTapZone === zone) {
+          this._lastTapTime = 0;
+          if (zone === 'yscale') this.setAutoScaleY(true);
+          else this.resetZoom();
+          return;
+        }
+        this._lastTapTime = now;
+        this._lastTapZone = zone;
+
         this._pinchDist = 0;
+        this._beginDrag(t.clientX, t.clientY, true);
       } else if (e.touches.length === 2) {
+        this.dragMode = null;
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         this._pinchDist = Math.hypot(dx, dy);
         this.dragStartVisible = this.visibleCount;
       }
-    }, { passive: true });
+    }, { passive: false });
 
     c.addEventListener('touchmove', (e) => {
       if (!this.bars.length) return;
-      if (e.touches.length === 1) {
-        const rect = c.getBoundingClientRect();
-        const dx = e.touches[0].clientX - touchX;
-        const dy = e.touches[0].clientY - touchY;
-        if (Math.abs(dx) > Math.abs(dy) * 0.6) {
-          const plotW = Math.max(100, rect.width - 80);
-          this.rightOffset = this.dragStartOffset + Math.round(dx * (this.visibleCount / plotW));
-          this._clampOffset();
-          this.render();
-        }
+      if (e.touches.length === 1 && this.dragMode) {
+        e.preventDefault(); // Prevent mobile browser scroll while stretching X/Y axis or panning
+        this._moveDrag(e.touches[0].clientX, e.touches[0].clientY);
       } else if (e.touches.length === 2 && this._pinchDist > 10) {
+        e.preventDefault();
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         const dist = Math.hypot(dx, dy);
         const ratio = this._pinchDist / Math.max(10, dist);
-        this.visibleCount = Math.max(18, Math.min(Math.max(40, this.bars.length), Math.round(this.dragStartVisible * ratio)));
+        const maxBars = Math.max(40, this.bars.length + 12);
+        this.visibleCount = Math.max(12, Math.min(maxBars, Math.round(this.dragStartVisible * ratio)));
         this._clampOffset();
         this.render();
       }
-    }, { passive: true });
+    }, { passive: false });
+
+    c.addEventListener('touchend', () => this._endDrag());
+    c.addEventListener('touchcancel', () => this._endDrag());
   }
 
   _fmtPrice(v) {
@@ -350,7 +406,7 @@ export class WorkstationChart {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const width = Math.max(280, parent.clientWidth);
-    const height = Math.max(260, parent.clientHeight || 440);
+    const height = Math.max(260, parent.clientHeight || 420);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
 
     if (this.canvas.width !== Math.round(width * dpr) || this.canvas.height !== Math.round(height * dpr)) {
@@ -372,21 +428,31 @@ export class WorkstationChart {
       ctx.textAlign = 'center';
       ctx.fillText('Awaiting Market Data — Fetch via Worker, Import CSV, or Start Demo Mode', width / 2, height / 2 - 8);
       ctx.font = '400 11.5px Inter, system-ui, sans-serif';
-      ctx.fillText('Tip: Drag right Y-axis to scale price · Drag bottom X-axis or scroll to zoom · Pinch on Android', width / 2, height / 2 + 14);
+      ctx.fillText('Drag Right Price Axis (Y) or Bottom Time Axis (X) to stretch · Double-tap axis to Auto', width / 2, height / 2 + 14);
       if (this.legendEl) this.legendEl.textContent = 'No OHLC bars loaded.';
       return;
     }
 
     const padTop = 12;
     const padLeft = 8;
-    const padRight = 80;
-    const padBottom = 26;
+    const padRight = 84;
+    const padBottom = 34;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
     const rsiH = this.overlays.rsi ? Math.round(plotH * 0.19) : 0;
     const volH = this.overlays.volume ? Math.round(plotH * 0.14) : 0;
     const gaps = (rsiH ? 8 : 0) + (volH ? 6 : 0);
     const priceH = Math.max(120, plotH - volH - rsiH - gaps);
+
+    // Subtle visual highlight on active/hovered Y-axis and X-axis stretch rails
+    if (this.dragMode === 'yscale' || this.hoverZone === 'yscale') {
+      ctx.fillStyle = this.dragMode === 'yscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
+      ctx.fillRect(padLeft + plotW, padTop, padRight, plotH);
+    }
+    if (this.dragMode === 'xscale' || this.hoverZone === 'xscale') {
+      ctx.fillStyle = this.dragMode === 'xscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
+      ctx.fillRect(padLeft, padTop + plotH, plotW, padBottom);
+    }
 
     this._clampOffset();
     const effectiveRight = Math.max(0, this.rightOffset);
@@ -397,7 +463,6 @@ export class WorkstationChart {
     const slice = this.bars.slice(startIdx, endIdx);
     if (!slice.length) return;
 
-    // Auto Y-bounds across candles & visible price indicators
     let minP = Infinity;
     let maxP = -Infinity;
     let maxVol = 0;
@@ -436,9 +501,8 @@ export class WorkstationChart {
     const totalSlots = Math.max(slice.length, slice.length + emptyRightSlots);
     const stepX = plotW / totalSlots;
     const xOf = (k) => padLeft + (k + 0.5) * stepX;
-    const candleW = Math.max(2, Math.min(15, stepX * 0.68));
+    const candleW = Math.max(2, Math.min(18, stepX * 0.68));
 
-    // Clip helper for price pane
     const clipPrice = () => {
       ctx.beginPath();
       ctx.rect(padLeft, padTop, plotW, priceH);
@@ -465,7 +529,7 @@ export class WorkstationChart {
       ctx.fillText(this._fmtPrice(pVal), padLeft + plotW + 6, y + 3);
     }
 
-    // Axis separator lines
+    // Axis separator borders
     ctx.strokeStyle = th.grid;
     ctx.beginPath();
     ctx.moveTo(padLeft + plotW + 0.5, padTop);
@@ -475,7 +539,7 @@ export class WorkstationChart {
     ctx.stroke();
 
     // Time X-Axis labels
-    const labelEvery = Math.max(1, Math.ceil(slice.length / Math.max(4, Math.floor(plotW / 108))));
+    const labelEvery = Math.max(1, Math.ceil(slice.length / Math.max(4, Math.floor(plotW / 106))));
     ctx.textAlign = 'center';
     for (let k = 0; k < slice.length; k += labelEvery) {
       const x = Math.round(xOf(k)) + 0.5;
@@ -487,8 +551,14 @@ export class WorkstationChart {
         ctx.stroke();
       }
       ctx.fillStyle = th.axisText;
-      ctx.fillText(this._fmtTime(slice[k].time), x, height - 8);
+      ctx.fillText(this._fmtTime(slice[k].time), x, padTop + plotH + 16);
     }
+
+    // Subtle axis drag-cue labels in corner
+    ctx.fillStyle = th.axisText;
+    ctx.font = '700 8.5px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(this.autoScaleY ? 'AUTO Y' : 'MAN Y', padLeft + plotW + padRight / 2, padTop + plotH + 16);
 
     // Clean Levels horizontal Resistance/Support lines
     if (this.overlays.cleanLevels && this.cleanLevels.length) {
@@ -553,7 +623,6 @@ export class WorkstationChart {
     ctx.save();
     clipPrice();
 
-    // Bollinger Bands shaded fill
     if (this.overlays.bb && this.series?.bbUpper && this.series?.bbLower) {
       ctx.save();
       ctx.beginPath();
@@ -575,7 +644,6 @@ export class WorkstationChart {
       ctx.restore();
     }
 
-    // Price Series (Candles / Hollow / Line / Area)
     if (this.chartType === 'line' || this.chartType === 'area') {
       ctx.strokeStyle = th.accent;
       ctx.lineWidth = 2;
@@ -625,7 +693,6 @@ export class WorkstationChart {
       }
     }
 
-    // Indicator Line Helper
     const drawSeries = (arr, color, widthPx = 1.4, dash = []) => {
       if (!arr) return;
       ctx.save();
@@ -637,10 +704,8 @@ export class WorkstationChart {
       for (let k = 0; k < slice.length; k++) {
         const v = arr[startIdx + k];
         if (!Number.isFinite(v)) { started = false; continue; }
-        const x = xOf(k);
-        const y = yOf(v);
-        if (!started) { ctx.moveTo(x, y); started = true; }
-        else ctx.lineTo(x, y);
+        const x = xOf(k), y = yOf(v);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
       }
       ctx.stroke();
       ctx.restore();
@@ -662,12 +727,9 @@ export class WorkstationChart {
       if (this.overlays.supertrend && this.series.st && this.series.dir) {
         ctx.lineWidth = 2;
         for (let k = 1; k < slice.length; k++) {
-          const g0 = startIdx + k - 1;
-          const g1 = startIdx + k;
-          const v0 = this.series.st[g0];
-          const v1 = this.series.st[g1];
-          const d0 = this.series.dir[g0];
-          const d1 = this.series.dir[g1];
+          const g0 = startIdx + k - 1, g1 = startIdx + k;
+          const v0 = this.series.st[g0], v1 = this.series.st[g1];
+          const d0 = this.series.dir[g0], d1 = this.series.dir[g1];
           if (!Number.isFinite(v0) || !Number.isFinite(v1) || d0 !== d1) continue;
           ctx.strokeStyle = d1 < 0 ? th.bull : th.bear;
           ctx.beginPath();
@@ -678,14 +740,12 @@ export class WorkstationChart {
       }
     }
 
-    // Confirmed Signal Markers (timestamp-mapped so they render on ALL timeframes!)
     if (this.overlays.signals && this.signals.length) {
       for (const s of this.signals) {
         let idx = -1;
         if (this.timeframe === '5m' && Number.isInteger(s.barIndex) && this.bars[s.barIndex]?.time === s.timestamp) {
           idx = s.barIndex;
         } else {
-          // Map signal timestamp to enclosing bar of active timeframe
           for (let i = startIdx; i < endIdx; i++) {
             const nextT = i + 1 < this.bars.length ? this.bars[i + 1].time : Infinity;
             if (s.timestamp >= this.bars[i].time && s.timestamp < nextT) { idx = i; break; }
@@ -712,7 +772,6 @@ export class WorkstationChart {
       }
     }
 
-    // Live horizontal dashed last-price line across chart
     const lastBar = this.bars[this.bars.length - 1];
     if (lastBar && lastBar.close >= minP && lastBar.close <= maxP) {
       const ly = Math.round(yOf(lastBar.close)) + 0.5;
@@ -728,7 +787,7 @@ export class WorkstationChart {
       ctx.restore();
     }
 
-    ctx.restore(); // End price pane clip
+    ctx.restore(); // End price clip
 
     // Volume Pane
     const volTopY = padTop + priceH + (volH ? 6 : 0);
@@ -803,9 +862,22 @@ export class WorkstationChart {
       ctx.fillText(this._fmtPrice(lastBar.close), padLeft + plotW + 5, ly + 3.5);
     }
 
-    // Crosshair & OHLCV + Indicators Legend
+    // Floating active scale pill while stretching X or Y axis
+    if (this.dragMode === 'yscale' || this.dragMode === 'xscale') {
+      const txt = this.dragMode === 'yscale' ? 'STRETCHING Y-AXIS (Double-tap to Auto)' : `STRETCHING X-AXIS (${this.visibleCount} bars)`;
+      ctx.save();
+      ctx.fillStyle = th.accent;
+      ctx.fillRect(padLeft + 8, padTop + 6, Math.min(plotW - 16, 236), 20);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 10px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(txt, padLeft + 14, padTop + 19);
+      ctx.restore();
+    }
+
+    // Crosshair & Legend
     let inspectIdx = slice.length - 1;
-    if (this.crosshair && this.crosshair.x >= padLeft && this.crosshair.x <= padLeft + plotW && this.crosshair.y >= padTop && this.crosshair.y <= padTop + plotH) {
+    if (this.crosshair && !this.dragMode && this.crosshair.x >= padLeft && this.crosshair.x <= padLeft + plotW && this.crosshair.y >= padTop && this.crosshair.y <= padTop + plotH) {
       const cx = this.crosshair.x;
       const cy = this.crosshair.y;
       inspectIdx = Math.max(0, Math.min(slice.length - 1, Math.floor((cx - padLeft) / stepX)));
@@ -835,11 +907,11 @@ export class WorkstationChart {
 
       const tStr = this._fmtTime(slice[inspectIdx].time);
       ctx.fillStyle = th.badgeBg;
-      ctx.fillRect(snapX - 42, padTop + plotH + 2, 84, 18);
+      ctx.fillRect(snapX - 42, padTop + plotH + 4, 84, 18);
       ctx.fillStyle = th.badgeText;
       ctx.font = '600 10px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(tStr, snapX, padTop + plotH + 14);
+      ctx.fillText(tStr, snapX, padTop + plotH + 16);
       ctx.restore();
     }
 

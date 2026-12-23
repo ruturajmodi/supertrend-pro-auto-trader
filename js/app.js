@@ -1,9 +1,11 @@
-// js/app.js — Institutional Workstation Controller (v2.1.0)
+// js/app.js — Institutional Workstation Controller (v2.3.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
 
 import { NotificationManager } from './notifications.js';
+import { SoundEngine } from './sound-engine.js';
+import { AppSecurityLock } from './security-lock.js';
 import { DEFAULT_STRATEGY_CONFIG, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
 import {
   computeDailyATR14,
@@ -58,8 +60,10 @@ const uiPrefs = {
   dataAdapter: 'YAHOO_WORKER',
   autoPollEnabled: true,
   pollSeconds: 1,
-  autoExecuteSignals: false,
+  autoExecuteSignals: true,
   autoMonitorTrades: true,
+  signalFreshnessMin: 25,
+  chartHeightCustom: false,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
 };
@@ -97,6 +101,7 @@ const state = {
   quoteInFlight: false,
 
   rejectedSignalIds: new Set(),
+  seenAlertSignalIds: new Set(),
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
   scanFilter: 'ALL',
   scanSort: { key: 'symbol', asc: true },
@@ -125,9 +130,12 @@ function showToast(rec) {
   setTimeout(() => el.remove(), 4600);
 }
 
+const soundEngine = new SoundEngine();
+
 const notifMgr = new NotificationManager({
   workerUrl: state.workerUrl,
   apiSecret: state.workerApiKey,
+  soundEngine,
   onInApp: (rec) => { showToast(rec); renderNotifBadge(); }
 });
 
@@ -140,12 +148,19 @@ const execEngine = new UnifiedExecutionEngine(tradeManager, {
   workerUrl: state.workerUrl,
   apiSecret: state.workerApiKey,
   brokerName: 'SAHI',
+  signalMaxAgeMs: (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000,
   requireStaticIpForLive: uiPrefs.enforceStaticIpGate,
   onNotify: (payload) => notifMgr.notify(payload)
 });
 execEngine.restoreConfig();
 
-const demoEngine = new DemoTradingEngine();
+const demoEngine = new DemoTradingEngine({
+  onNotify: (payload) => notifMgr.notify(payload)
+});
+
+const securityLock = new AppSecurityLock({
+  onLockChange: (locked) => renderLockOverlay(locked)
+});
 demoEngine.setStrategyConfig(strategyCfgOverrides);
 
 const mainChart = new WorkstationChart(
@@ -221,8 +236,12 @@ function applyUIPrefs() {
   document.body.classList.toggle('reduce-motion', uiPrefs.animations === false);
 
   const stage = document.getElementById('chart-stage');
-  if (stage && Number.isFinite(uiPrefs.chartHeight)) {
-    stage.style.height = `${Math.max(280, Math.min(760, uiPrefs.chartHeight))}px`;
+  if (stage) {
+    if (uiPrefs.chartHeightCustom && Number.isFinite(uiPrefs.chartHeight)) {
+      stage.style.height = `${Math.max(280, Math.min(760, uiPrefs.chartHeight))}px`;
+    } else {
+      stage.style.height = window.innerWidth <= 960 ? '355px' : '440px';
+    }
   }
 
   mainChart.setChartType(uiPrefs.chartType || 'candles');
@@ -729,6 +748,99 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
   return { stRes, cleanLevels, playbook, swings };
 }
 
+
+/**
+ * Update open trades for a symbol (including Paper Index Options tracked via underlying index LTP)
+ * and trigger T1->Cost, T2->T1, T3/SL Exit automatically.
+ */
+function markAndTrailOpenTrades(symbol, ltp) {
+  let changed = false;
+  if (!Number.isFinite(ltp)) return false;
+  for (const t of tradeManager.getOpenTrades()) {
+    let markPx = null;
+    if (t.instrument === symbol) {
+      markPx = ltp;
+    } else if (t.underlying === symbol && (t.executionMode || 'PAPER') === 'PAPER') {
+      const refSpot = Number.isFinite(t.underlyingEntryRef) ? t.underlyingEntryRef : ltp;
+      const deltaMove = (t.underlyingDirection === 'LONG' ? 1 : -1) * (ltp - refSpot) * 0.5;
+      markPx = Math.max(5, Number((t.originalEntry + deltaMove).toFixed(2)));
+    }
+    if (Number.isFinite(markPx)) {
+      t.lastMarkedPrice = markPx;
+      const tickRes = execEngine.evaluatePriceTick(t.tradeId, markPx);
+      if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) {
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/**
+ * Notify with Sound Tune + Push on newly confirmed signals and automatically execute eligible signals
+ * (Stocks & Paper Indices via ATM option contract) respecting risk, freshness, and Live-mode gates.
+ */
+async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false } = {}) {
+  if (!state.engines.supertrend || !stRes?.signals?.length) return;
+  const latestSig = stRes.signals[stRes.signals.length - 1];
+  if (!latestSig || !latestSig.confirmed) return;
+
+  const nowMs = Date.now();
+  const candleCloseMs = latestSig.timestamp + 5 * 60 * 1000;
+  const maxAgeMs = Math.max(2 * 60 * 1000, (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000);
+  execEngine.signalMaxAgeMs = maxAgeMs;
+  const isFresh = (nowMs - candleCloseMs) <= maxAgeMs;
+
+  // 1. Fire Signal Notification + Sound Tune once per unique confirmed signal
+  if (!state.seenAlertSignalIds.has(latestSig.id)) {
+    state.seenAlertSignalIds.add(latestSig.id);
+    if (isFresh) {
+      await notifMgr.notify({
+        eventId: `SIG_${latestSig.id}`,
+        type: latestSig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+        title: `${latestSig.tier} ${latestSig.direction}: ${inst.symbol}`,
+        body: `${latestSig.setup} @ ${latestSig.entry} | SL ${latestSig.sl} | T1 ${latestSig.t1} (${latestSig.quality.label})`
+      });
+    }
+  }
+
+  // 2. Automatic Trade Execution
+  if (!allowAutoExec || execEngine.automationPaused || !isFresh) return;
+  if (state.rejectedSignalIds.has(latestSig.id)) return;
+
+  let optQuote = null;
+  if (inst.category === 'INDEX') {
+    if (execEngine.executionMode === 'PAPER') {
+      // Paper mode: synthesize realistic ATM option contract from ATR risk distance so Indices auto-trade cleanly
+      const estPrem = Math.max(40, Number((Math.max(15, latestSig.riskDistance || 40) * 1.8).toFixed(2)));
+      optQuote = {
+        contractSymbol: `${inst.symbol}_${latestSig.refStrike}${latestSig.optionBias}`,
+        premium: estPrem,
+        sl: Number((estPrem * 0.85).toFixed(2)),
+        lotSize: inst.lotSize
+      };
+    } else {
+      // LIVE mode: never place blind option order without live option chain quote
+      await notifMgr.notify({
+        eventId: `LIVE_IDX_MANUAL_${latestSig.id}`,
+        type: 'NEW_SIGNAL',
+        title: `LIVE Index Signal Ready: ${inst.symbol} ${latestSig.refStrike}${latestSig.optionBias}`,
+        body: 'Confirm actual option premium in Live Signals to place live Sahi order.'
+      });
+      return;
+    }
+  }
+
+  const res = await execEngine.processConfirmedSignal(latestSig, inst, optQuote, nowMs);
+  if (res.ok && res.trade) {
+    res.trade.underlyingEntryRef = latestSig.entry;
+    res.trade.lastMarkedPrice = res.trade.originalEntry;
+    tradeManager.persist();
+  } else if (!res.ok && res.reason && !res.reason.includes('Duplicate signal event')) {
+    execEngine._log('WARN', 'AUTO_EXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${res.reason}`);
+  }
+}
+
 async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false) {
   if (isDemoActive()) {
     demoEngine.loadScenario(demoEngine.scenarioId, symbol, false);
@@ -775,36 +887,13 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 
   const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source);
 
-  // Auto-Monitor open trades on live tick (T1->Cost, T2->T1, T3/SL exit)
+  // Auto-Monitor open trades (both direct stocks & index options via underlying delta estimate)
   if (uiPrefs.autoMonitorTrades && Number.isFinite(ltf.ltp)) {
-    for (const t of tradeManager.getOpenTrades()) {
-      if (t.instrument === symbol) {
-        t.lastMarkedPrice = ltf.ltp;
-        execEngine.evaluatePriceTick(t.tradeId, ltf.ltp);
-      }
-    }
+    markAndTrailOpenTrades(symbol, ltf.ltp);
   }
 
-  // Real-Market Auto-Execution (only when user explicitly enables Auto-Execute & not paused)
-  if (fromAutoPoll && uiPrefs.autoExecuteSignals && !execEngine.automationPaused && state.engines.supertrend) {
-    const sigs = evalOut.stRes?.signals || [];
-    const latestSig = sigs[sigs.length - 1];
-    if (latestSig && latestSig.confirmed && (Date.now() - latestSig.timestamp) <= execEngine.signalMaxAgeMs) {
-      if (inst.category !== 'INDEX') {
-        const res = await execEngine.processConfirmedSignal(latestSig, inst, null, Date.now());
-        if (res.ok) {
-          showToast({ type: 'ENTRY', title: `Auto-Executed (${execEngine.executionMode})`, body: `${inst.symbol} ${latestSig.direction} @ ${latestSig.entry}` });
-        }
-      } else {
-        notifMgr.notify({
-          eventId: `AUTO_IDX_${latestSig.id}`,
-          type: 'NEW_SIGNAL',
-          title: `Confirmed Index Signal: ${inst.symbol} ${latestSig.optionBias}`,
-          body: `Strike ${latestSig.refStrike}${latestSig.optionBias} ready — confirm option premium in Live Signals to execute.`
-        });
-      }
-    }
-  }
+  // Emit sound + notification for any newly confirmed signal AND auto-execute when Auto-Execute is ON
+  await notifyAndAutoExecuteSignals(inst, evalOut.stRes, { allowAutoExec: uiPrefs.autoExecuteSignals });
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
@@ -2263,11 +2352,27 @@ function syncSettingsInputs() {
   setVal('cfg-animations', String(uiPrefs.animations !== false));
 
   ['supertrend', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => setChk(`eng-${k}`, state.engines[k]));
+  setVal('cfg-sig-fresh-min', uiPrefs.signalFreshnessMin || 25);
   setChk('notif-inapp', notifMgr.prefs.inAppEnabled);
+  setChk('notif-sound', notifMgr.prefs.soundEnabled !== false);
+  setChk('notif-vibrate', soundEngine.prefs.vibrate !== false);
+  setVal('notif-sound-pack', soundEngine.prefs.pack || 'FINTECH');
+  const volPct = Math.round((soundEngine.prefs.volume ?? 0.75) * 100);
+  setVal('notif-volume', volPct);
+  const volLbl = document.getElementById('notif-vol-lbl');
+  if (volLbl) volLbl.textContent = `${volPct}%`;
   setChk('notif-tg', notifMgr.prefs.telegramEnabled);
   setVal('notif-tg-chat', notifMgr.prefs.telegramChatId || '');
   setChk('notif-email', notifMgr.prefs.emailEnabled);
   setVal('notif-email-to', notifMgr.prefs.emailTo || '');
+  const permBadge = document.getElementById('notif-perm-badge');
+  if (permBadge) {
+    const p = notifMgr.getPushPermissionStatus();
+    permBadge.textContent = `Browser Push: ${p.toUpperCase()}`;
+    permBadge.className = `badge ${p === 'granted' ? 'b-bull' : p === 'denied' ? 'b-bear' : 'b-warn'}`;
+  }
+  syncSoundIcon();
+  syncSecurityUI();
 
   syncAutomationControlsUI();
 
@@ -2376,9 +2481,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.1.0)', `
+  openModal('Documentation & Workstation Info (v2.3.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.1.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.3.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -2408,6 +2513,8 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
       <button class="more-tile" data-more-go="paper"><span>Paper Trading</span><span>→</span></button>
       <button class="more-tile" data-more-go="settings"><span>Settings (13)</span><span>⚙</span></button>
       <button class="more-tile" id="more-theme"><span>Theme: ${uiPrefs.theme.toUpperCase()}</span><span>◐</span></button>
+      <button class="more-tile" id="more-lock"><span>${securityLock.config.enabled ? 'Lock App Now' : 'Setup App Lock'}</span><span>🔒</span></button>
+      <button class="more-tile" id="more-sound"><span>Sound: ${soundEngine.prefs.enabled ? 'ON' : 'MUTED'}</span><span>♪</span></button>
       <button class="more-tile" id="more-health"><span>System Health</span><span>●</span></button>
       <button class="more-tile" id="more-docs"><span>Docs &amp; Info</span><span>?</span></button>
       <button class="more-tile" id="more-emg" style="border-color:var(--bear-border);color:var(--bear-text);"><span>Emergency Panel</span><span>!</span></button>
@@ -2417,31 +2524,40 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
     b.onclick = () => { closeModal('modal-generic'); navigateTo(b.dataset.moreGo); };
   });
   document.getElementById('more-theme').onclick = () => { cycleTheme(); closeModal('modal-generic'); };
+  document.getElementById('more-lock').onclick = () => {
+    closeModal('modal-generic');
+    if (securityLock.config.enabled) securityLock.lockNow();
+    else { navigateTo('settings'); selectSettingsSection('security'); }
+  };
+  document.getElementById('more-sound').onclick = () => { toggleSoundMute(); closeModal('modal-generic'); };
   document.getElementById('more-health').onclick = () => { closeModal('modal-generic'); document.getElementById('btn-open-health').click(); };
   document.getElementById('more-docs').onclick = () => { closeModal('modal-generic'); document.getElementById('btn-open-docs').click(); };
   document.getElementById('more-emg').onclick = () => { closeModal('modal-generic'); openEmergencyPanel(); };
 });
 
-// ---------- Chart Resize Handle (Broker-Grade Vertical Height Drag) ----------
+// ---------- Chart Resize Handle (Desktop Mouse + Android Touch Vertical Drag) ----------
 (function initChartResizer() {
   const handle = document.getElementById('chart-resize-handle');
   const stage = document.getElementById('chart-stage');
   if (!handle || !stage) return;
   let resizing = false, startY = 0, startH = 440;
-  handle.addEventListener('mousedown', (e) => {
-    resizing = true; startY = e.clientY; startH = stage.clientHeight;
-    document.body.style.userSelect = 'none';
-  });
-  window.addEventListener('mousemove', (e) => {
+  const start = (clientY) => { resizing = true; startY = clientY; startH = stage.clientHeight; document.body.style.userSelect = 'none'; };
+  const move = (clientY) => {
     if (!resizing) return;
-    const h = Math.max(280, Math.min(760, startH + (e.clientY - startY)));
+    const h = Math.max(280, Math.min(760, startH + (clientY - startY)));
     stage.style.height = `${h}px`;
     uiPrefs.chartHeight = h;
+    uiPrefs.chartHeightCustom = true;
     mainChart.render();
-  });
-  window.addEventListener('mouseup', () => {
-    if (resizing) { resizing = false; document.body.style.userSelect = ''; saveUIPrefs(); }
-  });
+  };
+  const end = () => { if (resizing) { resizing = false; document.body.style.userSelect = ''; saveUIPrefs(); } };
+
+  handle.addEventListener('mousedown', (e) => start(e.clientY));
+  window.addEventListener('mousemove', (e) => move(e.clientY));
+  window.addEventListener('mouseup', end);
+  handle.addEventListener('touchstart', (e) => { if (e.touches.length === 1) { e.preventDefault(); start(e.touches[0].clientY); } }, { passive: false });
+  window.addEventListener('touchmove', (e) => { if (resizing && e.touches.length === 1) { e.preventDefault(); move(e.touches[0].clientY); } }, { passive: false });
+  window.addEventListener('touchend', end);
 })();
 
 // ---------- Real-Market Sub-Second (0.5s / 1s) Broker Live Stream + 15s Full Candle Sync ----------
@@ -2478,17 +2594,9 @@ async function runLiveQuoteTick(forceAll = false) {
         state.marketQuotes.set(sym, { ...q, tickDir });
         updated.push(sym);
 
-        // Live-evaluate open positions on every fast tick (T1->Cost, T2->T1, T3/SL Exit)
+        // Live-evaluate open positions (Stocks & Paper Index Options) on every 0.5s/1s tick
         if (uiPrefs.autoMonitorTrades && Number.isFinite(q.ltp)) {
-          for (const t of tradeManager.getOpenTrades()) {
-            if (t.instrument === sym) {
-              t.lastMarkedPrice = q.ltp;
-              const tickRes = execEngine.evaluatePriceTick(t.tradeId, q.ltp);
-              if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) {
-                tradeStateChanged = true;
-              }
-            }
-          }
+          if (markAndTrailOpenTrades(sym, q.ltp)) tradeStateChanged = true;
         }
       }
 
@@ -2523,10 +2631,18 @@ function configurePolling() {
     // 1. Sub-second / 1s non-overlapping fast live quote stream
     scheduleNextQuoteTick();
     // 2. Full 5m/60m/1d OHLC + Supertrend & Clean Levels sync every 15s (non-repainting)
+    let wlRoundRobinIdx = 0;
     candleTimer = setInterval(async () => {
       if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused) return;
       try {
         await fetchInstrumentData(state.activeSymbol, true, true);
+        // Also evaluate 1 additional watchlist instrument per cycle so auto-execution covers the full watchlist cleanly
+        const others = state.watchlist.filter((s) => s !== state.activeSymbol);
+        if (others.length) {
+          const nextSym = others[wlRoundRobinIdx % others.length];
+          wlRoundRobinIdx++;
+          await fetchInstrumentData(nextSym, true, true).catch(() => {});
+        }
         renderAll();
       } catch (_) {}
     }, 15000);
@@ -2549,7 +2665,7 @@ document.getElementById('sel-autopoll-sec')?.addEventListener('change', (e) => {
   configurePolling();
   syncSettingsInputs();
 });
-document.getElementById('chk-live-autoexec')?.addEventListener('change', (e) => {
+document.getElementById('chk-live-autoexec')?.addEventListener('change', async (e) => {
   if (e.target.checked && state.workspaceMode === 'LIVE') {
     if (!confirm('Enable automatic LIVE order execution on confirmed signals?')) { e.target.checked = false; return; }
   }
@@ -2557,6 +2673,13 @@ document.getElementById('chk-live-autoexec')?.addEventListener('change', (e) => 
   saveUIPrefs();
   syncSettingsInputs();
   showToast({ type: 'NEW_SIGNAL', title: 'Auto-Execute Updated', body: `Auto-Execute Signals is now ${uiPrefs.autoExecuteSignals ? 'ON' : 'OFF'}.` });
+  if (uiPrefs.autoExecuteSignals && !isDemoActive()) {
+    const inst = getInstrumentBySymbol(state.activeSymbol);
+    if (inst && state.lastResult) {
+      await notifyAndAutoExecuteSignals(inst, state.lastResult, { allowAutoExec: true });
+      renderAll();
+    }
+  }
 });
 document.getElementById('chk-live-automoni')?.addEventListener('change', (e) => {
   uiPrefs.autoMonitorTrades = e.target.checked;
@@ -2600,9 +2723,11 @@ document.querySelectorAll('[data-ov]').forEach((b) => {
   });
 });
 
+document.getElementById('btn-chart-yplus')?.addEventListener('click', () => mainChart.stretchY(0.8));
+document.getElementById('btn-chart-yminus')?.addEventListener('click', () => mainChart.stretchY(1.25));
 document.getElementById('btn-chart-autoy')?.addEventListener('click', () => mainChart.setAutoScaleY(true));
-document.getElementById('btn-chart-zin')?.addEventListener('click', () => mainChart.zoom(0.8));
-document.getElementById('btn-chart-zout')?.addEventListener('click', () => mainChart.zoom(1.25));
+document.getElementById('btn-chart-zin')?.addEventListener('click', () => mainChart.stretchX(0.8));
+document.getElementById('btn-chart-zout')?.addEventListener('click', () => mainChart.stretchX(1.25));
 document.getElementById('btn-chart-reset')?.addEventListener('click', () => mainChart.resetZoom());
 document.getElementById('btn-chart-fs')?.addEventListener('click', () => {
   document.getElementById('main-chart-panel')?.classList.toggle('is-fullscreen');
@@ -2839,6 +2964,8 @@ document.getElementById('btn-save-auto')?.addEventListener('click', () => {
   execEngine.autoReversalEnabled = document.getElementById('cfg-auto-rev').checked;
   uiPrefs.enforceStaticIpGate = document.getElementById('cfg-enforce-ip').checked;
   execEngine.requireStaticIpForLive = uiPrefs.enforceStaticIpGate;
+  uiPrefs.signalFreshnessMin = Math.max(2, Number(document.getElementById('cfg-sig-fresh-min')?.value) || 25);
+  execEngine.signalMaxAgeMs = uiPrefs.signalFreshnessMin * 60 * 1000;
   execEngine.saveConfig();
   saveUIPrefs();
   configurePolling();
@@ -2852,14 +2979,25 @@ document.getElementById('btn-enable-push')?.addEventListener('click', async () =
 });
 document.getElementById('btn-save-notif')?.addEventListener('click', () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+  const soundOn = document.getElementById('notif-sound')?.checked ?? true;
+  const vol = Math.max(0.1, Math.min(1, (Number(document.getElementById('notif-volume')?.value) || 75) / 100));
+  soundEngine.savePrefs({
+    enabled: soundOn,
+    pack: document.getElementById('notif-sound-pack')?.value || 'FINTECH',
+    volume: vol,
+    vibrate: document.getElementById('notif-vibrate')?.checked ?? true
+  });
   notifMgr.savePrefs({
     inAppEnabled: document.getElementById('notif-inapp').checked,
+    soundEnabled: soundOn,
     telegramEnabled: document.getElementById('notif-tg').checked,
     telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
     emailEnabled: document.getElementById('notif-email').checked,
     emailTo: document.getElementById('notif-email-to').value.trim()
   });
-  showToast({ type: 'NEW_SIGNAL', title: 'Notifications Saved', body: 'Alert channel preferences updated.' });
+  syncSoundIcon();
+  soundEngine.playTune('SIGNAL', true);
+  showToast({ type: 'NEW_SIGNAL', title: 'Notifications & Sound Saved', body: `Pack: ${soundEngine.prefs.pack} · Volume: ${Math.round(vol * 100)}%` });
 });
 document.getElementById('btn-test-notif')?.addEventListener('click', async () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
@@ -2942,7 +3080,219 @@ function renderAll() {
   if (state.activePage !== 'dashboard') renderCurrentPage();
 }
 
+
+// ---------- Sound Engine Quick Controls & Tune Testers ----------
+function syncSoundIcon() {
+  const btn = document.getElementById('btn-sound-toggle');
+  if (!btn) return;
+  const on = soundEngine.prefs.enabled && notifMgr.prefs.soundEnabled !== false;
+  btn.title = on ? 'Sound Tunes: ON (Click to Mute)' : 'Sound Tunes: MUTED (Click to Unmute)';
+  btn.style.opacity = on ? '1' : '0.5';
+  btn.innerHTML = on
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+}
+
+function toggleSoundMute() {
+  const next = !soundEngine.prefs.enabled;
+  soundEngine.savePrefs({ enabled: next });
+  notifMgr.savePrefs({ soundEnabled: next });
+  syncSoundIcon();
+  syncSettingsInputs();
+  if (next) soundEngine.playTune('SIGNAL', true);
+  showToast({ type: 'NEW_SIGNAL', title: next ? 'Sound Tunes Enabled' : 'Sound Tunes Muted', body: next ? `Pack: ${soundEngine.prefs.pack}` : 'Visual alerts remain active.' });
+}
+
+document.getElementById('btn-sound-toggle')?.addEventListener('click', toggleSoundMute);
+document.getElementById('notif-volume')?.addEventListener('input', (e) => {
+  const pct = Number(e.target.value) || 75;
+  const lbl = document.getElementById('notif-vol-lbl');
+  if (lbl) lbl.textContent = `${pct}%`;
+  soundEngine.savePrefs({ volume: pct / 100 });
+});
+document.getElementById('notif-sound-pack')?.addEventListener('change', (e) => {
+  soundEngine.savePrefs({ pack: e.target.value });
+  soundEngine.playTune('SIGNAL', true);
+});
+document.getElementById('btn-tune-signal')?.addEventListener('click', () => soundEngine.playTune('STRONG_SIGNAL', true));
+document.getElementById('btn-tune-entry')?.addEventListener('click', () => soundEngine.playTune('ENTRY', true));
+document.getElementById('btn-tune-target')?.addEventListener('click', () => soundEngine.playTune('TARGET', true));
+document.getElementById('btn-tune-sl')?.addEventListener('click', () => soundEngine.playTune('SL_HIT', true));
+
+// ---------- App PIN Lock & Fingerprint / Biometric Lock Controller ----------
+let enteredPin = '';
+
+function renderPinDots() {
+  const box = document.getElementById('lock-pin-dots');
+  if (!box) return;
+  const len = securityLock.config.pinLength || 4;
+  let html = '';
+  for (let i = 0; i < len; i++) {
+    html += `<span class="lock-dot ${i < enteredPin.length ? 'filled' : ''}"></span>`;
+  }
+  box.innerHTML = html;
+}
+
+function renderLockOverlay(locked) {
+  const ov = document.getElementById('app-lock-overlay');
+  if (!ov) return;
+  ov.classList.toggle('hidden', !locked);
+  if (locked) {
+    enteredPin = '';
+    const errEl = document.getElementById('lock-error-msg');
+    if (errEl) errEl.textContent = '';
+    renderPinDots();
+    const bioBtn = document.getElementById('btn-lock-unlock-bio');
+    if (bioBtn) bioBtn.classList.toggle('hidden', !securityLock.config.biometricEnabled);
+    // Auto-trigger biometric prompt once when overlay opens if registered
+    if (securityLock.config.biometricEnabled) {
+      setTimeout(() => {
+        if (securityLock.isLocked) triggerBiometricUnlock(true);
+      }, 250);
+    }
+  }
+  syncSecurityUI();
+}
+
+async function triggerBiometricUnlock(silentFail = false) {
+  const res = await securityLock.authenticateBiometric();
+  if (!res.ok && !silentFail) {
+    const errEl = document.getElementById('lock-error-msg');
+    if (errEl) errEl.textContent = res.reason;
+  }
+}
+
+async function submitEnteredPin() {
+  const res = await securityLock.verifyPin(enteredPin);
+  if (!res.ok) {
+    const errEl = document.getElementById('lock-error-msg');
+    if (errEl) errEl.textContent = res.reason;
+    const card = document.getElementById('app-lock-card');
+    if (card) { card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake'); }
+    soundEngine.playTune('ERROR');
+    enteredPin = '';
+    renderPinDots();
+  } else {
+    soundEngine.playTune('ENTRY');
+    enteredPin = '';
+  }
+}
+
+document.querySelectorAll('[data-pin-key]').forEach((b) => {
+  b.addEventListener('click', () => {
+    if (!securityLock.isLocked) return;
+    const maxLen = securityLock.config.pinLength || 4;
+    if (enteredPin.length < maxLen) {
+      enteredPin += b.dataset.pinKey;
+      renderPinDots();
+      if (enteredPin.length === maxLen) submitEnteredPin();
+    }
+  });
+});
+document.getElementById('btn-lock-clear')?.addEventListener('click', () => { enteredPin = ''; renderPinDots(); });
+document.getElementById('btn-lock-bksp')?.addEventListener('click', () => { enteredPin = enteredPin.slice(0, -1); renderPinDots(); });
+document.getElementById('btn-lock-unlock-bio')?.addEventListener('click', () => triggerBiometricUnlock(false));
+document.getElementById('btn-lock-forgot')?.addEventListener('click', () => {
+  const ok = confirm('RESET APP LOCK?\n\nThis disables your PIN and Fingerprint lock without deleting your trade history.');
+  if (ok) {
+    securityLock.forceResetLock();
+    showToast({ type: 'NEW_SIGNAL', title: 'App Lock Reset', body: 'PIN and Fingerprint lock have been cleared.' });
+  }
+});
+
+// Keyboard PIN entry while locked
+window.addEventListener('keydown', (e) => {
+  if (!securityLock.isLocked) return;
+  if (e.key >= '0' && e.key <= '9') {
+    const maxLen = securityLock.config.pinLength || 4;
+    if (enteredPin.length < maxLen) {
+      enteredPin += e.key;
+      renderPinDots();
+      if (enteredPin.length === maxLen) submitEnteredPin();
+    }
+  } else if (e.key === 'Backspace') {
+    enteredPin = enteredPin.slice(0, -1);
+    renderPinDots();
+  }
+});
+
+async function syncSecurityUI() {
+  const c = securityLock.config;
+  const lockBtn = document.getElementById('btn-lock-now');
+  if (lockBtn) lockBtn.classList.toggle('hidden', !c.enabled);
+
+  const stBadge = document.getElementById('sec-lock-status-badge');
+  if (stBadge) {
+    stBadge.textContent = c.enabled ? `ACTIVE (${c.pinLength}-DIGIT PIN)` : 'DISABLED';
+    stBadge.className = `badge ${c.enabled ? 'b-bull' : 'b-neutral'}`;
+  }
+
+  const bioBadge = document.getElementById('sec-bio-status');
+  const bioHint = document.getElementById('sec-bio-hint');
+  await securityLock.checkBiometricSupport();
+  if (bioBadge) {
+    bioBadge.textContent = c.biometricEnabled ? 'FINGERPRINT ACTIVE' : 'NOT REGISTERED';
+    bioBadge.className = `badge ${c.biometricEnabled ? 'b-bull' : 'b-neutral'}`;
+  }
+  if (bioHint) {
+    bioHint.textContent = securityLock.biometricSupported
+      ? (c.biometricEnabled ? 'Device Fingerprint / Biometric sensor is linked and ready for instant unlock.' : 'Built-in Fingerprint / Biometric sensor detected! Set a PIN first, then tap Register.')
+      : 'Requires HTTPS (GitHub Pages) + a device with Fingerprint / FaceID / Windows Hello.';
+  }
+
+  const autoSel = document.getElementById('sec-autolock-min');
+  if (autoSel) autoSel.value = String(c.autoLockMinutes ?? 5);
+  const bgChk = document.getElementById('sec-lock-bg');
+  if (bgChk) bgChk.checked = Boolean(c.lockOnBackground);
+}
+
+document.getElementById('btn-lock-now')?.addEventListener('click', () => securityLock.lockNow());
+document.getElementById('btn-sec-lock-test')?.addEventListener('click', () => {
+  if (!securityLock.lockNow()) alert('Enable a 4–6 digit PIN first.');
+});
+document.getElementById('btn-sec-save-pin')?.addEventListener('click', async () => {
+  const p1 = document.getElementById('sec-pin-new')?.value.trim() || '';
+  const p2 = document.getElementById('sec-pin-confirm')?.value.trim() || '';
+  if (p1 !== p2) { alert('PINs do not match.'); return; }
+  const res = await securityLock.setupPin(p1);
+  if (!res.ok) { alert(res.reason); return; }
+  document.getElementById('sec-pin-new').value = '';
+  document.getElementById('sec-pin-confirm').value = '';
+  syncSecurityUI();
+  soundEngine.playTune('ENTRY', true);
+  showToast({ type: 'ENTRY', title: 'App PIN Lock Enabled', body: `${p1.length}-digit PIN saved securely (SHA-256).` });
+});
+document.getElementById('btn-sec-disable-lock')?.addEventListener('click', async () => {
+  if (!securityLock.config.enabled) { alert('App Lock is already disabled.'); return; }
+  const cur = prompt('Enter your current PIN to disable App Lock:');
+  if (cur === null) return;
+  const res = await securityLock.disableLock(cur);
+  if (!res.ok) { alert(res.reason); return; }
+  syncSecurityUI();
+  showToast({ type: 'NEW_SIGNAL', title: 'App Lock Disabled', body: 'PIN and Fingerprint protection removed.' });
+});
+document.getElementById('btn-sec-reg-bio')?.addEventListener('click', async () => {
+  const res = await securityLock.registerBiometric();
+  if (!res.ok) { alert(res.reason); return; }
+  syncSecurityUI();
+  soundEngine.playTune('TARGET', true);
+  showToast({ type: 'ENTRY', title: 'Fingerprint Lock Registered', body: 'You can now unlock Supertrend Pro with your fingerprint/biometric sensor.' });
+});
+document.getElementById('btn-sec-rm-bio')?.addEventListener('click', () => {
+  securityLock.disableBiometric();
+  syncSecurityUI();
+  showToast({ type: 'NEW_SIGNAL', title: 'Fingerprint Removed', body: 'PIN lock remains active if enabled.' });
+});
+document.getElementById('btn-sec-save-policy')?.addEventListener('click', () => {
+  securityLock.setPolicy({
+    autoLockMinutes: Number(document.getElementById('sec-autolock-min')?.value) || 0,
+    lockOnBackground: Boolean(document.getElementById('sec-lock-bg')?.checked)
+  });
+  showToast({ type: 'NEW_SIGNAL', title: 'Security Policy Saved', body: `Auto-lock: ${securityLock.config.autoLockMinutes || 'Off'} min` });
+});
+
 // Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
+if (securityLock.shouldLockOnBoot()) securityLock.lockNow();
 tradeManager.restoreAndReconcile().then(async () => {
   syncSettingsInputs();
   renderAll();

@@ -198,7 +198,7 @@ export class UnifiedExecutionEngine {
     this.executionMode = this.defaultMode;
     this.automationPaused = false;
     this.autoReversalEnabled = true;
-    this.signalMaxAgeMs = options.signalMaxAgeMs ?? 5 * 60 * 1000;
+    this.signalMaxAgeMs = options.signalMaxAgeMs ?? 25 * 60 * 1000;
     this.sahiStaticIpVerified = Boolean(options.sahiStaticIpVerified || false);
     this.requireStaticIpForLive = options.requireStaticIpForLive ?? false;
 
@@ -234,9 +234,9 @@ export class UnifiedExecutionEngine {
   }
 
   _emitNotification(type, title, body, eventId = null) {
-    if (!this.onNotify || this.isDemoIsolated) return;
+    if (!this.onNotify) return;
     try {
-      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body });
+      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body, localOnly: this.isDemoIsolated });
     } catch (_) {}
   }
 
@@ -416,7 +416,8 @@ export class UnifiedExecutionEngine {
       return { ok: false, reason: `Duplicate signal event blocked (${eventKey}).` };
     }
 
-    if (this.signalMaxAgeMs > 0 && Number.isFinite(signal.timestamp) && (nowMs - signal.timestamp) > this.signalMaxAgeMs) {
+    const candleCloseMs = Number.isFinite(signal.timestamp) ? (signal.timestamp + 5 * 60 * 1000) : nowMs;
+    if (this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
       return { ok: false, reason: 'Signal is stale and expired before execution.' };
     }
 
@@ -476,7 +477,8 @@ export class UnifiedExecutionEngine {
         return { ok: false, stage: 'RECONCILE_FAILED', reason: 'Old position still open after exit verification.' };
       }
 
-      if (this.signalMaxAgeMs > 0 && (nowMs - oppositeSignal.timestamp) > this.signalMaxAgeMs) {
+      const oppCloseMs = Number.isFinite(oppositeSignal.timestamp) ? (oppositeSignal.timestamp + 5 * 60 * 1000) : nowMs;
+      if (this.signalMaxAgeMs > 0 && (nowMs - oppCloseMs) > this.signalMaxAgeMs) {
         this._log('WARN', 'REVERSAL_STALE', 'Opposite signal became stale after exit. Reversal cancelled.');
         return { ok: false, stage: 'STALE_SIGNAL', reason: 'Opposite signal became stale before new entry.' };
       }

@@ -101,7 +101,8 @@ export function generateScenarioBars(scenarioId, symbolOverride = null) {
 }
 
 export class DemoTradingEngine {
-  constructor() {
+  constructor(options = {}) {
+    this.onNotify = typeof options.onNotify === 'function' ? options.onNotify : null;
     this.tradeManager = new CentralTradeManager({
       storageKey: 'st_pro_demo_trades_v2',
       disableWorkerSync: true
@@ -109,7 +110,8 @@ export class DemoTradingEngine {
     this.execEngine = new UnifiedExecutionEngine(this.tradeManager, {
       storageKey: 'st_pro_demo_exec_v2',
       defaultMode: 'DEMO',
-      signalMaxAgeMs: 0
+      signalMaxAgeMs: 0,
+      onNotify: (p) => { if (this.onNotify) this.onNotify({ ...p, localOnly: true }); }
     });
     this.tradeManager.restoreAndReconcile();
     this.execEngine.restoreConfig();
@@ -254,6 +256,15 @@ export class DemoTradingEngine {
       const latestBarIndex = vis.length - 1;
       const freshSigs = stRes.signals.filter((s) => s.barIndex === latestBarIndex);
       for (const sig of freshSigs) {
+        if (this.onNotify) {
+          this.onNotify({
+            eventId: `DEMO_SIG_${sig.id}`,
+            type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+            title: `[DEMO] ${sig.tier} ${sig.direction}: ${sig.instrument}`,
+            body: `${sig.setup} @ ${sig.entry} | SL ${sig.sl} | T1 ${sig.t1}`,
+            localOnly: true
+          });
+        }
         let optQuote = null;
         if (inst.category === 'INDEX') {
           const prem = Math.max(40, Number((sig.riskDistance * 1.8).toFixed(2)));

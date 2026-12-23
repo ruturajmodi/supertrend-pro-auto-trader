@@ -1,11 +1,12 @@
-const CACHE_NAME = 'st-pro-workstation-v2.2.0';
+const CACHE_NAME = 'st-pro-workstation-v2.3.0';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/icon.svg',
   './css/tokens.css', './css/workstation.css',
   './js/app.js', './js/market-data.js', './js/strategy-supertrend.js',
   './js/clean-levels.js', './js/trade-manager.js', './js/quantity-risk.js',
   './js/execution-engine.js', './js/notifications.js',
-  './js/chart-engine.js', './js/analytics-engine.js', './js/demo-engine.js'
+  './js/chart-engine.js', './js/analytics-engine.js', './js/demo-engine.js',
+  './js/sound-engine.js', './js/security-lock.js'
 ];
 
 self.addEventListener('install', (e) => {

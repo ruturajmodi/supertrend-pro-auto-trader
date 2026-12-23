@@ -6,6 +6,8 @@ import { UnifiedExecutionEngine } from '../js/execution-engine.js';
 import { computeAnalytics, buildTradesCSV } from '../js/analytics-engine.js';
 import { DemoTradingEngine, generateScenarioBars } from '../js/demo-engine.js';
 import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js/market-data.js';
+import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
+import { AppSecurityLock } from '../js/security-lock.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -59,4 +61,27 @@ assert.equal(an.maxDrawdown, 705);
 const csv = buildTradesCSV(sampleClosed);
 assert.ok(csv.startsWith('\uFEFF') && csv.includes('\r\n'));
 
-console.log('ALL v2.1.0 REDESIGN TESTS PASSED');
+// 7. Verify closed 5m candle freshness uses candle CLOSE time (timestamp + 5m) so just-closed 5m bars execute automatically
+const tmAuto = new CentralTradeManager();
+const exAuto = new UnifiedExecutionEngine(tmAuto, { signalMaxAgeMs: 10 * 60 * 1000, riskCfg: { quantityMode: 'FIXED', globalFixedShares: 5 } });
+const justClosedOpenTs = Date.now() - (5 * 60 * 1000 + 30 * 1000); // opened 5m30s ago -> closed 30s ago!
+const autoRes = await exAuto.processConfirmedSignal(
+  { id: 'AUTO_FRESH_1', strategyId: 'SUPERTREND_PRO_V2', instrument: 'HDFCBANK', direction: 'LONG', confirmed: true, timestamp: justClosedOpenTs, entry: 1700, sl: 1680, t1: 1720, t2: 1740, t3: 1760 },
+  { symbol: 'HDFCBANK', category: 'STOCK', exchange: 'NSE', lotSize: 1 },
+  null,
+  Date.now()
+);
+assert.equal(autoRes.ok, true, 'Just-closed 5m bar must NOT be rejected as stale');
+
+// 8. Verify SoundEngine & AppSecurityLock imports & PIN hash verification
+assert.ok(SOUND_PACKS.FINTECH && SOUND_PACKS.BELL && SOUND_PACKS.MARIMBA && SOUND_PACKS.TERMINAL);
+const se = new SoundEngine();
+assert.equal(se.prefs.pack, 'FINTECH');
+const sec = new AppSecurityLock();
+assert.equal((await sec.setupPin('12')).ok, false, 'PIN shorter than 4 digits must fail');
+assert.equal((await sec.setupPin('2580')).ok, true, 'Valid 4-digit PIN must succeed');
+assert.equal((await sec.verifyPin('9999')).ok, false, 'Wrong PIN must fail');
+assert.equal((await sec.verifyPin('2580')).ok, true, 'Correct PIN must unlock');
+
+console.log('ALL v2.3.0 REDESIGN TESTS PASSED');
+

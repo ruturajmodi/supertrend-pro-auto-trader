@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.2</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.3</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.1.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.1.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.3.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.3.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -42,6 +42,12 @@
     <div class="topbar-right">
       <span id="hdr-mode-badge" class="badge b-accent">PAPER</span>
       <span id="hdr-auto-badge" class="badge b-bull">AUTO ON</span>
+      <button id="btn-sound-toggle" class="icon-btn" title="Sound Tunes On/Off">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+      </button>
+      <button id="btn-lock-now" class="icon-btn hidden" title="Lock Workstation">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      </button>
       <button id="btn-theme-cycle" class="icon-btn" title="Switch Theme (Light / Dark / Midnight)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
@@ -132,7 +138,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.2.0</span>
+          <span class="num">v2.3.0</span>
         </div>
       </div>
     </aside>
@@ -180,7 +186,7 @@
               <option value="30">30s</option>
             </select>
             <label class="switch-lbl" title="Automatically execute newly confirmed closed-candle signals">
-              <input type="checkbox" id="chk-live-autoexec" />
+              <input type="checkbox" id="chk-live-autoexec" checked />
               <span>Auto-Execute</span>
             </label>
             <label class="switch-lbl" title="Automatically check open positions for T1→Cost, T2→T1, T3 & SL exits on every tick">
@@ -221,10 +227,12 @@
                 </select>
               </div>
               <div class="flex">
+                <button class="btn btn-sm btn-ghost" id="btn-chart-yplus" title="Stretch Y-Axis (Taller Candles)">Y+</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-yminus" title="Compress Y-Axis">Y−</button>
                 <button class="btn btn-sm btn-ghost" id="btn-chart-autoy" title="Auto-Scale Price Axis">Auto Y</button>
-                <button class="btn btn-sm btn-ghost" id="btn-chart-zin" title="Zoom In">+</button>
-                <button class="btn btn-sm btn-ghost" id="btn-chart-zout" title="Zoom Out">−</button>
-                <button class="btn btn-sm btn-ghost" id="btn-chart-reset" title="Reset Zoom & Scale">Fit</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-zin" title="Stretch X-Axis (Wider Candles)">X+</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-zout" title="Compress X-Axis (More Bars)">X−</button>
+                <button class="btn btn-sm btn-ghost" id="btn-chart-reset" title="Reset X &amp; Y Scale">Fit</button>
                 <button class="btn btn-sm btn-ghost" id="btn-chart-fs" title="Fullscreen (F)">⛶</button>
               </div>
             </div>
@@ -756,6 +764,7 @@
             <button data-set="instruments">11. Instruments</button>
             <button data-set="appearance">12. Appearance &amp; Theme</button>
             <button data-set="preferences">13. App Preferences</button>
+            <button data-set="security">14. App Lock &amp; Fingerprint</button>
           </div>
 
           <div id="settings-panels">
@@ -892,20 +901,50 @@
             <div class="panel set-sec hidden" data-set-panel="automation">
               <div class="panel-hdr"><span class="panel-title">9. Real-Market Automation &amp; Reversal Workflow</span></div>
               <label class="row" style="padding:6px 0;"><span>Live Auto-Poll Market Data (Active Symbol + Watchlist Ticker)</span><input type="checkbox" id="cfg-auto-poll" /></label>
-              <label class="row" style="padding:6px 0;"><span>Auto-Execute Newly Confirmed Closed-Candle Signals (Paper/Live)</span><input type="checkbox" id="cfg-auto-exec" /></label>
+              <label class="row" style="padding:6px 0;"><span>Auto-Execute Newly Confirmed Closed-Candle Signals (Paper Stocks &amp; Indices / Live)</span><input type="checkbox" id="cfg-auto-exec" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Auto-Monitor &amp; Trail Open Trades (T1→Cost, T2→T1, T3/SL Exit)</span><input type="checkbox" id="cfg-auto-moni" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Automatic Opposite-Signal Reversal (15-Step Close-First)</span><input type="checkbox" id="cfg-auto-rev" /></label>
               <label class="row" style="padding:6px 0;"><span>Enforce Sahi Static-IP Gate Before Live Mode Activation</span><input type="checkbox" id="cfg-enforce-ip" checked /></label>
+              <div style="max-width:260px;margin-top:8px;">
+                <label class="field-lbl">Signal Freshness Window After Candle Close (Minutes)</label>
+                <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
+              </div>
               <button id="btn-save-auto" class="btn btn-sm" style="margin-top:8px;">Save Automation Settings</button>
             </div>
 
-            <!-- 10. Notifications -->
+            <!-- 10. Notifications & Sound Tunes -->
             <div class="panel set-sec hidden" data-set-panel="notifications">
-              <div class="panel-hdr"><span class="panel-title">10. Multi-Channel Notifications</span></div>
+              <div class="panel-hdr">
+                <span class="panel-title">10. Notifications, Sound Tunes &amp; Haptics</span>
+                <span id="notif-perm-badge" class="badge b-neutral">Browser: Checking...</span>
+              </div>
               <label class="row" style="padding:5px 0;"><span>In-App Toast Alerts</span><input type="checkbox" id="notif-inapp" /></label>
-              <div class="row" style="padding:5px 0;">
-                <span>Browser / PWA Push Notifications</span>
-                <button id="btn-enable-push" class="btn btn-sm btn-ghost">Enable Push</button>
+              <label class="row" style="padding:5px 0;"><span>Sound Tunes &amp; Melodic Chimes (Signals, Entries, Targets, SL)</span><input type="checkbox" id="notif-sound" checked /></label>
+              <label class="row" style="padding:5px 0;"><span>Android Haptic Vibration on Alerts</span><input type="checkbox" id="notif-vibrate" checked /></label>
+              <div class="grid-2" style="margin:8px 0;">
+                <div>
+                  <label class="field-lbl">Sound Tune Pack</label>
+                  <select id="notif-sound-pack" class="sel">
+                    <option value="FINTECH">Fintech Chime (Default)</option>
+                    <option value="BELL">Classic Trading Bell</option>
+                    <option value="MARIMBA">Soft Marimba</option>
+                    <option value="TERMINAL">Pro Terminal Beep</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Alert Volume (<span id="notif-vol-lbl">75%</span>)</label>
+                  <input id="notif-volume" type="range" min="10" max="100" value="75" style="width:100%;accent-color:var(--accent);margin-top:6px;" />
+                </div>
+              </div>
+              <div class="flex" style="margin-bottom:10px;">
+                <button id="btn-tune-signal" class="btn btn-sm btn-ghost">♪ Signal Tune</button>
+                <button id="btn-tune-entry" class="btn btn-sm btn-ghost">♪ Entry Tune</button>
+                <button id="btn-tune-target" class="btn btn-sm btn-ghost">♪ Target Tune</button>
+                <button id="btn-tune-sl" class="btn btn-sm btn-ghost">♪ SL Alert Tune</button>
+              </div>
+              <div class="row" style="padding:6px 0;border-top:1px solid var(--border-subtle);">
+                <span>Browser / Android PWA Push Notifications</span>
+                <button id="btn-enable-push" class="btn btn-sm">Enable Browser Push</button>
               </div>
               <label class="row" style="padding:5px 0;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
@@ -913,7 +952,7 @@
               <input id="notif-email-to" class="inp" placeholder="Recipient Email (e.g. you@example.com)" style="margin-bottom:8px;" />
               <div class="flex">
                 <button id="btn-save-notif" class="btn btn-sm">Save Notification Prefs</button>
-                <button id="btn-test-notif" class="btn btn-sm btn-ghost">Send Test Alert</button>
+                <button id="btn-test-notif" class="btn btn-sm btn-bull">Test Full Alert + Sound</button>
               </div>
             </div>
 
@@ -969,6 +1008,64 @@
                 <button id="btn-export-prefs" class="btn btn-sm btn-ghost">Export Settings JSON</button>
                 <button id="btn-reset-layout" class="btn btn-sm btn-ghost">Reset Layout Preferences</button>
               </div>
+            </div>
+
+            <!-- 14. Security, App PIN Lock & Fingerprint Lock -->
+            <div class="panel set-sec hidden" data-set-panel="security">
+              <div class="panel-hdr">
+                <span class="panel-title">14. App PIN Lock &amp; Fingerprint / Biometric Security</span>
+                <span id="sec-lock-status-badge" class="badge b-neutral">UNLOCKED / OFF</span>
+              </div>
+              <p class="muted" style="font-size:12px;margin-bottom:10px;">
+                Protect your trading workstation with a salted SHA-256 PIN and native device Fingerprint / FaceID / Windows Hello (WebAuthn on HTTPS).
+              </p>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">New 4–6 Digit PIN</label>
+                  <input id="sec-pin-new" type="password" inputmode="numeric" maxlength="6" class="inp num" placeholder="Enter 4-6 digits" />
+                </div>
+                <div>
+                  <label class="field-lbl">Confirm PIN</label>
+                  <input id="sec-pin-confirm" type="password" inputmode="numeric" maxlength="6" class="inp num" placeholder="Re-enter PIN" />
+                </div>
+              </div>
+              <div class="flex" style="margin-bottom:12px;">
+                <button id="btn-sec-save-pin" class="btn btn-sm">Enable / Update PIN Lock</button>
+                <button id="btn-sec-lock-test" class="btn btn-sm btn-ghost">Lock App Now</button>
+                <button id="btn-sec-disable-lock" class="btn btn-sm btn-bear">Disable App Lock</button>
+              </div>
+
+              <div class="panel" style="background:var(--bg-subtle);margin-bottom:10px;">
+                <div class="row" style="margin-bottom:6px;">
+                  <strong>Fingerprint / Biometric Unlock</strong>
+                  <span id="sec-bio-status" class="badge b-neutral">NOT SET</span>
+                </div>
+                <div id="sec-bio-hint" class="muted" style="font-size:11.5px;margin-bottom:8px;">Checking device biometric sensor...</div>
+                <div class="flex">
+                  <button id="btn-sec-reg-bio" class="btn btn-sm btn-bull">Register Fingerprint / Biometric</button>
+                  <button id="btn-sec-rm-bio" class="btn btn-sm btn-ghost">Remove Fingerprint</button>
+                </div>
+              </div>
+
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="field-lbl">Auto-Lock After Inactivity</label>
+                  <select id="sec-autolock-min" class="sel">
+                    <option value="0">Off (Only on App Launch)</option>
+                    <option value="1">1 Minute</option>
+                    <option value="5" selected>5 Minutes</option>
+                    <option value="15">15 Minutes</option>
+                    <option value="30">30 Minutes</option>
+                  </select>
+                </div>
+                <div style="display:flex;align-items:flex-end;">
+                  <label class="switch-lbl" style="padding-bottom:8px;">
+                    <input type="checkbox" id="sec-lock-bg" />
+                    <span>Lock immediately when switching tabs / apps</span>
+                  </label>
+                </div>
+              </div>
+              <button id="btn-sec-save-policy" class="btn btn-sm">Save Security Policy</button>
             </div>
           </div>
         </div>
@@ -1038,6 +1135,34 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.1.0"></script>
+  
+  <!-- FULL-SCREEN APP LOCK & FINGERPRINT OVERLAY -->
+  <div id="app-lock-overlay" class="lock-overlay hidden" role="dialog" aria-modal="true" aria-label="Workstation App Lock">
+    <div class="lock-card" id="app-lock-card">
+      <img src="./assets/icon.svg" alt="ST Pro" style="width:42px;height:42px;border-radius:10px;margin-bottom:8px;" />
+      <h2 style="font-size:16px;font-weight:800;">Supertrend Pro Locked</h2>
+      <div id="lock-subtitle" class="muted" style="font-size:12px;margin-top:2px;">Enter PIN or use Fingerprint to unlock</div>
+      <div class="lock-dots" id="lock-pin-dots"></div>
+      <div id="lock-error-msg" class="bear" style="font-size:11.5px;min-height:17px;font-weight:600;"></div>
+      <div class="lock-numpad" id="lock-numpad">
+        <button class="lock-key" data-pin-key="1">1</button>
+        <button class="lock-key" data-pin-key="2">2</button>
+        <button class="lock-key" data-pin-key="3">3</button>
+        <button class="lock-key" data-pin-key="4">4</button>
+        <button class="lock-key" data-pin-key="5">5</button>
+        <button class="lock-key" data-pin-key="6">6</button>
+        <button class="lock-key" data-pin-key="7">7</button>
+        <button class="lock-key" data-pin-key="8">8</button>
+        <button class="lock-key" data-pin-key="9">9</button>
+        <button class="lock-key lock-key-fn" id="btn-lock-clear">Clear</button>
+        <button class="lock-key" data-pin-key="0">0</button>
+        <button class="lock-key lock-key-fn" id="btn-lock-bksp">⌫</button>
+      </div>
+      <button id="btn-lock-unlock-bio" class="btn btn-bull lock-bio-btn hidden">Unlock with Fingerprint / Biometric</button>
+      <button id="btn-lock-forgot" class="btn btn-sm btn-ghost" style="margin-top:10px;width:100%;">Forgot PIN? Reset App Lock</button>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js?v=2.3.0"></script>
 </body>
 </html>

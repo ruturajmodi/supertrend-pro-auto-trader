@@ -1039,3 +1039,89 @@ tbody tr:last-child td { border-bottom: none; }
   .topbar-right { gap: 4px; }
   .topbar .icon-btn { width: 30px; height: 30px; }
 }
+
+
+/* ========== v2.3.0 App Lock & Fingerprint Overlay ========== */
+@keyframes pinShake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-8px); }
+  40%, 80% { transform: translateX(8px); }
+}
+
+.lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.lock-card {
+  width: 100%;
+  max-width: 340px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 22px 20px;
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+  animation: modalPop 0.18s ease-out;
+}
+.lock-card.shake { animation: pinShake 0.34s ease; }
+
+.lock-dots {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin: 14px 0 10px;
+}
+.lock-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background: transparent;
+  transition: background 0.12s, border-color 0.12s, transform 0.12s;
+}
+.lock-dot.filled {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: scale(1.12);
+}
+
+.lock-numpad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+.lock-key {
+  height: 48px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.1s, transform 0.08s;
+}
+.lock-key:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.lock-key:active { transform: scale(0.95); background: var(--accent-soft); color: var(--accent); }
+.lock-key-fn { font-family: var(--font-ui); font-size: 12px; font-weight: 700; color: var(--text-secondary); }
+
+.lock-bio-btn {
+  width: 100%;
+  margin-top: 12px;
+  min-height: 42px;
+  font-size: 13px;
+}
+
+@media (max-width: 960px) {
+  #btn-lock-now { display: none; }
+}
