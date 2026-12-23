@@ -135,6 +135,46 @@ export async function fetchWorkerOHLC(workerUrl, yahooSymbol, interval = '5m', r
   return parseYahooChartJson(json, 'DELAYED (Yahoo via Worker)');
 }
 
+
+/**
+ * Fetch extended 5m intraday historical candles (5d, 15d, 30d, or 55d — safely within Yahoo's 60-day 5m cap).
+ */
+export async function fetchHistorical5mRange(workerUrl, yahooSymbol, days = 30) {
+  const safeDays = Math.max(5, Math.min(55, Number(days) || 30));
+  if (safeDays <= 5) return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '5d');
+  if (safeDays === 30) return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '1mo');
+
+  const p2 = Math.floor(Date.now() / 1000);
+  const p1 = p2 - safeDays * 86400;
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+
+  if (cleanUrl) {
+    try {
+      const url = `${cleanUrl}/?symbol=${encodeURIComponent(yahooSymbol)}&period1=${p1}&period2=${p2}&interval=5m&_t=${Date.now()}`;
+      const res = await fetchWithTimeout(url, {}, 9000);
+      if (res.ok) {
+        const json = await res.json();
+        return parseYahooChartJson(json, `HISTORICAL ${safeDays}D (Worker)`);
+      }
+    } catch (_) {}
+  }
+
+  const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?period1=${p1}&period2=${p2}&interval=5m`;
+  let lastErr = null;
+  for (const build of PUBLIC_PROXIES) {
+    try {
+      const res = await fetchWithTimeout(build(upstream), {}, 9000);
+      if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
+      const json = await res.json();
+      return parseYahooChartJson(json, `HISTORICAL ${safeDays}D (Public Feed)`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  // Fallback to 1mo standard range if period1/period2 was rejected by a legacy worker
+  return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '1mo');
+}
+
 export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '') {
   const cleanUrl = workerUrl.replace(/\/+$/, '');
   const headers = {};

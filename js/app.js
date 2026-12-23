@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.4.0)
+// js/app.js — Institutional Workstation Controller (v2.5.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -6,7 +6,8 @@
 import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
-import { DEFAULT_STRATEGY_CONFIG, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
+import { runMultiModelBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   computeDailyATR14,
   selectCompletedDailyBar,
@@ -29,6 +30,7 @@ import {
   fetchWorkerOHLC,
   fetchAngelOHLC,
   fetchBatchQuotes,
+  fetchHistorical5mRange,
   parseTradingViewCSV,
   resampleToHTF,
   resampleToDaily
@@ -113,6 +115,10 @@ const state = {
 
   rejectedSignalIds: new Set(),
   seenAlertSignalIds: new Set(),
+  backtestReport: null,
+  backtestSelectedModel: 'ATR_BASELINE',
+  backtestBars: null,
+  backtestCsvBars: null,
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
   scanFilter: 'ALL',
   scanSort: { key: 'symbol', asc: true },
@@ -276,6 +282,7 @@ function applyUIPrefs() {
   }
   mainChart.render();
   if (state.activePage === 'analytics') renderAnalytics();
+  if (state.activePage === 'backtest') renderBacktestPage();
 }
 applyUIPrefs();
 
@@ -320,7 +327,7 @@ updateMarketClock();
 setInterval(updateMarketClock, 1000);
 
 // ---------- Navigation & Modals ----------
-const PAGES = ['dashboard', 'scanner', 'signals', 'trades', 'history', 'analytics', 'strategies', 'demo', 'paper', 'settings'];
+const PAGES = ['dashboard', 'scanner', 'signals', 'trades', 'history', 'analytics', 'backtest', 'strategies', 'demo', 'paper', 'settings'];
 
 function navigateTo(page) {
   if (!PAGES.includes(page)) return;
@@ -2247,6 +2254,245 @@ function renderAnalytics() {
   ]);
 }
 
+
+// ---------- PAGE 11: SIGNAL BACKTESTER & 12-MODEL SL LAB ----------
+function applySLModelToLiveStrategy(modelId, targetMode = null) {
+  const meta = SL_MODELS.find((m) => m.id === modelId);
+  if (!meta) return;
+  const tMode = targetMode || document.getElementById('bt-target-mode')?.value || 'R_MULTIPLE';
+  const ok = confirm(
+    `APPLY STOP-LOSS STRATEGY TO LIVE & PAPER ENGINE?\n\n` +
+    `New SL Rule: ${meta.name}\n` +
+    `Target Mode: ${tMode === 'FIXED_ATR' ? 'Fixed 1.5×ATR Targets' : 'R-Multiple Scaling (1R / 2R / 3R)'}\n\n` +
+    `All charts, live signals, and future Paper/Live entries will use this SL model immediately.`
+  );
+  if (!ok) return;
+  strategyCfgOverrides = { ...strategyCfgOverrides, slModel: modelId, targetMode: tMode };
+  localStorage.setItem(STRAT_CFG_KEY, JSON.stringify(strategyCfgOverrides));
+  reEvaluateAllCachedSymbols();
+  renderBacktestPage();
+  soundEngine.playTune('TARGET', true);
+  showToast({ type: 'ENTRY', title: 'Active SL Strategy Updated', body: `Now using: ${meta.short}` });
+}
+
+async function executeMultiModelBacktest() {
+  const btn = document.getElementById('btn-bt-run');
+  const metaEl = document.getElementById('bt-run-meta');
+  const sym = document.getElementById('bt-symbol')?.value || 'NIFTY';
+  const rangeMode = document.getElementById('bt-range')?.value || '30';
+  const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
+
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Running 12 Models...'; }
+  if (metaEl) metaEl.textContent = `Loading 5m historical data for ${sym}...`;
+
+  try {
+    let bars5m = null;
+    let sourceLabel = '';
+
+    if (state.backtestCsvBars && rangeMode === 'CSV') {
+      bars5m = state.backtestCsvBars;
+      sourceLabel = 'UPLOADED CSV';
+    } else if (rangeMode === 'DEMO') {
+      const { generateScenarioBars } = await import('./demo-engine.js');
+      bars5m = generateScenarioBars('BULLISH_TREND_RUN', sym).bars;
+      sourceLabel = 'DEMO SCENARIO';
+    } else if (rangeMode === 'LOADED') {
+      bars5m = state.barsBySymbol.get(sym)?.bars5m || null;
+      sourceLabel = 'CACHED BARS';
+      if (!bars5m || bars5m.length < 30) {
+        throw new Error(`No cached 5m bars for ${sym}. Choose 30 Days or 55 Days to fetch real history.`);
+      }
+    } else {
+      const days = Number(rangeMode) || 30;
+      const fetched = await fetchHistorical5mRange(state.workerUrl, inst.yahoo, days);
+      bars5m = fetched.bars;
+      sourceLabel = fetched.source;
+      // Also cache into barsBySymbol so "View on Chart" works immediately!
+      if (bars5m.length >= 30) {
+        state.barsBySymbol.set(sym, {
+          bars5m,
+          bars15m: resampleToHTF(bars5m, 15),
+          bars60m: resampleToHTF(bars5m, 60),
+          bars1d: resampleToDaily(bars5m),
+          ltp: fetched.ltp,
+          fetchedAt: Date.now(),
+          source: fetched.source
+        });
+      }
+    }
+
+    const options = {
+      targetMode: document.getElementById('bt-target-mode')?.value || 'R_MULTIPLE',
+      exitStyle: document.getElementById('bt-exit-style')?.value || 'TRAIL_T1_T2_T3',
+      invalidPolicy: document.getElementById('bt-invalid-pol')?.value || 'FALLBACK',
+      eodSquareOff: Boolean(document.getElementById('bt-eod')?.checked),
+      exitOnOpposite: Boolean(document.getElementById('bt-opp')?.checked),
+      optionDelta: Math.max(0.1, Math.min(1, Number(document.getElementById('bt-delta')?.value) || 0.5)),
+      lots: Math.max(1, Number(document.getElementById('bt-lots')?.value) || 1)
+    };
+
+    const report = runMultiModelBacktest({
+      instrument: inst,
+      bars5m,
+      strategyCfg: getActiveStrategyConfig(),
+      options
+    });
+
+    if (!report.ok) throw new Error(report.reason);
+
+    report.sourceLabel = sourceLabel;
+    state.backtestReport = report;
+    state.backtestBars = bars5m;
+    state.backtestSelectedModel = report.winner?.modelId || 'ATR_BASELINE';
+
+    if (metaEl) {
+      metaEl.textContent = `${sym} · ${report.barsEvaluated} bars (${report.fromDate} → ${report.toDate}) · ${report.totalRawSignals} confirmed signals · ${sourceLabel}`;
+    }
+    soundEngine.playTune('SIGNAL');
+    renderBacktestPage();
+  } catch (err) {
+    if (metaEl) metaEl.textContent = `Backtest error: ${err.message}`;
+    alert(`Backtest Error: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Run 12-Model Backtest'; }
+  }
+}
+
+function renderBacktestPage() {
+  const cfg = getActiveStrategyConfig();
+  const activeSlId = cfg.slModel || 'ATR_BASELINE';
+  const activeMeta = SL_MODELS.find((m) => m.id === activeSlId) || SL_MODELS[0];
+  const pill = document.getElementById('bt-active-sl-pill');
+  if (pill) pill.textContent = `Active Live/Paper SL: ${activeMeta.short}`;
+
+  const report = state.backtestReport;
+  const winBanner = document.getElementById('bt-winner-banner');
+  const tbody = document.getElementById('bt-matrix-tbody');
+  const tBody = document.getElementById('bt-trades-tbody');
+
+  if (!report) {
+    if (winBanner) winBanner.classList.add('hidden');
+    return;
+  }
+
+  const base = report.results.find((r) => r.modelId === 'ATR_BASELINE');
+  const win = report.winner;
+
+  if (winBanner && win) {
+    const diffVsBase = base ? Number((win.metrics.netINR - base.metrics.netINR).toFixed(2)) : 0;
+    winBanner.classList.remove('hidden');
+    winBanner.innerHTML = `
+      <div>
+        <div style="font-size:11px;font-weight:800;color:var(--bull-text);text-transform:uppercase;">★ Top Performing SL Strategy on ${report.instrument} (${report.fromDate} → ${report.toDate})</div>
+        <div style="font-size:14px;font-weight:800;margin-top:2px;">${escapeHtml(win.name)}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:2px;">
+          Est. Net: <strong class="num ${win.metrics.netINR >= 0 ? 'bull' : 'bear'}">${fmtINR(win.metrics.netINR, true)}</strong>
+          (${diffVsBase >= 0 ? '+' : ''}${fmtINR(diffVsBase)} vs As of Now) ·
+          Win Rate: <strong class="num">${win.metrics.winRate}%</strong> ·
+          PF: <strong class="num">${win.metrics.profitFactor}</strong> ·
+          Expectancy: <strong class="num">${win.metrics.expectancyR}R</strong> ·
+          Max DD: <strong class="num bear">${fmtINR(-win.metrics.maxDrawdownINR)}</strong>
+        </div>
+      </div>
+      <div class="flex">
+        <button class="btn btn-sm btn-bull" id="btn-bt-apply-winner">${win.modelId === activeSlId ? '✓ Active Strategy' : 'Apply Winner to Live/Paper'}</button>
+      </div>`;
+    document.getElementById('btn-bt-apply-winner').onclick = () => applySLModelToLiveStrategy(win.modelId, report.options?.targetMode);
+  }
+
+  // Render 12-Model Side-by-Side Comparison Matrix
+  tbody.innerHTML = report.ranked.map((r, idx) => {
+    const m = r.metrics;
+    const isSel = r.modelId === state.backtestSelectedModel;
+    const isActive = r.modelId === activeSlId;
+    const isWin = idx === 0 && m.totalTrades > 0;
+    return `
+      <tr class="${isSel ? 'bt-row-selected' : ''} ${isWin ? 'bt-row-winner' : ''}" data-bt-pick="${r.modelId}" style="cursor:pointer;">
+        <td class="num"><strong>#${idx + 1}</strong> ${isWin ? '<span class="badge b-bull">BEST</span>' : ''}</td>
+        <td>
+          <strong>${escapeHtml(r.name)}</strong>
+          ${isActive ? ' <span class="badge b-accent">ACTIVE</span>' : ''}
+          <div class="muted" style="font-size:10px;">${escapeHtml(r.desc)}</div>
+        </td>
+        <td class="num">${m.totalTrades}${m.skippedInvalid ? ` <span class="muted">(${m.skippedInvalid} skip)</span>` : ''}</td>
+        <td class="num ${m.winRate >= 50 ? 'bull' : ''}" style="font-weight:700;">${m.winRate}%</td>
+        <td class="num">${m.t1Rate}% / ${m.t2Rate}% / ${m.t3Rate}%</td>
+        <td class="num bear">${m.slRate}%</td>
+        <td class="num">${m.avgSLPts}</td>
+        <td class="num ${m.profitFactor >= 1.5 ? 'bull' : m.profitFactor < 1 ? 'bear' : ''}" style="font-weight:700;">${m.profitFactor}</td>
+        <td class="num ${m.expectancyR >= 0 ? 'bull' : 'bear'}">${m.expectancyR >= 0 ? '+' : ''}${m.expectancyR}R</td>
+        <td class="num ${m.netSpotPts >= 0 ? 'bull' : 'bear'}">${m.netSpotPts >= 0 ? '+' : ''}${m.netSpotPts}</td>
+        <td class="num ${m.netINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(m.netINR, true)}</td>
+        <td class="num bear">${fmtINR(-m.maxDrawdownINR)}</td>
+        <td>
+          <div class="flex">
+            <button class="btn btn-sm btn-ghost" data-bt-inspect="${r.modelId}">Inspect</button>
+            <button class="btn btn-sm ${isActive ? 'btn-bull' : ''}" data-bt-apply="${r.modelId}">${isActive ? 'Active' : 'Apply'}</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+
+  tbody.querySelectorAll('[data-bt-pick]').forEach((tr) => {
+    tr.onclick = (e) => {
+      if (e.target.closest('button')) return;
+      state.backtestSelectedModel = tr.dataset.btPick;
+      renderBacktestPage();
+    };
+  });
+  tbody.querySelectorAll('[data-bt-inspect]').forEach((b) => {
+    b.onclick = () => { state.backtestSelectedModel = b.dataset.btInspect; renderBacktestPage(); };
+  });
+  tbody.querySelectorAll('[data-bt-apply]').forEach((b) => {
+    b.onclick = () => applySLModelToLiveStrategy(b.dataset.btApply, report.options?.targetMode);
+  });
+
+  // Render Comparative Equity Curves Canvas
+  renderBacktestCurvesCanvas(document.getElementById('bt-equity-canvas'), report.results, state.backtestSelectedModel);
+
+  // Render Selected Model Summary + Trade Log
+  const selModel = report.results.find((r) => r.modelId === state.backtestSelectedModel) || report.ranked[0];
+  if (selModel) {
+    const sm = selModel.metrics;
+    document.getElementById('bt-selected-summary').innerHTML =
+      `<strong>${escapeHtml(selModel.name)}</strong> — ` +
+      `Wins: <strong class="bull">${sm.wins}</strong> · Losses: <strong class="bear">${sm.losses}</strong> · BE: <strong>${sm.breakeven}</strong> · ` +
+      `Max Streak: <strong>${sm.maxWinStreak}W / ${sm.maxLossStreak}L</strong> · ` +
+      `Gross: <span class="num">${fmtINR(sm.grossINR, true)}</span> · Charges+Slip: <span class="num">${fmtINR(sm.chargesINR)}</span>` +
+      (sm.fallbackCount ? ` · Fallbacks used: <strong>${sm.fallbackCount}</strong>` : '');
+
+    document.getElementById('bt-trades-title').textContent = `Trades — ${selModel.short}`;
+    document.getElementById('bt-trades-count').textContent = `${selModel.trades.length} trades`;
+
+    if (!selModel.trades.length) {
+      tBody.innerHTML = '<tr><td colspan="10" class="muted">No trades generated for this SL model in the selected window.</td></tr>';
+    } else {
+      tBody.innerHTML = [...selModel.trades].reverse().map((t) => `
+        <tr>
+          <td class="num">${fmtISTDateTime(t.entryTime).slice(0, 14)}</td>
+          <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span> <span class="muted" style="font-size:10px;">${t.setup}</span></td>
+          <td class="num">${t.entry}</td>
+          <td class="num bear">${t.initialSL}</td>
+          <td class="num">${t.exitPrice}</td>
+          <td><span class="badge ${t.exitReason.includes('T3') || t.exitReason.includes('T2') || t.exitReason.includes('T1') ? 'b-bull' : t.exitReason === 'SL_HIT' ? 'b-bear' : 'b-neutral'}">${t.exitReason}</span></td>
+          <td class="num ${t.rMultiple >= 0 ? 'bull' : 'bear'}">${t.rMultiple >= 0 ? '+' : ''}${t.rMultiple}R</td>
+          <td class="num ${t.netSpotPts >= 0 ? 'bull' : 'bear'}">${t.netSpotPts >= 0 ? '+' : ''}${t.netSpotPts}</td>
+          <td class="num ${t.netINR >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">${fmtINR(t.netINR, true)}</td>
+          <td><button class="btn btn-sm btn-ghost" data-bt-chart="${t.entryTime}">Chart</button></td>
+        </tr>`).join('');
+
+      tBody.querySelectorAll('[data-bt-chart]').forEach((b) => {
+        b.onclick = async () => {
+          const ts = Number(b.dataset.btChart);
+          navigateTo('dashboard');
+          await selectActiveSymbol(report.instrument, { autoFetch: false });
+          mainChart.focusTimestamp(ts);
+        };
+      });
+    }
+  }
+}
+
 // ---------- PAGE 7: STRATEGY CENTRE ----------
 function renderStrategyCentre() {
   const closed = activeTM().getClosedTrades();
@@ -2258,6 +2504,9 @@ function renderStrategyCentre() {
   };
 
   const cfg = getActiveStrategyConfig();
+  const activeSlMeta = SL_MODELS.find((m) => m.id === (cfg.slModel || 'ATR_BASELINE')) || SL_MODELS[0];
+  const scSlBadge = document.getElementById('sc-active-sl-badge');
+  if (scSlBadge) scSlBadge.textContent = `Active SL: ${activeSlMeta.short} (${cfg.targetMode === 'FIXED_ATR' ? 'Fixed ATR TP' : 'R-Multiple TP'})`;
   const defs = [
     {
       key: 'supertrend',
@@ -2266,7 +2515,7 @@ function renderStrategyCentre() {
       desc: 'Non-repainting closed-candle Flip, EMA21 Pullback, Breakout & Reversal signals gated by EMA200, 60m HTF EMA50, ADX, ATR volatility bands, session window, and VWAP confluence.',
       instruments: 'Indices (via CE/PE Options), NSE Stocks, Index/Stock Futures & Options',
       timeframes: '5m Primary + 60m Completed HTF (Overlays on all TFs)',
-      params: `ST(${cfg.stLen}, ${cfg.stMult}) · EMA${cfg.emaLen} · PB${cfg.pbLen} · ADX>${cfg.adxMin} · SL ${cfg.slMult}xATR · R ${cfg.t1R}/${cfg.t2R}/${cfg.t3R}`,
+      params: `ST(${cfg.stLen}, ${cfg.stMult}) · EMA${cfg.emaLen} · PB${cfg.pbLen} · ADX>${cfg.adxMin} · SL: ${(SL_MODELS.find((m) => m.id === (cfg.slModel || 'ATR_BASELINE'))?.short || cfg.slModel)} · R ${cfg.t1R}/${cfg.t2R}/${cfg.t3R}`,
       configurable: true
     },
     {
@@ -2346,6 +2595,17 @@ function openStrategyConfigModal() {
       <div><label class="field-lbl">Target 1 (R)</label><input id="sc-t1R" type="number" step="0.1" class="inp num" value="${c.t1R}" /></div>
       <div><label class="field-lbl">Target 2 (R)</label><input id="sc-t2R" type="number" step="0.1" class="inp num" value="${c.t2R}" /></div>
       <div><label class="field-lbl">Target 3 (R)</label><input id="sc-t3R" type="number" step="0.1" class="inp num" value="${c.t3R}" /></div>
+      <div style="grid-column:1/3;">
+        <label class="field-lbl">Active Stop-Loss Rule (Choose from Backtester)</label>
+        <select id="sc-slModel" class="sel">${SL_MODELS.map((m) => `<option value="${m.id}" ${(c.slModel || 'ATR_BASELINE') === m.id ? 'selected' : ''}>${m.name}</option>`).join('')}</select>
+      </div>
+      <div>
+        <label class="field-lbl">Target Mode</label>
+        <select id="sc-targetMode" class="sel">
+          <option value="R_MULTIPLE" ${(c.targetMode || 'R_MULTIPLE') === 'R_MULTIPLE' ? 'selected' : ''}>Scale 1R/2R/3R</option>
+          <option value="FIXED_ATR" ${c.targetMode === 'FIXED_ATR' ? 'selected' : ''}>Fixed 1.5×ATR</option>
+        </select>
+      </div>
     </div>
   `, `
     <button class="btn btn-sm btn-ghost" id="btn-sc-reset-def">Reset Exact Pine V2 Defaults</button>
@@ -2370,7 +2630,9 @@ function openStrategyConfigModal() {
       slMult: Number(document.getElementById('sc-slMult').value) || DEFAULT_STRATEGY_CONFIG.slMult,
       t1R: Number(document.getElementById('sc-t1R').value) || DEFAULT_STRATEGY_CONFIG.t1R,
       t2R: Number(document.getElementById('sc-t2R').value) || DEFAULT_STRATEGY_CONFIG.t2R,
-      t3R: Number(document.getElementById('sc-t3R').value) || DEFAULT_STRATEGY_CONFIG.t3R
+      t3R: Number(document.getElementById('sc-t3R').value) || DEFAULT_STRATEGY_CONFIG.t3R,
+      slModel: document.getElementById('sc-slModel')?.value || 'ATR_BASELINE',
+      targetMode: document.getElementById('sc-targetMode')?.value || 'R_MULTIPLE'
     };
     localStorage.setItem(STRAT_CFG_KEY, JSON.stringify(strategyCfgOverrides));
     closeModal('modal-generic');
@@ -2670,9 +2932,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.4.0)', `
+  openModal('Documentation & Workstation Info (v2.5.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.4.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.5.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -2697,6 +2959,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
     <div class="more-tile-grid">
       <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
       <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
+      <button class="more-tile" data-more-go="backtest"><span>SL Backtester (12)</span><span>★</span></button>
       <button class="more-tile" data-more-go="strategies"><span>Strategy Centre</span><span>→</span></button>
       <button class="more-tile" data-more-go="demo"><span>Demo Trading</span><span>▶</span></button>
       <button class="more-tile" data-more-go="paper"><span>Paper Trading</span><span>→</span></button>
@@ -3013,6 +3276,43 @@ document.getElementById('sig-filter-tier')?.addEventListener('change', renderSig
 document.getElementById('btn-sig-view-table')?.addEventListener('click', () => { state.signalView = 'table'; renderSignals(); });
 document.getElementById('btn-sig-view-cards')?.addEventListener('click', () => { state.signalView = 'cards'; renderSignals(); });
 
+
+// Backtester Listeners
+document.getElementById('btn-bt-run')?.addEventListener('click', executeMultiModelBacktest);
+document.getElementById('btn-bt-export-csv')?.addEventListener('click', () => {
+  const report = state.backtestReport;
+  if (!report) { alert('Run a backtest first.'); return; }
+  const sel = report.results.find((r) => r.modelId === state.backtestSelectedModel) || report.ranked[0];
+  const csv = buildBacktestCSV(sel);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `backtest-${report.instrument}-${sel.modelId}-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+document.getElementById('bt-csv-file')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const { bars } = parseTradingViewCSV(await file.text());
+    state.backtestCsvBars = bars;
+    const rngSel = document.getElementById('bt-range');
+    if (rngSel && !Array.from(rngSel.options).some((o) => o.value === 'CSV')) {
+      const opt = document.createElement('option');
+      opt.value = 'CSV';
+      opt.textContent = `Uploaded CSV (${bars.length} bars)`;
+      rngSel.prepend(opt);
+    }
+    if (rngSel) rngSel.value = 'CSV';
+    await executeMultiModelBacktest();
+  } catch (err) {
+    alert(`CSV Error: ${err.message}`);
+  }
+  e.target.value = '';
+});
+
 // History & Analytics listeners
 ['hist-search', 'hist-from', 'hist-to', 'hist-strategy', 'hist-mode'].forEach((id) => {
   document.getElementById(id)?.addEventListener('input', renderHistory);
@@ -3272,6 +3572,7 @@ function renderCurrentPage() {
     case 'trades': renderOpenTrades(); break;
     case 'history': renderHistory(); break;
     case 'analytics': renderAnalytics(); break;
+    case 'backtest': renderBacktestPage(); break;
     case 'strategies': renderStrategyCentre(); break;
     case 'demo': renderDemoPage(); break;
     case 'paper': renderPaperPage(); break;

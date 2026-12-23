@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.4</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.5</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.4.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.4.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.5.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.5.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -109,6 +109,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
           <span class="nav-label">Analytics</span>
         </button>
+        <button class="nav-item" data-page="backtest" title="SL Backtester">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-7"/></svg>
+          <span class="nav-label">SL Backtester</span>
+        </button>
         <button class="nav-item" data-page="strategies" title="Strategy Centre (7)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
           <span class="nav-label">Strategy Centre</span>
@@ -138,7 +142,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.4.0</span>
+          <span class="num">v2.5.0</span>
         </div>
       </div>
     </aside>
@@ -615,12 +619,164 @@
         </div>
       </section>
 
+
+      <!-- ==================== PAGE 11: SIGNAL BACKTESTER & SL LAB ==================== -->
+      <section id="page-backtest" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Signal Backtester &amp; SL Strategy Lab</h1>
+            <div class="page-sub">Compare 12 Stop-Loss strategies side-by-side on real 5m Index Spot candles with conservative intra-bar SL-first rules &amp; 1-click apply</div>
+          </div>
+          <div class="flex">
+            <label class="btn btn-sm btn-ghost" style="cursor:pointer;">
+              Upload CSV
+              <input type="file" id="bt-csv-file" accept=".csv" class="hidden" />
+            </label>
+            <button id="btn-bt-export-csv" class="btn btn-sm btn-ghost">Export Trades CSV</button>
+            <button id="btn-bt-run" class="btn btn-sm">Run 12-Model Backtest</button>
+          </div>
+        </div>
+
+        <!-- Backtest Controls -->
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="grid-4" style="margin-bottom:8px;">
+            <div>
+              <label class="field-lbl">Index Spot Instrument</label>
+              <select id="bt-symbol" class="sel">
+                <option value="NIFTY">NIFTY (Lot 65)</option>
+                <option value="SENSEX">SENSEX (Lot 20)</option>
+                <option value="BANKNIFTY">BANKNIFTY (Lot 30)</option>
+                <option value="FINNIFTY">FINNIFTY (Lot 60)</option>
+                <option value="MIDCPNIFTY">MIDCPNIFTY (Lot 120)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Historical 5m Data Window</label>
+              <select id="bt-range" class="sel">
+                <option value="30" selected>Last 30 Days (1mo 5m)</option>
+                <option value="55">Last 55 Days (Max 5m)</option>
+                <option value="15">Last 15 Days</option>
+                <option value="5">Last 5 Days</option>
+                <option value="LOADED">Use Currently Loaded Bars</option>
+                <option value="DEMO">Offline Demo Dataset</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Target Calculation Mode</label>
+              <select id="bt-target-mode" class="sel">
+                <option value="R_MULTIPLE" selected>Scale T1/T2/T3 by New SL (1R/2R/3R)</option>
+                <option value="FIXED_ATR">Keep Original 1.5×ATR Targets Fixed</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Exit &amp; Trailing Rule</label>
+              <select id="bt-exit-style" class="sel">
+                <option value="TRAIL_T1_T2_T3" selected>Trail: T1→Cost · T2→T1 · T3 Exit</option>
+                <option value="FIXED_T1">Book 100% at T1</option>
+                <option value="FIXED_T2">Book 100% at T2</option>
+                <option value="FIXED_T3">Hold to T3 or SL</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="padding-top:6px;border-top:1px dashed var(--border-subtle);font-size:12px;">
+            <div class="flex">
+              <label class="switch-lbl"><input type="checkbox" id="bt-eod" checked /><span>15:15 IST EOD Square-Off</span></label>
+              <label class="switch-lbl"><input type="checkbox" id="bt-opp" checked /><span>Opposite-Signal Exit</span></label>
+              <select id="bt-invalid-pol" class="sel sel-sm" title="When candle midpoint/low is invalid vs entry">
+                <option value="FALLBACK" selected>Invalid SL: Fallback to Bar Low/High</option>
+                <option value="SKIP">Invalid SL: Skip Signal</option>
+              </select>
+              <label class="flex" style="font-size:11.5px;color:var(--text-secondary);">
+                <span>Opt Delta:</span>
+                <input id="bt-delta" type="number" step="0.05" min="0.1" max="1" value="0.50" class="inp inp-sm num" style="width:66px;" />
+              </label>
+              <label class="flex" style="font-size:11.5px;color:var(--text-secondary);">
+                <span>Lots:</span>
+                <input id="bt-lots" type="number" min="1" max="50" value="1" class="inp inp-sm num" style="width:58px;" />
+              </label>
+            </div>
+            <span id="bt-run-meta" class="num muted" style="font-size:11px;">Ready — click Run 12-Model Backtest</span>
+          </div>
+        </div>
+
+        <!-- Winner Summary Banner -->
+        <div id="bt-winner-banner" class="bt-winner-banner hidden"></div>
+
+        <!-- Side-by-Side 12 SL Strategy Comparison Matrix -->
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="panel-hdr">
+            <span class="panel-title">Side-by-Side SL Comparison Matrix (12 Strategies · Click Any Row to Inspect)</span>
+            <span id="bt-active-sl-pill" class="badge b-accent">Active Live/Paper SL: As of Now (1.5× ATR)</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>SL Strategy</th>
+                  <th>Trades (Skip)</th>
+                  <th>Win %</th>
+                  <th>T1 / T2 / T3 %</th>
+                  <th>SL Hit %</th>
+                  <th>Avg SL (Pts)</th>
+                  <th>Profit Factor</th>
+                  <th>Expectancy (R)</th>
+                  <th>Net Spot Pts</th>
+                  <th>Est. Net ₹</th>
+                  <th>Max DD ₹</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="bt-matrix-tbody">
+                <tr><td colspan="13" class="muted">Click <strong>Run 12-Model Backtest</strong> above to compare all 12 SL strategies on real 5m candles.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Comparative Equity Curve + Selected Model Trade Log -->
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title">Comparative Equity Curves (Top Models vs Baseline)</span>
+              <span class="muted" style="font-size:11px;">Blue = Selected · Dashed Grey = Baseline</span>
+            </div>
+            <canvas id="bt-equity-canvas" style="width:100%;height:240px;display:block;"></canvas>
+            <div id="bt-selected-summary" class="muted" style="font-size:11.5px;margin-top:8px;">Select a strategy row to inspect metrics and trade history.</div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-hdr">
+              <span class="panel-title" id="bt-trades-title">Signal-by-Signal Backtest Trades</span>
+              <span id="bt-trades-count" class="num muted" style="font-size:11px;">0 trades</span>
+            </div>
+            <div class="table-wrap" style="max-height:290px;overflow:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Entry (IST)</th><th>Dir / Setup</th><th>Entry</th><th>Init SL</th>
+                    <th>Exit</th><th>Reason</th><th>R</th><th>Spot Pts</th><th>Net ₹</th><th>Chart</th>
+                  </tr>
+                </thead>
+                <tbody id="bt-trades-tbody">
+                  <tr><td colspan="10" class="muted">No backtest trades yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- ==================== PAGE 7: STRATEGY CENTRE ==================== -->
       <section id="page-strategies" class="page-view hidden">
         <div class="page-header">
           <div>
             <h1 class="page-title">Strategy Centre</h1>
             <div class="page-sub">Changes made here immediately re-evaluate cached instruments and propagate across Chart, Scanner &amp; Signals</div>
+          </div>
+          <div class="flex">
+            <span id="sc-active-sl-badge" class="badge b-accent">Active SL: As of Now (1.5× ATR)</span>
+            <button class="btn btn-sm" data-jump="backtest">Compare 12 SL Models in Backtester →</button>
           </div>
         </div>
         <div class="grid-3" id="strategy-centre-grid"></div>
@@ -1195,6 +1351,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.4.0"></script>
+  <script type="module" src="./js/app.js?v=2.5.0"></script>
 </body>
 </html>

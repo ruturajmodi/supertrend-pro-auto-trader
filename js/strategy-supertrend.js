@@ -53,8 +53,132 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   strikeMode: 'ATM',
   basisAdj: 0.0,
 
-  minWarmupBars: 205
+  minWarmupBars: 205,
+  slModel: 'ATR_BASELINE',
+  targetMode: 'R_MULTIPLE'
 });
+
+// Stop-Loss Strategy Models shared identically between Backtester & Live/Paper Engine
+export const SL_MODELS = Object.freeze([
+  { id: 'ATR_BASELINE',    group: 'Core',      name: '1. As of Now (1.5× ATR14)',          short: 'As of Now (1.5×ATR)', desc: 'Original Pine V2 volatility-adaptive SL: Entry ± 1.5 × ATR(14).' },
+  { id: 'PREV3_INC',       group: 'Core',      name: '2a. Prev 3 Candles Low/High (incl. signal)', short: '3-Bar Swing (i-2..i)', desc: 'Lowest Low of bars [i-2, i-1, i] for LONG; Highest High for SHORT.' },
+  { id: 'PREV3_STRICT',    group: 'Core',      name: '2b. Strictly Prior 3 Candles (i-3..i-1)',   short: 'Prior 3 Bars (i-3..i-1)', desc: 'Lowest Low of the 3 candles strictly before signal bar [i-3, i-2, i-1].' },
+  { id: 'PREV3_BUF',       group: 'Suggested', name: '2c. 3-Candle Swing + Wick Buffer (0.15×ATR)', short: '3-Bar + Buffer',     desc: 'Last 3 candles Low/High plus 0.15×ATR buffer to avoid 1-tick stop hunts.' },
+  { id: 'HALF_SIG_HL',     group: 'Core',      name: '3a. Half of Signal Candle (H+L)/2',         short: 'Half Signal Bar',    desc: 'Exact midpoint (High + Low) / 2 of the confirmed signal candle.' },
+  { id: 'HALF_SIG_BODY',   group: 'Suggested', name: '3b. Half of Signal Body (O+C)/2',           short: 'Half Signal Body',   desc: 'Tight momentum invalidation at 50% of the signal candle body.' },
+  { id: 'HALF_PREV_HL',    group: 'Core',      name: '3c. Half of Previous Candle (i-1 Mid)',     short: 'Half Prev Bar (i-1)', desc: 'Midpoint (High + Low) / 2 of the candle prior to the signal bar.' },
+  { id: 'SIG_CANDLE_HL',   group: 'Suggested', name: '4. Signal Candle Low / High',               short: 'Signal Bar Low/High', desc: 'Breakout candle invalidation: Low[i] for LONG, High[i] for SHORT.' },
+  { id: 'SUPERTREND_LINE', group: 'Suggested', name: '5. Active Supertrend(10,3) Line',           short: 'Supertrend Line',    desc: 'Uses the live Supertrend band at bar i as trend invalidation SL.' },
+  { id: 'HYBRID_CLAMPED',  group: 'Suggested', name: '6. Clamped 3-Candle (0.5×–1.5× ATR)',       short: 'Clamped 3-Bar',      desc: '3-candle Low/High clamped between 0.5×ATR floor and 1.5×ATR cap.' },
+  { id: 'ATR_TIGHT_1X',    group: 'Suggested', name: '7. Tight Volatility (1.0× ATR14)',          short: 'Tight 1.0×ATR',      desc: 'Tighter ATR stop for faster 1R/2R/3R target achievement.' },
+  { id: 'EMA21_STRUCT',    group: 'Suggested', name: '8. EMA 21 Structural SL (+0.1×ATR)',        short: 'EMA 21 Structure',   desc: 'Dynamic structural invalidation just beyond EMA 21.' }
+]);
+
+/**
+ * Compute Stop-Loss price & risk distance for any SL_MODELS id on bar index i.
+ * Never mutates entry or signal detection rules.
+ */
+export function computeStopLossForModel({
+  slModel = 'ATR_BASELINE',
+  bars,
+  i,
+  isLong,
+  atrVal,
+  stVal = NaN,
+  emaFastVal = NaN,
+  slMult = 1.5,
+  invalidPolicy = 'FALLBACK' // 'FALLBACK' | 'SKIP'
+}) {
+  const b = bars[i];
+  const entry = b.close;
+  const atr = Number.isFinite(atrVal) && atrVal > 0 ? atrVal : Math.max(1, (b.high - b.low));
+  const baselineDist = atr * slMult;
+  const minFloor = Math.max(0.5, atr * 0.15);
+
+  const swingExtremum = (fromIdx, toIdx) => {
+    const start = Math.max(0, fromIdx);
+    const end = Math.max(start, Math.min(bars.length - 1, toIdx));
+    let val = isLong ? Infinity : -Infinity;
+    for (let k = start; k <= end; k++) {
+      val = isLong ? Math.min(val, bars[k].low) : Math.max(val, bars[k].high);
+    }
+    return val;
+  };
+
+  let rawSL = isLong ? entry - baselineDist : entry + baselineDist;
+
+  switch (slModel) {
+    case 'ATR_BASELINE':
+      rawSL = isLong ? entry - baselineDist : entry + baselineDist;
+      break;
+    case 'ATR_TIGHT_1X':
+      rawSL = isLong ? entry - atr * 1.0 : entry + atr * 1.0;
+      break;
+    case 'PREV3_INC':
+      rawSL = swingExtremum(i - 2, i);
+      break;
+    case 'PREV3_STRICT':
+      rawSL = swingExtremum(i - 3, i - 1);
+      break;
+    case 'PREV3_BUF': {
+      const sw = swingExtremum(i - 2, i);
+      rawSL = isLong ? sw - atr * 0.15 : sw + atr * 0.15;
+      break;
+    }
+    case 'HALF_SIG_HL':
+      rawSL = (b.high + b.low) / 2;
+      break;
+    case 'HALF_SIG_BODY':
+      rawSL = (b.open + b.close) / 2;
+      break;
+    case 'HALF_PREV_HL': {
+      const p = bars[Math.max(0, i - 1)];
+      rawSL = (p.high + p.low) / 2;
+      break;
+    }
+    case 'SIG_CANDLE_HL':
+      rawSL = isLong ? b.low : b.high;
+      break;
+    case 'SUPERTREND_LINE':
+      rawSL = Number.isFinite(stVal) ? stVal : (isLong ? entry - baselineDist : entry + baselineDist);
+      break;
+    case 'HYBRID_CLAMPED': {
+      const sw = swingExtremum(i - 2, i);
+      const rawDist = isLong ? (entry - sw) : (sw - entry);
+      const clamped = Math.max(atr * 0.5, Math.min(atr * 1.5, Number.isFinite(rawDist) ? rawDist : baselineDist));
+      rawSL = isLong ? entry - clamped : entry + clamped;
+      break;
+    }
+    case 'EMA21_STRUCT': {
+      if (Number.isFinite(emaFastVal)) {
+        rawSL = isLong ? emaFastVal - atr * 0.1 : emaFastVal + atr * 0.1;
+      } else {
+        rawSL = isLong ? entry - baselineDist : entry + baselineDist;
+      }
+      break;
+    }
+    default:
+      rawSL = isLong ? entry - baselineDist : entry + baselineDist;
+  }
+
+  let dist = isLong ? (entry - rawSL) : (rawSL - entry);
+  let fallbackUsed = false;
+
+  if (!Number.isFinite(dist) || dist < minFloor) {
+    if (invalidPolicy === 'SKIP') {
+      return { ok: false, reason: `SL (${Number.isFinite(rawSL) ? rawSL.toFixed(2) : 'NaN'}) invalid or tighter than noise floor (${minFloor.toFixed(1)} pts)` };
+    }
+    // Conservative fallback: signal bar Low/High if valid, else 0.5x ATR
+    const barExt = isLong ? b.low : b.high;
+    const barDist = isLong ? (entry - barExt) : (barExt - entry);
+    dist = barDist >= minFloor ? barDist : Math.max(minFloor, atr * 0.5);
+    rawSL = isLong ? entry - dist : entry + dist;
+    fallbackUsed = true;
+  }
+
+  return { ok: true, sl: rawSL, dist, baselineDist, fallbackUsed };
+}
+
 
 const SETUP_NAMES = ['FLIP', 'PULLBACK', 'BREAKOUT', 'REVERSAL'];
 const SETUP_SHORT = ['FLIP', 'PB', 'BRK', 'REV'];
@@ -517,15 +641,24 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
       const isStrong = isL ? strongL : strongS;
       const sc = isL ? scoreL : scoreS;
       const setupIdx = isRv ? 3 : (isL ? setupIdL : setupIdS);
-      const sigDist = atrV[i] * cfg.slMult;
+      const baselineDist = atrV[i] * cfg.slMult;
+      const slCalc = (cfg.slModel && cfg.slModel !== 'ATR_BASELINE')
+        ? computeStopLossForModel({
+            slModel: cfg.slModel, bars, i, isLong: isL,
+            atrVal: atrV[i], stVal: st[i], emaFastVal: emaFast[i],
+            slMult: cfg.slMult, invalidPolicy: 'FALLBACK'
+          })
+        : { ok: true, sl: isL ? b.close - baselineDist : b.close + baselineDist, dist: baselineDist, baselineDist, fallbackUsed: false };
+      const sigDist = slCalc.dist;
+      const targetUnit = cfg.targetMode === 'FIXED_ATR' ? baselineDist : sigDist;
       const precision = instrument.precision ?? 2;
       const r = (v) => Number(v.toFixed(precision));
 
       const entry = r(b.close);
-      const sl = r(isL ? b.close - sigDist : b.close + sigDist);
-      const t1 = r(isL ? b.close + sigDist * cfg.t1R : b.close - sigDist * cfg.t1R);
-      const t2 = r(isL ? b.close + sigDist * cfg.t2R : b.close - sigDist * cfg.t2R);
-      const t3 = r(isL ? b.close + sigDist * cfg.t3R : b.close - sigDist * cfg.t3R);
+      const sl = r(slCalc.sl);
+      const t1 = r(isL ? b.close + targetUnit * cfg.t1R : b.close - targetUnit * cfg.t1R);
+      const t2 = r(isL ? b.close + targetUnit * cfg.t2R : b.close - targetUnit * cfg.t2R);
+      const t3 = r(isL ? b.close + targetUnit * cfg.t3R : b.close - targetUnit * cfg.t3R);
 
       const baseStrike = Math.round((b.close - cfg.basisAdj) / cfg.strikeStp) * cfg.strikeStp;
       const shift = cfg.strikeMode === '1-step ITM' ? -1 : cfg.strikeMode === '1-step OTM' ? 1 : 0;
@@ -552,6 +685,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
           t2,
           t3,
           riskDistance: r(sigDist),
+          slModel: cfg.slModel || 'ATR_BASELINE',
           riskReward: `1:${cfg.t1R} / 1:${cfg.t2R} / 1:${cfg.t3R}`,
           refStrike,
           quality: {
@@ -609,7 +743,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     latest: latestSnapshot,
     series: {
       st, dir, ema8, ema13, emaFast, ema50, emaTrend, vwap: vwapV,
-      bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV
+      bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV, atr: atrV
     }
   };
 }

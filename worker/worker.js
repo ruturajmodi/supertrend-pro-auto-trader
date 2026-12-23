@@ -292,7 +292,7 @@ export default {
     if (u.pathname === '/api/health') {
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.2.0',
+        version: '2.5.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -517,14 +517,19 @@ export default {
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
 
-    // Legacy single-symbol Yahoo OHLC proxy
+    // Single-symbol Yahoo OHLC proxy (supports both range=5d/1mo AND period1/period2 for up to 55d 5m backtesting)
     const symbol = u.searchParams.get('symbol') || '^NSEI';
     const fast = u.searchParams.get('fast') === '1';
     const range = fast ? '1d' : (u.searchParams.get('range') || '5d');
     const interval = fast ? '1m' : (u.searchParams.get('interval') || '5m');
+    const p1 = u.searchParams.get('period1');
+    const p2 = u.searchParams.get('period2');
 
     try {
-      const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+      const timeQs = (p1 && p2)
+        ? `period1=${encodeURIComponent(p1)}&period2=${encodeURIComponent(p2)}`
+        : `range=${encodeURIComponent(range)}`;
+      const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?${timeQs}&interval=${encodeURIComponent(interval)}`;
       const res = await fetch(upstream, { headers: { 'User-Agent': 'Mozilla/5.0' } });
       return new Response(await res.text(), { status: res.status, headers: cors });
     } catch (err) {

@@ -8,6 +8,7 @@ import { DemoTradingEngine, generateScenarioBars } from '../js/demo-engine.js';
 import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js/market-data.js';
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
+import { runMultiModelBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -112,6 +113,19 @@ const selectedIdxAllowed = await exScope.processConfirmedSignal(
 );
 assert.equal(selectedIdxAllowed.ok, true, 'Selected Index Spot (NIFTY) must execute cleanly');
 
-console.log('ALL v2.4.0 REDESIGN TESTS PASSED');
+// 10. Verify 12-Model Signal Backtester (As of Now, Prev 3 Candles, Half Candle, Supertrend, Hybrid Clamped, etc.)
+const btReport = runMultiModelBacktest({
+  instrument: getInstrumentBySymbol('NIFTY'),
+  bars5m: gen.bars,
+  options: { targetMode: 'R_MULTIPLE', exitStyle: 'TRAIL_T1_T2_T3', invalidPolicy: 'FALLBACK' }
+});
+assert.equal(btReport.ok, true, 'Multi-model backtest must succeed');
+assert.equal(btReport.results.length, SL_MODELS.length, 'Must evaluate all 12 SL models simultaneously');
+assert.ok(btReport.ranked[0].metrics.netINR >= btReport.ranked[btReport.ranked.length - 1].metrics.netINR, 'Results must be ranked descending by Net INR');
+const btCsv = buildBacktestCSV(btReport.ranked[0]);
+assert.ok(btCsv.startsWith('\uFEFF') && btCsv.includes('SL Strategy'));
+
+console.log('ALL v2.5.0 REDESIGN TESTS PASSED');
+
 
 
