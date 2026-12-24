@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-// js/app.js — Institutional Workstation Controller (v2.7.0)
-=======
 // js/app.js — Institutional Workstation Controller (v2.6.0)
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -1471,10 +1467,9 @@ function renderCleanLevelsPanel() {
 function evaluateSignalScenario(sig) {
   const tm = activeTM();
   const ex = activeExec();
-  const openTrades = tm.getOpenTrades();
-  const exactOpen = openTrades.find((t) => t.latestSignalId === sig.id);
-  if (exactOpen) {
-    return { label: 'ACTIVE TRADE', cls: 'b-accent', detail: `Open ${exactOpen.instrument} @ ₹${exactOpen.originalEntry}` };
+  const openOnSym = tm.getOpenTrades().find((t) => t.instrument === sig.instrument || t.underlying === sig.instrument);
+  if (openOnSym) {
+    return { label: 'IN TRADE', cls: 'b-accent', detail: `Active ${openOnSym.direction} @ ${openOnSym.originalEntry}` };
   }
   if (state.rejectedSignalIds.has(sig.id)) {
     return { label: 'REJECTED', cls: 'b-neutral', detail: 'Dismissed by trader' };
@@ -1493,9 +1488,8 @@ function evaluateSignalScenario(sig) {
   }
 
   const refNow = isDemoActive() ? (demoEngine.getVisibleBars().slice(-1)[0]?.time || Date.now()) : Date.now();
-  const candleCloseMs = sig.timestamp + 5 * 60 * 1000;
-  const ageMs = Math.max(0, refNow - candleCloseMs);
-  const maxAge = isDemoActive() ? 25 * 60 * 1000 : (ex.signalMaxAgeMs || 25 * 60 * 1000);
+  const ageMs = refNow - sig.timestamp;
+  const maxAge = isDemoActive() ? 20 * 60 * 1000 : (ex.signalMaxAgeMs || 5 * 60 * 1000);
 
   const cmp = (isDemoActive() && sig.instrument === demoEngine.symbol)
     ? demoEngine.getCurrentLTP()
@@ -1519,16 +1513,7 @@ function evaluateSignalScenario(sig) {
   }
 
   if (ageMs > maxAge) {
-    return { label: 'SKIP · EXPIRED', cls: 'b-neutral', detail: `Given ${fmtRelativeAge(sig.timestamp, refNow)} (manual ticket still available)` };
-  }
-
-  const otherOpen = openTrades.find((t) => t.instrument === sig.instrument || t.underlying === sig.instrument);
-  if (otherOpen) {
-    const oppDir = (otherOpen.underlyingDirection || otherOpen.direction) !== sig.direction;
-    if (oppDir) {
-      return { label: 'REVERSAL READY', cls: 'b-warn', detail: `Closes ${otherOpen.instrument} & enters ${sig.optionBias}` };
-    }
-    return { label: 'OPEN · CAN ADD', cls: 'b-accent', detail: `Holding ${otherOpen.instrument} — tap Execute to replace/add` };
+    return { label: 'SKIP · EXPIRED', cls: 'b-neutral', detail: `Given ${fmtRelativeAge(sig.timestamp, refNow)}` };
   }
 
   const conf = sig.levelConfluence?.alignment || '';
@@ -2096,11 +2081,7 @@ async function executeSignalPrompt(sig) {
     }
   }
 
-<<<<<<< HEAD
-  const res = await ex.processConfirmedSignal(sig, inst, null, Date.now(), { isManual: true, forceReplace: true });
-=======
   const res = await ex.processConfirmedSignal(sig, inst, null, isDemoActive() ? sig.timestamp : Date.now());
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
   if (res.ok) {
     if (res.trade) { res.trade.lastMarkedPrice = res.trade.originalEntry; activeTM().persist(); ex.saveConfig(); }
     showToast({ type: 'ENTRY', title: `Executed (${ex.executionMode})`, body: `${sig.instrument} ${res.action}` });
@@ -2154,22 +2135,6 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
         <div><label class="field-lbl">Spot T3 (Full Exit)</label><input id="tk-spot-t3" type="number" step="0.05" class="inp num" value="${defSpotT3}" /></div>
       </div>
 
-<<<<<<< HEAD
-      ${(() => {
-        const curOpen = activeTM().getOpenTrades().find((t) => t.instrument === inst.symbol || t.underlying === inst.symbol);
-        if (!curOpen) return '';
-        return `
-          <div class="ticket-conflict-box">
-            <div style="font-weight:700;margin-bottom:4px;">Existing Open Position on ${inst.symbol}: <span class="num">${curOpen.instrument}</span> (Qty ${curOpen.remainingQuantity})</div>
-            <select id="tk-conflict-action" class="sel sel-sm" style="width:100%;">
-              <option value="REPLACE" selected>Close ${curOpen.instrument} first &amp; open ${leg.tradingSymbol} (Reverse / Replace)</option>
-              <option value="ADD">Keep ${curOpen.instrument} &amp; open ${leg.tradingSymbol} as separate position</option>
-            </select>
-          </div>`;
-      })()}
-
-=======
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <div id="tk-greeks-preview" class="panel" style="background:var(--accent-soft);border-color:var(--accent-border);font-size:11.5px;"></div>
     `,
     `
@@ -2238,17 +2203,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
       t3: proj.spotTracking.spotTargets.t3,
       refStrike: leg.strike
     };
-<<<<<<< HEAD
-    const conflictAction = document.getElementById('tk-conflict-action')?.value || 'REPLACE';
-    const execOpts = {
-      isManual: true,
-      forceReplace: conflictAction === 'REPLACE',
-      allowMultiple: conflictAction === 'ADD'
-    };
-    const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, Date.now(), execOpts);
-=======
     const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, isDemoActive() ? orderSignal.timestamp : Date.now());
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
     if (res.ok) {
       if (res.trade) {
         res.trade.underlyingEntryRef = proj.spotTracking.spotEntry;
@@ -2448,89 +2403,16 @@ function renderSignals() {
 }
 
 // ---------- PAGE 4: OPEN TRADES WORKSPACE ----------
-function syncMobileTradesBadge() {
-  const b = document.getElementById('mob-trades-badge');
-  if (!b) return;
-  const cnt = activeTM().getOpenTrades().length;
-  b.textContent = String(cnt);
-  b.classList.toggle('hidden', cnt === 0);
-}
-
 function renderOpenTrades() {
   const tm = activeTM();
   const ex = activeExec();
   const open = tm.getOpenTrades();
   document.getElementById('trades-rev-badge').textContent = `Auto-Reversal: ${ex.autoReversalEnabled ? 'ON' : 'OFF'}`;
   document.getElementById('open-trades-count').textContent = `${open.length} active (${state.workspaceMode})`;
-  syncMobileTradesBadge();
 
   const tbody = document.getElementById('open-trades-tbody');
-  const mobBox = document.getElementById('open-trades-mobile-cards');
-
-  const bindTradeActionHandlers = (root) => {
-    if (!root) return;
-    root.querySelectorAll('[data-trd-sl]').forEach((b) => {
-      b.onclick = () => {
-        const t = open.find((x) => x.tradeId === b.dataset.trdSl);
-        if (!t) return;
-        if (t.spotTracking) {
-          const spotLtp = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry;
-          const val = prompt(`Modify ${t.underlying} SPOT Stop-Loss for ${t.instrument}\n(Spot Dir: ${t.underlyingDirection || t.direction} · Current Spot SL: ${t.spotTracking.currentSpotSL} · Spot LTP: ${spotLtp}):`, String(t.spotTracking.currentSpotSL));
-          if (!val) return;
-          const res = tm.modifyStopLoss(t.tradeId, Number(val), spotLtp, { isSpotSL: true });
-          if (!res.ok) alert(`Spot SL Modification Rejected: ${res.reason}`);
-          else showToast({ type: 'SL_TO_COST', title: 'Spot Stop-Loss Modified', body: `${t.underlying} Spot SL -> ${res.newSL}` });
-        } else {
-          const val = prompt(`Modify Stop-Loss for ${t.instrument} (${t.direction}, Current SL: ${t.currentSL}):`, String(t.currentSL));
-          if (!val) return;
-          const res = tm.modifyStopLoss(t.tradeId, Number(val), getTradeMarkPrice(t));
-          if (!res.ok) alert(`SL Modification Rejected: ${res.reason}`);
-          else showToast({ type: 'SL_TO_COST', title: 'Stop-Loss Modified', body: `${t.instrument} SL updated to ${res.newSL}` });
-        }
-        renderAll();
-      };
-    });
-
-    root.querySelectorAll('[data-trd-tick]').forEach((b) => {
-      b.onclick = () => {
-        const t = open.find((x) => x.tradeId === b.dataset.trdTick);
-        if (!t) return;
-        if (t.spotTracking) {
-          const curSpot = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry;
-          const val = prompt(`Simulate ${t.underlying} SPOT tick on ${t.instrument}\n(Spot SL: ${t.spotTracking.currentSpotSL} · Spot T1/T2/T3: ${t.spotTracking.spotTargets.t1}/${t.spotTracking.spotTargets.t2}/${t.spotTracking.spotTargets.t3}):`, String(curSpot));
-          if (!val) return;
-          const sPx = Number(val);
-          const optMark = lookupOptionMarkPrice(t, sPx);
-          ex.evaluateSpotAndOptionTick(t.tradeId, sPx, optMark);
-        } else {
-          const val = prompt(`Evaluate price tick on ${t.instrument} (tests T1→Cost, T2→T1, T3/SL exit):`, String(getTradeMarkPrice(t)));
-          if (!val) return;
-          t.lastMarkedPrice = Number(val);
-          ex.evaluatePriceTick(t.tradeId, Number(val));
-        }
-        renderAll();
-      };
-    });
-
-    root.querySelectorAll('[data-trd-info]').forEach((b) => {
-      b.onclick = () => showTradeDetailModal(open.find((x) => x.tradeId === b.dataset.trdInfo));
-    });
-
-    root.querySelectorAll('[data-trd-exit]').forEach((b) => {
-      b.onclick = async () => {
-        const t = open.find((x) => x.tradeId === b.dataset.trdExit);
-        if (!t) return;
-        if (!confirm(`Confirm full exit of ${t.instrument} (Qty ${t.remainingQuantity})?`)) return;
-        const res = await ex.exitPosition(t.tradeId, getTradeMarkPrice(t), 'MANUAL_EXIT');
-        if (!res.ok) alert(`Exit failed: ${res.reason}`);
-        renderAll();
-      };
-    });
-  };
-
   if (!open.length) {
-    tbody.innerHTML = '<tr><td colspan="13" class="muted">No open positions in current mode. Execute a confirmed signal from Live Signals, Option Chain, or Demo playback.</td></tr>';
-    if (mobBox) mobBox.innerHTML = '<div class="panel muted" style="font-size:12px;text-align:center;padding:18px;">No open positions in ' + state.workspaceMode + ' mode.<br/>Tap <strong>Options</strong> or <strong>Signals</strong> below to place a trade.</div>';
+    tbody.innerHTML = '<tr><td colspan="13" class="muted">No open positions in current mode. Execute a confirmed signal from Live Signals or run Demo playback.</td></tr>';
   } else {
     tbody.innerHTML = open.map((t) => {
       const ltp = getTradeMarkPrice(t);
@@ -2550,9 +2432,9 @@ function renderOpenTrades() {
           <td class="num">${t.spotTracking ? `${t.spotTracking.spotTargets.t1}/${t.spotTracking.spotTargets.t2}/${t.spotTracking.spotTargets.t3}<div class="muted" style="font-size:9.5px;">Spot Targets</div>` : `${t.targets.t1} / ${t.targets.t2} / ${t.targets.t3}`}</td>
           <td>
             <div class="tp-stepper">
-              <span class="tp-step ${m.t1 ? 'hit' : ''}">T1${m.t1 ? '✓' : ''}</span>
-              <span class="tp-step ${m.t2 ? 'hit' : ''}">T2${m.t2 ? '✓' : ''}</span>
-              <span class="tp-step ${m.t3 ? 'hit' : ''}">T3${m.t3 ? '✓' : ''}</span>
+              <span class="tp-step ${m.t1 ? 'hit' : ''}" title="T1 Hit -> SL to Entry Cost">T1${m.t1 ? '✓' : ''}</span>
+              <span class="tp-step ${m.t2 ? 'hit' : ''}" title="T2 Hit -> SL to T1">T2${m.t2 ? '✓' : ''}</span>
+              <span class="tp-step ${m.t3 ? 'hit' : ''}" title="T3 Hit -> Full Exit">T3${m.t3 ? '✓' : ''}</span>
             </div>
           </td>
           <td><span class="badge ${t.status === 'REVERSAL_PENDING' ? 'b-warn' : 'b-bull'}">${t.status}</span></td>
@@ -2566,58 +2448,46 @@ function renderOpenTrades() {
           </td>
         </tr>`;
     }).join('');
-    bindTradeActionHandlers(tbody);
 
-    // Real Broker Mobile Position Cards (Kite/Dhan/Sahi UX)
-    if (mobBox) {
-      mobBox.innerHTML = open.map((t) => {
-        const ltp = getTradeMarkPrice(t);
-        const upnl = tm.calcUnrealizedPnL(t, ltp);
-        const m = t.achievedMilestones || {};
-        const slDisp = t.spotTracking ? `Spot ${t.spotTracking.currentSpotSL}` : `₹${t.currentSL}`;
-        const tDisp = t.spotTracking
-          ? `${t.spotTracking.spotTargets.t1} / ${t.spotTracking.spotTargets.t2} / ${t.spotTracking.spotTargets.t3}`
-          : `${t.targets.t1} / ${t.targets.t2} / ${t.targets.t3}`;
-        return `
-          <div class="pos-card">
-            <div class="pos-card-top">
-              <div>
-                <div class="flex" style="gap:5px;">
-                  <strong style="font-size:13.5px;">${t.instrument}</strong>
-                  <span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span>
-                  <span class="badge ${t.status === 'REVERSAL_PENDING' ? 'b-warn' : 'b-neutral'}">${t.status}</span>
-                </div>
-                <div class="muted" style="font-size:10.5px;margin-top:2px;">
-                  Qty <strong class="num">${t.remainingQuantity}/${t.executedQuantity}</strong> · ${t.executionMode || state.workspaceMode}${t.greeks ? ` · Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}` : ''}
-                </div>
-              </div>
-              <div class="pos-card-pnl num ${upnl >= 0 ? 'bull' : 'bear'}">
-                ${fmtINR(upnl, true)}
-                <div class="muted" style="font-size:10px;font-weight:600;">LTP ₹${ltp ?? '--'}</div>
-              </div>
-            </div>
-            <div class="pos-card-grid num">
-              <div><span class="lbl">Avg Entry</span>₹${t.originalEntry}</div>
-              <div><span class="lbl">Current SL</span><span class="bear" style="font-weight:700;">${slDisp}</span></div>
-              <div><span class="lbl">Milestones</span>
-                <div class="tp-stepper">
-                  <span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span>
-                  <span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span>
-                  <span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span>
-                </div>
-              </div>
-              <div style="grid-column:1/-1;"><span class="lbl">${t.spotTracking ? 'Spot Targets (T1 / T2 / T3)' : 'Targets (T1 / T2 / T3)'}</span>${tDisp}</div>
-            </div>
-            <div class="pos-card-actions">
-              <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL</button>
-              <button class="btn btn-sm btn-ghost" data-trd-tick="${t.tradeId}">Tick</button>
-              <button class="btn btn-sm btn-ghost" data-trd-info="${t.tradeId}">Orders</button>
-              <button class="btn btn-sm btn-bear" data-trd-exit="${t.tradeId}">Exit</button>
-            </div>
-          </div>`;
-      }).join('');
-      bindTradeActionHandlers(mobBox);
-    }
+    tbody.querySelectorAll('[data-trd-sl]').forEach((b) => {
+      b.onclick = () => {
+        const t = open.find((x) => x.tradeId === b.dataset.trdSl);
+        if (!t) return;
+        const val = prompt(`Modify Stop-Loss for ${t.instrument} (${t.direction}, Current SL: ${t.currentSL}):`, String(t.currentSL));
+        if (!val) return;
+        const res = tm.modifyStopLoss(t.tradeId, Number(val), getTradeMarkPrice(t));
+        if (!res.ok) alert(`SL Modification Rejected: ${res.reason}`);
+        else showToast({ type: 'SL_TO_COST', title: 'Stop-Loss Modified', body: `${t.instrument} SL updated to ${res.newSL}` });
+        renderAll();
+      };
+    });
+
+    tbody.querySelectorAll('[data-trd-tick]').forEach((b) => {
+      b.onclick = () => {
+        const t = open.find((x) => x.tradeId === b.dataset.trdTick);
+        if (!t) return;
+        const val = prompt(`Evaluate price tick on ${t.instrument} (tests T1→Cost, T2→T1, T3/SL exit):`, String(getTradeMarkPrice(t)));
+        if (!val) return;
+        t.lastMarkedPrice = Number(val);
+        ex.evaluatePriceTick(t.tradeId, Number(val));
+        renderAll();
+      };
+    });
+
+    tbody.querySelectorAll('[data-trd-info]').forEach((b) => {
+      b.onclick = () => showTradeDetailModal(open.find((x) => x.tradeId === b.dataset.trdInfo));
+    });
+
+    tbody.querySelectorAll('[data-trd-exit]').forEach((b) => {
+      b.onclick = async () => {
+        const t = open.find((x) => x.tradeId === b.dataset.trdExit);
+        if (!t) return;
+        if (!confirm(`Confirm full exit of ${t.instrument} (Qty ${t.remainingQuantity})?`)) return;
+        const res = await ex.exitPosition(t.tradeId, getTradeMarkPrice(t), 'MANUAL_EXIT');
+        if (!res.ok) alert(`Exit failed: ${res.reason}`);
+        renderAll();
+      };
+    });
   }
 
   const lBody = document.getElementById('exec-logs-tbody');
@@ -3473,15 +3343,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-<<<<<<< HEAD
-  openModal('Documentation & Workstation Info (v2.7.0)', `
-    <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.7.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
-=======
   openModal('Documentation & Workstation Info (v2.6.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
       <div><strong>Supertrend Pro Auto Trader Workstation v2.6.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -3492,7 +3356,6 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
 document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
   notifMgr.markAllRead();
   renderNotifBadge();
-  syncMobileTradesBadge();
   const items = notifMgr.history.length ? notifMgr.history.slice(0, 30).map((n) => `
     <div style="padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
       <div class="row"><strong>${escapeHtml(n.title)}</strong><span class="num muted" style="font-size:10.5px;">${fmtISTTime(n.timestamp)}</span></div>
@@ -3505,11 +3368,7 @@ document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
 document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
   openModal('Workspaces, Theme & Tools', `
     <div class="more-tile-grid">
-<<<<<<< HEAD
-      <button class="more-tile" data-more-go="scanner"><span>Market Scanner</span><span>⌕</span></button>
-=======
       <button class="more-tile" data-more-go="options"><span>Option Chain &amp; Greeks</span><span>Δ</span></button>
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
       <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
       <button class="more-tile" data-more-go="backtest"><span>SL Backtester (12)</span><span>★</span></button>
@@ -4172,7 +4031,6 @@ document.getElementById('btn-install')?.addEventListener('click', async () => {
 function renderCurrentPage() {
   renderTopbarStatuses();
   renderNotifBadge();
-  syncMobileTradesBadge();
   renderLiveTicker();
   switch (state.activePage) {
     case 'dashboard': renderDashboard(); break;
@@ -4193,7 +4051,6 @@ function renderCurrentPage() {
 function renderAll() {
   renderTopbarStatuses();
   renderNotifBadge();
-  syncMobileTradesBadge();
   renderDashboard();
   if (state.activePage !== 'dashboard') renderCurrentPage();
 }
@@ -4412,25 +4269,6 @@ document.getElementById('btn-sec-save-policy')?.addEventListener('click', () => 
 // Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
 if (securityLock.shouldLockOnBoot()) securityLock.lockNow();
 Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReconcile()]).then(async () => {
-<<<<<<< HEAD
-  // Heal any trade left stuck in REVERSAL_PENDING from an interrupted session + reconcile Paper positions
-  [tradeManager, liveTradeManager, demoEngine.tradeManager].forEach((tmInst) => {
-    let healed = false;
-    tmInst.trades.forEach((t) => {
-      if (t.status === 'REVERSAL_PENDING' && t.remainingQuantity > 0) {
-        t.status = 'OPEN';
-        t.pendingOppositeSignal = null;
-        healed = true;
-      }
-    });
-    if (healed) tmInst.saveLocalSync();
-  });
-  execEngine.paperAdapter.positions.clear();
-  tradeManager.getOpenTrades().forEach((t) => {
-    execEngine.paperAdapter.positions.set(t.instrument, (execEngine.paperAdapter.positions.get(t.instrument) || 0) + t.remainingQuantity);
-  });
-=======
->>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
   syncSettingsInputs();
   renderAll();
   if (state.workerUrl) verifyWorkerHealth(true);
