@@ -488,10 +488,13 @@ export class UnifiedExecutionEngine {
     return { ok: true };
   }
 
-  async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now()) {
+  async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now(), execOpts = {}) {
     this._ensureTodayStats();
+    const isManual = Boolean(execOpts?.isManual);
+    const allowMultiple = Boolean(execOpts?.allowMultiple);
+    const forceReplace = Boolean(execOpts?.forceReplace);
 
-    if (this.automationPaused) {
+    if (!isManual && this.automationPaused) {
       return { ok: false, reason: 'Automation is paused.' };
     }
     if (!signal || !signal.confirmed) {
@@ -504,12 +507,13 @@ export class UnifiedExecutionEngine {
     }
 
     const eventKey = `${signal.id}_${signal.direction}`;
-    if (this.processedEventIds.has(eventKey)) {
+    if (!isManual && this.processedEventIds.has(eventKey)) {
       return { ok: false, reason: `Duplicate signal event blocked (${eventKey}).` };
     }
 
+    // Freshness gate applies to automated entries; manual ticket orders are explicitly verified by the user
     const candleCloseMs = Number.isFinite(signal.timestamp) ? (signal.timestamp + 5 * 60 * 1000) : nowMs;
-    if (this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
+    if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
       return { ok: false, reason: 'Signal is stale and expired before execution.' };
     }
 
@@ -521,33 +525,45 @@ export class UnifiedExecutionEngine {
       (t) => t.instrument === instrument.symbol || t.underlying === instrument.symbol
     );
 
-    if (existing) {
+    if (existing && !allowMultiple) {
       const sameDir = (existing.underlyingDirection || existing.direction) === signal.direction;
-      if (sameDir) {
-        this.processedEventIds.add(eventKey);
+      if (sameDir && !forceReplace) {
+        if (!isManual) this.processedEventIds.add(eventKey);
         return this.tradeManager.handleSignalDuringOpenTrade(existing.tradeId, signal);
       }
 
-      if (!this.autoReversalEnabled) {
+      if (!isManual && !this.autoReversalEnabled) {
         return { ok: false, reason: 'Opposite signal detected but automatic reversal is disabled.' };
       }
-      return this.executeReversalWorkflow(existing, signal, instrument, optionQuote, nowMs);
+      return this.executeReversalWorkflow(existing, signal, instrument, optionQuote, nowMs, { isManual });
     }
 
-    const res = await this._openValidatedPosition(signal, instrument, optionQuote);
-    if (res.ok) this.processedEventIds.add(eventKey);
+    const res = await this._openValidatedPosition(
+      allowMultiple ? { ...signal, allowDuplicateStrike: true } : signal,
+      instrument,
+      optionQuote
+    );
+    if (res.ok && !isManual) this.processedEventIds.add(eventKey);
     return res;
   }
 
-  async executeReversalWorkflow(existingTrade, oppositeSignal, instrument, optionQuote, nowMs = Date.now()) {
+  async executeReversalWorkflow(existingTrade, oppositeSignal, instrument, optionQuote, nowMs = Date.now(), revOpts = {}) {
+    const isManual = Boolean(revOpts?.isManual);
     const revEventId = `REV_${existingTrade.tradeId}_${oppositeSignal.id}`;
-    if (this.processedEventIds.has(revEventId)) {
+    if (!isManual && this.processedEventIds.has(revEventId)) {
       return { ok: false, reason: `Duplicate reversal event blocked (${revEventId}).` };
     }
 
-    const mark = this.tradeManager.handleSignalDuringOpenTrade(existingTrade.tradeId, oppositeSignal);
-    if (!mark.ok || mark.action !== 'REVERSAL_PENDING') {
-      return { ok: false, reason: 'Failed to mark existing trade as REVERSAL_PENDING.' };
+    if (isManual) {
+      existingTrade.status = 'REVERSAL_PENDING';
+      existingTrade.pendingOppositeSignal = oppositeSignal;
+      existingTrade.timestamps.updatedAt = Date.now();
+      this.tradeManager.persist();
+    } else {
+      const mark = this.tradeManager.handleSignalDuringOpenTrade(existingTrade.tradeId, oppositeSignal);
+      if (!mark.ok || mark.action !== 'REVERSAL_PENDING') {
+        return { ok: false, reason: 'Failed to mark existing trade as REVERSAL_PENDING.' };
+      }
     }
     this.blockedInstruments.add(instrument.symbol);
     this._log('INFO', 'REVERSAL_START', `Starting close-first reversal on ${existingTrade.instrument} -> ${oppositeSignal.direction}`, { revEventId });
@@ -555,9 +571,18 @@ export class UnifiedExecutionEngine {
     try {
       await this.cancelAllPendingOrders();
 
-      const exitPriceRef = optionQuote?.exitCurrentPremium ?? oppositeSignal.entry;
-      const exitRes = await this.exitPosition(existingTrade.tradeId, exitPriceRef, 'OPPOSITE_SIGNAL_REVERSAL');
+      // CRITICAL FIX: For Option positions, exit at Option premium (NOT Spot index price!)
+      const isOptionTrade = Boolean(existingTrade.underlying && existingTrade.instrument !== existingTrade.underlying);
+      const exitPriceRef = optionQuote?.exitCurrentPremium
+        ?? (isOptionTrade ? (existingTrade.lastMarkedPrice ?? existingTrade.originalEntry) : oppositeSignal.entry);
+
+      const exitRes = await this.exitPosition(existingTrade.tradeId, exitPriceRef, isManual ? 'MANUAL_REPLACE_EXIT' : 'OPPOSITE_SIGNAL_REVERSAL');
       if (!exitRes.ok) {
+        if (existingTrade.status === 'REVERSAL_PENDING') {
+          existingTrade.status = 'OPEN';
+          existingTrade.pendingOppositeSignal = null;
+          this.tradeManager.persist();
+        }
         this._log('ERROR', 'REVERSAL_ABORTED', `Reversal aborted: old position NOT fully closed (${exitRes.reason}).`);
         return { ok: false, stage: 'EXIT_FAILED', reason: `Reversal aborted: ${exitRes.reason}` };
       }
@@ -570,7 +595,7 @@ export class UnifiedExecutionEngine {
       }
 
       const oppCloseMs = Number.isFinite(oppositeSignal.timestamp) ? (oppositeSignal.timestamp + 5 * 60 * 1000) : nowMs;
-      if (this.signalMaxAgeMs > 0 && (nowMs - oppCloseMs) > this.signalMaxAgeMs) {
+      if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - oppCloseMs) > this.signalMaxAgeMs) {
         this._log('WARN', 'REVERSAL_STALE', 'Opposite signal became stale after exit. Reversal cancelled.');
         return { ok: false, stage: 'STALE_SIGNAL', reason: 'Opposite signal became stale before new entry.' };
       }
@@ -590,6 +615,11 @@ export class UnifiedExecutionEngine {
       this._emitNotification('REVERSAL', `Reversal Complete: ${entryRes.trade.instrument}`, `Closed ${existingTrade.instrument} and opened ${entryRes.trade.direction} x${entryRes.trade.executedQuantity}`, revEventId);
       return { ok: true, action: 'REVERSED', closedTrade: existingTrade, newTrade: entryRes.trade };
     } catch (err) {
+      if (existingTrade.status === 'REVERSAL_PENDING' && existingTrade.remainingQuantity > 0) {
+        existingTrade.status = 'OPEN';
+        existingTrade.pendingOppositeSignal = null;
+        this.tradeManager.persist();
+      }
       this._log('ERROR', 'REVERSAL_EXCEPTION', `Reversal halted due to broker/system error: ${err.message}`);
       return { ok: false, stage: 'BROKER_ERROR', reason: err.message };
     } finally {

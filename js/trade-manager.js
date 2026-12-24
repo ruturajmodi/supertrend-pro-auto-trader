@@ -92,9 +92,11 @@ export class CentralTradeManager {
       return { ok: false, reason: 'Quantity must be positive.' };
     }
 
-    const existing = this.getActiveTradeForInstrument(signal.instrument);
-    if (existing) {
-      return this.handleSignalDuringOpenTrade(existing.tradeId, signal);
+    if (!signal.allowDuplicateStrike) {
+      const existing = this.getActiveTradeForInstrument(signal.instrument);
+      if (existing) {
+        return this.handleSignalDuringOpenTrade(existing.tradeId, signal);
+      }
     }
 
     const check = validateTradeLevels(signal.direction, signal.entry, signal.sl, signal.t1, signal.t2, signal.t3);
@@ -303,11 +305,44 @@ export class CentralTradeManager {
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'No active trade found.' };
     if (!newSignal || !newSignal.confirmed) return { ok: false, reason: 'Signal must be confirmed.' };
 
-    if (newSignal.direction === trade.direction) {
+    // CRITICAL: For Index Option positions (e.g. LONG PE when underlying Spot is SHORT),
+    // compare against underlyingDirection so PE->PE is same-direction and PE->CE is opposite reversal!
+    const effectiveDir = trade.underlyingDirection || trade.direction;
+
+    if (newSignal.direction === effectiveDir) {
       const check = validateTradeLevels(newSignal.direction, newSignal.entry, newSignal.sl, newSignal.t1, newSignal.t2, newSignal.t3);
       if (!check.ok) {
         this._log('UPDATE_REJECTED', trade.tradeId, `Rejected same-direction update: ${check.reason}`);
         return { ok: false, action: 'REJECTED', reason: check.reason };
+      }
+
+      // If this is a Spot-tracked Option position and newSignal is in Spot points, update spotTracking safely
+      // WITHOUT overwriting Option-premium SL/Targets with Spot index prices!
+      if (trade.spotTracking && trade.underlying && newSignal.instrument === trade.underlying) {
+        const st = trade.spotTracking;
+        const isSpotLong = effectiveDir === 'LONG';
+        let minSpotSL = st.currentSpotSL;
+        if (trade.achievedMilestones.t1) {
+          minSpotSL = isSpotLong ? Math.max(minSpotSL, st.spotEntry) : Math.min(minSpotSL, st.spotEntry);
+        }
+        if (trade.achievedMilestones.t2) {
+          minSpotSL = isSpotLong ? Math.max(minSpotSL, st.spotTargets.t1) : Math.min(minSpotSL, st.spotTargets.t1);
+        }
+        st.currentSpotSL = isSpotLong ? Math.max(minSpotSL, newSignal.sl) : Math.min(minSpotSL, newSignal.sl);
+        const nextSpotTargets = {
+          t1: trade.achievedMilestones.t1 ? st.spotTargets.t1 : newSignal.t1,
+          t2: trade.achievedMilestones.t2 ? st.spotTargets.t2 : newSignal.t2,
+          t3: newSignal.t3
+        };
+        const spotOrderOk = isSpotLong
+          ? (nextSpotTargets.t1 < nextSpotTargets.t2 && nextSpotTargets.t2 < nextSpotTargets.t3)
+          : (nextSpotTargets.t1 > nextSpotTargets.t2 && nextSpotTargets.t2 > nextSpotTargets.t3);
+        if (spotOrderOk) st.spotTargets = nextSpotTargets;
+        trade.latestSignalId = newSignal.id;
+        trade.timestamps.updatedAt = Date.now();
+        this._log('PLAN_UPDATED', trade.tradeId, `Same-direction spot signal ${newSignal.id} tightened Spot SL -> ${st.currentSpotSL}.`, { trade });
+        this.persist();
+        return { ok: true, action: 'UPDATED_SAME_DIRECTION', trade };
       }
 
       const isLong = trade.direction === 'LONG';
@@ -348,7 +383,7 @@ export class CentralTradeManager {
     trade.status = 'REVERSAL_PENDING';
     trade.pendingOppositeSignal = newSignal;
     trade.timestamps.updatedAt = Date.now();
-    this._log('REVERSAL_PENDING', trade.tradeId, `Opposite signal ${newSignal.id} (${newSignal.direction}) detected. Must close existing ${trade.direction} first.`, { trade });
+    this._log('REVERSAL_PENDING', trade.tradeId, `Opposite signal ${newSignal.id} (${newSignal.direction}) detected. Must close existing ${effectiveDir} first.`, { trade });
     this.persist();
     return { ok: true, action: 'REVERSAL_PENDING', trade, requiresCloseFirst: true };
   }
