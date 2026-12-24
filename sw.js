@@ -1,6 +1,6 @@
-const CACHE_NAME = 'st-pro-workstation-v2.8.0';
+const CACHE_NAME = 'st-pro-workstation-v2.8.1';
 const ASSETS = [
-  './', './index.html', './manifest.json', './assets/icon.svg',
+  './', './index.html', './manifest.json', './assets/favicon-32.png', './assets/icon-192.png', './assets/icon-512.png', './assets/icon-maskable-512.png', './assets/apple-touch-icon.png',
   './css/tokens.css', './css/workstation.css',
   './js/app.js', './js/market-data.js', './js/strategy-supertrend.js',
   './js/clean-levels.js', './js/trade-manager.js', './js/quantity-risk.js',
@@ -66,8 +66,8 @@ self.addEventListener('push', (event) => {
 
     await self.registration.showNotification(payload.title || 'Supertrend Pro', {
       body: payload.body || '',
-      icon: './assets/icon.svg',
-      badge: './assets/icon.svg',
+      icon: './assets/icon-192.png',
+      badge: './assets/icon-192.png',
       vibrate: [120, 50, 120, 50, 180],
       renotify: true,
       tag: payload.eventId || 'st-pro-bg-push',

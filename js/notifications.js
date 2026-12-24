@@ -139,8 +139,8 @@ export class NotificationManager {
           await reg.showNotification(title, {
             body,
             tag: dedupKey,
-            icon: './assets/icon.svg',
-            badge: './assets/icon.svg',
+            icon: './assets/icon-192.png',
+            badge: './assets/icon-192.png',
             vibrate: [90, 40, 120],
             renotify: true,
             data
@@ -152,7 +152,7 @@ export class NotificationManager {
 
     // Desktop fallback
     try {
-      new Notification(title, { body, tag: dedupKey, icon: './assets/icon.svg' });
+      new Notification(title, { body, tag: dedupKey, icon: './assets/icon-192.png' });
       return true;
     } catch (_) {
       return false;
