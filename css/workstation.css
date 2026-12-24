@@ -1284,6 +1284,7 @@ tbody tr:last-child td { border-bottom: none; }
   .data-clear-grid { grid-template-columns: minmax(0, 1fr); }
   .oc-table th, .oc-table td { padding: 5px 4px; font-size: 11px; }
 }
+<<<<<<< HEAD
 
 
 /* ========== v2.7.0 Real Broker-Like Mobile UI & Universal Smooth Scrollability ========== */
@@ -1502,3 +1503,5 @@ tbody tr:last-child td { border-bottom: none; }
     -webkit-overflow-scrolling: touch;
   }
 }
+=======
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde

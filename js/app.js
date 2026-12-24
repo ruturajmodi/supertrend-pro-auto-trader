@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 // js/app.js — Institutional Workstation Controller (v2.7.0)
+=======
+// js/app.js — Institutional Workstation Controller (v2.6.0)
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -2092,7 +2096,11 @@ async function executeSignalPrompt(sig) {
     }
   }
 
+<<<<<<< HEAD
   const res = await ex.processConfirmedSignal(sig, inst, null, Date.now(), { isManual: true, forceReplace: true });
+=======
+  const res = await ex.processConfirmedSignal(sig, inst, null, isDemoActive() ? sig.timestamp : Date.now());
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
   if (res.ok) {
     if (res.trade) { res.trade.lastMarkedPrice = res.trade.originalEntry; activeTM().persist(); ex.saveConfig(); }
     showToast({ type: 'ENTRY', title: `Executed (${ex.executionMode})`, body: `${sig.instrument} ${res.action}` });
@@ -2146,6 +2154,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
         <div><label class="field-lbl">Spot T3 (Full Exit)</label><input id="tk-spot-t3" type="number" step="0.05" class="inp num" value="${defSpotT3}" /></div>
       </div>
 
+<<<<<<< HEAD
       ${(() => {
         const curOpen = activeTM().getOpenTrades().find((t) => t.instrument === inst.symbol || t.underlying === inst.symbol);
         if (!curOpen) return '';
@@ -2159,6 +2168,8 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
           </div>`;
       })()}
 
+=======
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <div id="tk-greeks-preview" class="panel" style="background:var(--accent-soft);border-color:var(--accent-border);font-size:11.5px;"></div>
     `,
     `
@@ -2227,6 +2238,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
       t3: proj.spotTracking.spotTargets.t3,
       refStrike: leg.strike
     };
+<<<<<<< HEAD
     const conflictAction = document.getElementById('tk-conflict-action')?.value || 'REPLACE';
     const execOpts = {
       isManual: true,
@@ -2234,6 +2246,9 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
       allowMultiple: conflictAction === 'ADD'
     };
     const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, Date.now(), execOpts);
+=======
+    const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, isDemoActive() ? orderSignal.timestamp : Date.now());
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
     if (res.ok) {
       if (res.trade) {
         res.trade.underlyingEntryRef = proj.spotTracking.spotEntry;
@@ -3458,9 +3473,15 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
+<<<<<<< HEAD
   openModal('Documentation & Workstation Info (v2.7.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
       <div><strong>Supertrend Pro Auto Trader Workstation v2.7.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+=======
+  openModal('Documentation & Workstation Info (v2.6.0)', `
+    <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.6.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -3484,7 +3505,11 @@ document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
 document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
   openModal('Workspaces, Theme & Tools', `
     <div class="more-tile-grid">
+<<<<<<< HEAD
       <button class="more-tile" data-more-go="scanner"><span>Market Scanner</span><span>⌕</span></button>
+=======
+      <button class="more-tile" data-more-go="options"><span>Option Chain &amp; Greeks</span><span>Δ</span></button>
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
       <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
       <button class="more-tile" data-more-go="backtest"><span>SL Backtester (12)</span><span>★</span></button>
@@ -4387,6 +4412,7 @@ document.getElementById('btn-sec-save-policy')?.addEventListener('click', () => 
 // Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
 if (securityLock.shouldLockOnBoot()) securityLock.lockNow();
 Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReconcile()]).then(async () => {
+<<<<<<< HEAD
   // Heal any trade left stuck in REVERSAL_PENDING from an interrupted session + reconcile Paper positions
   [tradeManager, liveTradeManager, demoEngine.tradeManager].forEach((tmInst) => {
     let healed = false;
@@ -4403,6 +4429,8 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   tradeManager.getOpenTrades().forEach((t) => {
     execEngine.paperAdapter.positions.set(t.instrument, (execEngine.paperAdapter.positions.get(t.instrument) || 0) + t.remainingQuantity);
   });
+=======
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
   syncSettingsInputs();
   renderAll();
   if (state.workerUrl) verifyWorkerHealth(true);

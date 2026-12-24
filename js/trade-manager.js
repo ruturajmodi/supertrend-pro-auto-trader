@@ -305,11 +305,15 @@ export class CentralTradeManager {
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'No active trade found.' };
     if (!newSignal || !newSignal.confirmed) return { ok: false, reason: 'Signal must be confirmed.' };
 
+<<<<<<< HEAD
     // CRITICAL: For Index Option positions (e.g. LONG PE when underlying Spot is SHORT),
     // compare against underlyingDirection so PE->PE is same-direction and PE->CE is opposite reversal!
     const effectiveDir = trade.underlyingDirection || trade.direction;
 
     if (newSignal.direction === effectiveDir) {
+=======
+    if (newSignal.direction === trade.direction) {
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
       const check = validateTradeLevels(newSignal.direction, newSignal.entry, newSignal.sl, newSignal.t1, newSignal.t2, newSignal.t3);
       if (!check.ok) {
         this._log('UPDATE_REJECTED', trade.tradeId, `Rejected same-direction update: ${check.reason}`);
@@ -383,7 +387,11 @@ export class CentralTradeManager {
     trade.status = 'REVERSAL_PENDING';
     trade.pendingOppositeSignal = newSignal;
     trade.timestamps.updatedAt = Date.now();
+<<<<<<< HEAD
     this._log('REVERSAL_PENDING', trade.tradeId, `Opposite signal ${newSignal.id} (${newSignal.direction}) detected. Must close existing ${effectiveDir} first.`, { trade });
+=======
+    this._log('REVERSAL_PENDING', trade.tradeId, `Opposite signal ${newSignal.id} (${newSignal.direction}) detected. Must close existing ${trade.direction} first.`, { trade });
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
     this.persist();
     return { ok: true, action: 'REVERSAL_PENDING', trade, requiresCloseFirst: true };
   }

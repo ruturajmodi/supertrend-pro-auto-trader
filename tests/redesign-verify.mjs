@@ -159,6 +159,7 @@ const dualClose = tmDual.updateSpotAndOptionPrice(dualOpen.trade.tradeId, 25799,
 assert.equal(dualClose.action, 'CLOSED');
 assert.equal(dualClose.trade.exitPrice, proj.premium + 3, 'Must exit Option Strike at real live Option LTP');
 
+<<<<<<< HEAD
 // 13. Verify PE -> CE Option Reversal (previously failed due to LONG PE vs SHORT Spot direction mismatch!)
 const tmRevOpt = new CentralTradeManager({ modeTag: 'PAPER' });
 const exRevOpt = new UnifiedExecutionEngine(tmRevOpt, { riskCfg: { quantityMode: 'FIXED', globalFixedLots: 1 } });
@@ -186,6 +187,9 @@ assert.equal(tmRevOpt.getOpenTrades().length, 2, 'Manual allowMultiple must open
 
 console.log('ALL v2.7.0 REDESIGN TESTS PASSED');
 
+=======
+console.log('ALL v2.6.0 REDESIGN TESTS PASSED');
+>>>>>>> 3b6210e7e0bac20bef716ba7a28d3bd31d770dde
 
 
 
