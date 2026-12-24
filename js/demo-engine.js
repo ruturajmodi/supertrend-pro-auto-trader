@@ -104,11 +104,12 @@ export class DemoTradingEngine {
   constructor(options = {}) {
     this.onNotify = typeof options.onNotify === 'function' ? options.onNotify : null;
     this.tradeManager = new CentralTradeManager({
-      storageKey: 'st_pro_demo_trades_v2',
+      modeTag: 'DEMO',
+      storageKey: 'st_pro_demo_trades_v3',
       disableWorkerSync: true
     });
     this.execEngine = new UnifiedExecutionEngine(this.tradeManager, {
-      storageKey: 'st_pro_demo_exec_v2',
+      storageKey: 'st_pro_demo_exec_v3',
       defaultMode: 'DEMO',
       signalMaxAgeMs: 0,
       onNotify: (p) => { if (this.onNotify) this.onNotify({ ...p, localOnly: true }); }

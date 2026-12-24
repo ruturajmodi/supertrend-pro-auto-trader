@@ -151,10 +151,24 @@ export function resolveExecutionContract(signal, instrument, optionQuote = null)
     const optType = signal.direction === 'LONG' ? 'CE' : 'PE';
     const optSL = Number.isFinite(optionQuote.sl) ? optionQuote.sl : Number((optionQuote.premium * 0.85).toFixed(2));
     const risk = Math.max(1, Number((optionQuote.premium - optSL).toFixed(2)));
+    const t1Opt = Number.isFinite(optionQuote.t1) ? optionQuote.t1 : Number((optionQuote.premium + risk * 1.0).toFixed(2));
+    const t2Opt = Number.isFinite(optionQuote.t2) ? optionQuote.t2 : Number((optionQuote.premium + risk * 2.0).toFixed(2));
+    const t3Opt = Number.isFinite(optionQuote.t3) ? optionQuote.t3 : Number((optionQuote.premium + risk * 3.0).toFixed(2));
+    const spotTracking = optionQuote.spotTracking || (
+      Number.isFinite(signal.entry) && Number.isFinite(signal.sl) && Number.isFinite(signal.t1)
+        ? {
+            spotEntry: signal.entry,
+            initialSpotSL: signal.sl,
+            currentSpotSL: signal.sl,
+            spotTargets: { t1: signal.t1, t2: signal.t2, t3: signal.t3 }
+          }
+        : null
+    );
     return {
       ok: true,
       execInstrument: {
         symbol: optionQuote.contractSymbol || `${instrument.symbol}_${signal.refStrike}${optType}`,
+        symbolToken: optionQuote.symbolToken || null,
         underlying: instrument.symbol,
         category: 'INDEX_OPT',
         exchange: instrument.exchange === 'BSE' ? 'BFO' : 'NFO',
@@ -167,9 +181,11 @@ export function resolveExecutionContract(signal, instrument, optionQuote = null)
       execSide: 'BUY',
       entryPrice: optionQuote.premium,
       slPrice: optSL,
-      t1: Number((optionQuote.premium + risk * 1.0).toFixed(2)),
-      t2: Number((optionQuote.premium + risk * 2.0).toFixed(2)),
-      t3: Number((optionQuote.premium + risk * 3.0).toFixed(2))
+      t1: t1Opt,
+      t2: t2Opt,
+      t3: t3Opt,
+      greeks: optionQuote.greeks || null,
+      spotTracking
     };
   }
 
@@ -349,6 +365,37 @@ export class UnifiedExecutionEngine {
     return res;
   }
 
+
+  /**
+   * Evaluate live Index Spot + live Option Strike LTP for dual Spot-SL/TP option trades.
+   */
+  evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp) {
+    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp);
+    if (!res.ok) return res;
+    if (res.actions?.includes('T1_REACHED_SL_TO_COST')) {
+      this._emitNotification('T1', `Spot T1 Hit: ${res.trade.instrument}`, `Spot SL trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1_${tradeId}`);
+    }
+    if (res.actions?.includes('T2_REACHED_SL_TO_T1')) {
+      this._emitNotification('T2', `Spot T2 Hit: ${res.trade.instrument}`, `Spot SL trailed to T1 (${res.trade.spotTracking?.currentSpotSL})`, `T2_${tradeId}`);
+    }
+    if (res.action === 'CLOSED' && res.trade) {
+      const t = res.trade;
+      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg);
+      t.charges = charges;
+      t.netPnL = Number((t.realizedPnL - charges).toFixed(2));
+      this._ensureTodayStats();
+      this.dailyStats.realizedPnL = Number((this.dailyStats.realizedPnL + t.netPnL).toFixed(2));
+      this.dailyStats.totalCharges = Number((this.dailyStats.totalCharges + charges).toFixed(2));
+      if (t.netPnL >= 0) this.dailyStats.wins++; else this.dailyStats.losses++;
+      this.tradeManager.persist();
+      this.saveConfig();
+
+      const evtType = String(res.reason || '').includes('T3') ? 'T3' : 'SL_HIT';
+      this._emitNotification(evtType, `${res.reason}: ${t.instrument}`, `Exited Option @ ${t.exitPrice} | Net P&L: ₹${t.netPnL}`, `CLOSE_${tradeId}`);
+    }
+    return res;
+  }
+
   async exitPosition(tradeId, marketPrice, reason = 'EMERGENCY_EXIT') {
     const trade = this.tradeManager.trades.find((t) => t.tradeId === tradeId);
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Trade not active' };
@@ -441,10 +488,13 @@ export class UnifiedExecutionEngine {
     return { ok: true };
   }
 
-  async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now()) {
+  async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now(), execOpts = {}) {
     this._ensureTodayStats();
+    const isManual = Boolean(execOpts?.isManual);
+    const allowMultiple = Boolean(execOpts?.allowMultiple);
+    const forceReplace = Boolean(execOpts?.forceReplace);
 
-    if (this.automationPaused) {
+    if (!isManual && this.automationPaused) {
       return { ok: false, reason: 'Automation is paused.' };
     }
     if (!signal || !signal.confirmed) {
@@ -457,12 +507,13 @@ export class UnifiedExecutionEngine {
     }
 
     const eventKey = `${signal.id}_${signal.direction}`;
-    if (this.processedEventIds.has(eventKey)) {
+    if (!isManual && this.processedEventIds.has(eventKey)) {
       return { ok: false, reason: `Duplicate signal event blocked (${eventKey}).` };
     }
 
+    // Freshness gate applies to automated entries; manual ticket orders are explicitly verified by the user
     const candleCloseMs = Number.isFinite(signal.timestamp) ? (signal.timestamp + 5 * 60 * 1000) : nowMs;
-    if (this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
+    if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
       return { ok: false, reason: 'Signal is stale and expired before execution.' };
     }
 
@@ -474,33 +525,45 @@ export class UnifiedExecutionEngine {
       (t) => t.instrument === instrument.symbol || t.underlying === instrument.symbol
     );
 
-    if (existing) {
+    if (existing && !allowMultiple) {
       const sameDir = (existing.underlyingDirection || existing.direction) === signal.direction;
-      if (sameDir) {
-        this.processedEventIds.add(eventKey);
+      if (sameDir && !forceReplace) {
+        if (!isManual) this.processedEventIds.add(eventKey);
         return this.tradeManager.handleSignalDuringOpenTrade(existing.tradeId, signal);
       }
 
-      if (!this.autoReversalEnabled) {
+      if (!isManual && !this.autoReversalEnabled) {
         return { ok: false, reason: 'Opposite signal detected but automatic reversal is disabled.' };
       }
-      return this.executeReversalWorkflow(existing, signal, instrument, optionQuote, nowMs);
+      return this.executeReversalWorkflow(existing, signal, instrument, optionQuote, nowMs, { isManual });
     }
 
-    const res = await this._openValidatedPosition(signal, instrument, optionQuote);
-    if (res.ok) this.processedEventIds.add(eventKey);
+    const res = await this._openValidatedPosition(
+      allowMultiple ? { ...signal, allowDuplicateStrike: true } : signal,
+      instrument,
+      optionQuote
+    );
+    if (res.ok && !isManual) this.processedEventIds.add(eventKey);
     return res;
   }
 
-  async executeReversalWorkflow(existingTrade, oppositeSignal, instrument, optionQuote, nowMs = Date.now()) {
+  async executeReversalWorkflow(existingTrade, oppositeSignal, instrument, optionQuote, nowMs = Date.now(), revOpts = {}) {
+    const isManual = Boolean(revOpts?.isManual);
     const revEventId = `REV_${existingTrade.tradeId}_${oppositeSignal.id}`;
-    if (this.processedEventIds.has(revEventId)) {
+    if (!isManual && this.processedEventIds.has(revEventId)) {
       return { ok: false, reason: `Duplicate reversal event blocked (${revEventId}).` };
     }
 
-    const mark = this.tradeManager.handleSignalDuringOpenTrade(existingTrade.tradeId, oppositeSignal);
-    if (!mark.ok || mark.action !== 'REVERSAL_PENDING') {
-      return { ok: false, reason: 'Failed to mark existing trade as REVERSAL_PENDING.' };
+    if (isManual) {
+      existingTrade.status = 'REVERSAL_PENDING';
+      existingTrade.pendingOppositeSignal = oppositeSignal;
+      existingTrade.timestamps.updatedAt = Date.now();
+      this.tradeManager.persist();
+    } else {
+      const mark = this.tradeManager.handleSignalDuringOpenTrade(existingTrade.tradeId, oppositeSignal);
+      if (!mark.ok || mark.action !== 'REVERSAL_PENDING') {
+        return { ok: false, reason: 'Failed to mark existing trade as REVERSAL_PENDING.' };
+      }
     }
     this.blockedInstruments.add(instrument.symbol);
     this._log('INFO', 'REVERSAL_START', `Starting close-first reversal on ${existingTrade.instrument} -> ${oppositeSignal.direction}`, { revEventId });
@@ -508,9 +571,18 @@ export class UnifiedExecutionEngine {
     try {
       await this.cancelAllPendingOrders();
 
-      const exitPriceRef = optionQuote?.exitCurrentPremium ?? oppositeSignal.entry;
-      const exitRes = await this.exitPosition(existingTrade.tradeId, exitPriceRef, 'OPPOSITE_SIGNAL_REVERSAL');
+      // CRITICAL FIX: For Option positions, exit at Option premium (NOT Spot index price!)
+      const isOptionTrade = Boolean(existingTrade.underlying && existingTrade.instrument !== existingTrade.underlying);
+      const exitPriceRef = optionQuote?.exitCurrentPremium
+        ?? (isOptionTrade ? (existingTrade.lastMarkedPrice ?? existingTrade.originalEntry) : oppositeSignal.entry);
+
+      const exitRes = await this.exitPosition(existingTrade.tradeId, exitPriceRef, isManual ? 'MANUAL_REPLACE_EXIT' : 'OPPOSITE_SIGNAL_REVERSAL');
       if (!exitRes.ok) {
+        if (existingTrade.status === 'REVERSAL_PENDING') {
+          existingTrade.status = 'OPEN';
+          existingTrade.pendingOppositeSignal = null;
+          this.tradeManager.persist();
+        }
         this._log('ERROR', 'REVERSAL_ABORTED', `Reversal aborted: old position NOT fully closed (${exitRes.reason}).`);
         return { ok: false, stage: 'EXIT_FAILED', reason: `Reversal aborted: ${exitRes.reason}` };
       }
@@ -523,7 +595,7 @@ export class UnifiedExecutionEngine {
       }
 
       const oppCloseMs = Number.isFinite(oppositeSignal.timestamp) ? (oppositeSignal.timestamp + 5 * 60 * 1000) : nowMs;
-      if (this.signalMaxAgeMs > 0 && (nowMs - oppCloseMs) > this.signalMaxAgeMs) {
+      if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - oppCloseMs) > this.signalMaxAgeMs) {
         this._log('WARN', 'REVERSAL_STALE', 'Opposite signal became stale after exit. Reversal cancelled.');
         return { ok: false, stage: 'STALE_SIGNAL', reason: 'Opposite signal became stale before new entry.' };
       }
@@ -543,6 +615,11 @@ export class UnifiedExecutionEngine {
       this._emitNotification('REVERSAL', `Reversal Complete: ${entryRes.trade.instrument}`, `Closed ${existingTrade.instrument} and opened ${entryRes.trade.direction} x${entryRes.trade.executedQuantity}`, revEventId);
       return { ok: true, action: 'REVERSED', closedTrade: existingTrade, newTrade: entryRes.trade };
     } catch (err) {
+      if (existingTrade.status === 'REVERSAL_PENDING' && existingTrade.remainingQuantity > 0) {
+        existingTrade.status = 'OPEN';
+        existingTrade.pendingOppositeSignal = null;
+        this.tradeManager.persist();
+      }
       this._log('ERROR', 'REVERSAL_EXCEPTION', `Reversal halted due to broker/system error: ${err.message}`);
       return { ok: false, stage: 'BROKER_ERROR', reason: err.message };
     } finally {
@@ -605,7 +682,9 @@ export class UnifiedExecutionEngine {
       sl: contract.slPrice,
       t1: contract.t1,
       t2: contract.t2,
-      t3: contract.t3
+      t3: contract.t3,
+      greeks: contract.greeks || null,
+      spotTracking: contract.spotTracking || null
     };
 
     const opened = this.tradeManager.openTradeFromSignal(execSignal, ord.filledQty, ord.orderId);
@@ -616,10 +695,17 @@ export class UnifiedExecutionEngine {
     opened.trade.underlyingDirection = signal.direction;
     opened.trade.quantityMode = qtyRes.mode;
     opened.trade.lots = qtyRes.lots;
+    if (contract.execInstrument.symbolToken) opened.trade.symbolToken = contract.execInstrument.symbolToken;
+    if (contract.execInstrument.strike) opened.trade.strike = contract.execInstrument.strike;
+    if (contract.execInstrument.expiry) opened.trade.expiry = contract.execInstrument.expiry;
+    if (contract.execInstrument.optionType) opened.trade.optionType = contract.execInstrument.optionType;
+    if (contract.greeks) opened.trade.greeks = contract.greeks;
+    if (contract.spotTracking) opened.trade.spotTracking = contract.spotTracking;
     if (meta.previousTradeId) opened.trade.reversedFromTradeId = meta.previousTradeId;
 
     this.dailyStats.tradesToday++;
     this.tradeManager.persist();
+    this.saveConfig();
     this._log('INFO', 'ORDER_FILLED', `[${this.executionMode}] Filled ${ord.side} ${ord.symbol} x${ord.filledQty} @ ${ord.fillPrice}`);
     this._emitNotification('ENTRY', `Entry Filled [${this.executionMode}]: ${ord.symbol}`, `${ord.side} x${ord.filledQty} @ ${ord.fillPrice} | SL ${contract.slPrice}`, `ENTRY_${ord.orderId}`);
     return { ok: true, action: 'EXECUTED', trade: opened.trade, order: ord };
@@ -628,11 +714,15 @@ export class UnifiedExecutionEngine {
   saveConfig() {
     try {
       if (typeof localStorage !== 'undefined') {
+        const savedOrders = Array.from(this.paperAdapter.orders.values()).slice(-150);
+        const savedPositions = Array.from(this.paperAdapter.positions.entries());
         localStorage.setItem(this.storageKey, JSON.stringify({
           riskCfg: this.riskCfg,
           autoReversalEnabled: this.autoReversalEnabled,
           dailyStats: this.dailyStats,
-          executionLogs: this.executionLogs.slice(0, 120)
+          executionLogs: this.executionLogs.slice(0, 150),
+          paperOrders: savedOrders,
+          paperPositions: savedPositions
         }));
       }
     } catch (_) {}
@@ -648,11 +738,29 @@ export class UnifiedExecutionEngine {
           if (typeof p.autoReversalEnabled === 'boolean') this.autoReversalEnabled = p.autoReversalEnabled;
           if (p.dailyStats) this.dailyStats = p.dailyStats;
           if (Array.isArray(p.executionLogs)) this.executionLogs = p.executionLogs;
+          if (Array.isArray(p.paperOrders)) {
+            this.paperAdapter.orders.clear();
+            p.paperOrders.forEach((o) => { if (o?.orderId) this.paperAdapter.orders.set(o.orderId, o); });
+          }
+          if (Array.isArray(p.paperPositions)) {
+            this.paperAdapter.positions = new Map(p.paperPositions);
+          }
         }
       }
     } catch (_) {}
     // Enforce safety invariant: NEVER auto-reactivate LIVE mode on restart
     this.executionMode = this.isDemoIsolated ? 'DEMO' : 'PAPER';
     this.paperAdapter.riskCfg = this.riskCfg;
+  }
+
+  async clearModeData({ clearWorkerD1 = false } = {}) {
+    await this.tradeManager.clearAllData({ clearWorkerD1 });
+    this.paperAdapter.orders.clear();
+    this.paperAdapter.positions.clear();
+    this.processedEventIds.clear();
+    this.executionLogs = [];
+    this.dailyStats = this._freshDailyStats();
+    this.saveConfig();
+    return { ok: true, mode: this.tradeManager.modeTag };
   }
 }

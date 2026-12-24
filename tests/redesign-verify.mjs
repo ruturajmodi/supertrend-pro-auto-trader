@@ -9,6 +9,7 @@ import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
 import { runMultiModelBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
+import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks } from '../js/option-chain-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -125,7 +126,67 @@ assert.ok(btReport.ranked[0].metrics.netINR >= btReport.ranked[btReport.ranked.l
 const btCsv = buildBacktestCSV(btReport.ranked[0]);
 assert.ok(btCsv.startsWith('\uFEFF') && btCsv.includes('SL Strategy'));
 
-console.log('ALL v2.5.0 REDESIGN TESTS PASSED');
+// 11. Verify Option Chain Greeks, Greeks-Based Strike Selection, and Spot-SL/TP Option Projection
+const bsCE = calcBlackScholesGreeks({ spot: 25800, strike: 25800, dteDays: 4, ivPct: 14, optionType: 'CE' });
+assert.ok(bsCE.delta > 0.45 && bsCE.delta < 0.60, 'ATM Call Delta must be ~0.50');
+assert.ok(bsCE.theta < 0, 'Option Theta must be negative');
+
+const estChain = buildEstimatedOptionChain({ symbol: 'NIFTY', spot: 25800, strikeStep: 50, expiry: '29DEC2026', vix: 14.5 });
+assert.equal(estChain.rows.length, 17, 'Option chain must contain 17 strikes (ATM ± 8)');
+const picked = selectStrikeByGreeks(estChain, 'LONG', { targetDelta: 0.55 });
+assert.equal(picked.ok, true);
+assert.equal(picked.optionType, 'CE');
+
+const proj = projectOptionLevelsFromSpot({
+  spotEntry: 25800, spotSL: 25740, spotT1: 25860, spotT2: 25920, spotT3: 25980,
+  optionLeg: picked.leg, lotSize: 65
+});
+assert.ok(proj.sl < proj.premium && proj.t1 > proj.premium && proj.t2 > proj.t1 && proj.t3 > proj.t2, 'Projected Option SL/T1/T2/T3 must be monotonic');
+
+// 12. Verify Dual Spot-SL/TP Trailing closes Option Strike at live Option LTP!
+const tmDual = new CentralTradeManager({ modeTag: 'PAPER' });
+const dualOpen = tmDual.openTradeFromSignal({
+  id: 'DUAL_1', strategyId: 'SUPERTREND_PRO_V2', instrument: proj.contractSymbol, direction: 'LONG',
+  confirmed: true, entry: proj.premium, sl: proj.sl, t1: proj.t1, t2: proj.t2, t3: proj.t3,
+  spotTracking: proj.spotTracking, greeks: proj.greeks
+}, 65);
+assert.equal(dualOpen.ok, true);
+dualOpen.trade.underlying = 'NIFTY';
+dualOpen.trade.underlyingDirection = 'LONG';
+tmDual.updateSpotAndOptionPrice(dualOpen.trade.tradeId, 25865, proj.t1);
+assert.equal(dualOpen.trade.spotTracking.currentSpotSL, 25800, 'Spot T1 must trail Spot SL to Spot Entry');
+const dualClose = tmDual.updateSpotAndOptionPrice(dualOpen.trade.tradeId, 25799, proj.premium + 3);
+assert.equal(dualClose.action, 'CLOSED');
+assert.equal(dualClose.trade.exitPrice, proj.premium + 3, 'Must exit Option Strike at real live Option LTP');
+
+// 13. Verify PE -> CE Option Reversal (previously failed due to LONG PE vs SHORT Spot direction mismatch!)
+const tmRevOpt = new CentralTradeManager({ modeTag: 'PAPER' });
+const exRevOpt = new UnifiedExecutionEngine(tmRevOpt, { riskCfg: { quantityMode: 'FIXED', globalFixedLots: 1 } });
+const tNow = Date.now();
+const nifIdx = { symbol: 'NIFTY', category: 'INDEX', exchange: 'NSE', lotSize: 65 };
+// Step A: Open SHORT Spot -> BUY PE @ ₹160
+const sigShortPE = { id: 'R_PE_1', strategyId: 'SUPERTREND_PRO_V2', instrument: 'NIFTY', direction: 'SHORT', confirmed: true, timestamp: tNow, entry: 25800, sl: 25880, t1: 25720, t2: 25640, t3: 25560, refStrike: 25800 };
+const resPE = await exRevOpt.processConfirmedSignal(sigShortPE, nifIdx, { contractSymbol: 'NIFTY_25800PE', premium: 160, sl: 130, lotSize: 65 }, tNow);
+assert.equal(resPE.ok, true, 'Opening PE position must succeed');
+resPE.trade.lastMarkedPrice = 148;
+// Step B: Opposite LONG Spot signal -> MUST close PE @ ₹148 (NOT 25850!) and open CE!
+const sigLongCE = { id: 'R_CE_2', strategyId: 'SUPERTREND_PRO_V2', instrument: 'NIFTY', direction: 'LONG', confirmed: true, timestamp: tNow, entry: 25850, sl: 25770, t1: 25930, t2: 26010, t3: 26090, refStrike: 25850 };
+const resRevCE = await exRevOpt.processConfirmedSignal(sigLongCE, nifIdx, { contractSymbol: 'NIFTY_25850CE', premium: 175, sl: 145, lotSize: 65 }, tNow);
+assert.equal(resRevCE.ok, true, 'PE -> CE close-first reversal MUST succeed');
+assert.equal(resRevCE.action, 'REVERSED');
+assert.ok(resRevCE.closedTrade.exitPrice < 200, 'PE exit must book at Option premium (~148), NEVER Spot (25850)!');
+assert.equal(tmRevOpt.getOpenTrades().length, 1);
+assert.equal(tmRevOpt.getOpenTrades()[0].instrument, 'NIFTY_25850CE');
+
+// Step C: Manual multi-strike execution bypasses staleness & opens cleanly
+const oldSig = { ...sigLongCE, id: 'OLD_MAN_1', timestamp: tNow - 3 * 3600 * 1000 };
+const resManAdd = await exRevOpt.processConfirmedSignal(oldSig, nifIdx, { contractSymbol: 'NIFTY_25900CE', premium: 140, sl: 115, lotSize: 65 }, tNow, { isManual: true, allowMultiple: true });
+assert.equal(resManAdd.ok, true, 'Manual execution from broker ticket must succeed even on older signal');
+assert.equal(tmRevOpt.getOpenTrades().length, 2, 'Manual allowMultiple must open separate strike cleanly');
+
+console.log('ALL v2.7.0 REDESIGN TESTS PASSED');
+
+
 
 
 

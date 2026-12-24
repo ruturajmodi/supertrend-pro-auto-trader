@@ -1,4 +1,4 @@
--- Cloudflare D1 Schema (Production v2.0 — Backward-compatible with Phase 4)
+-- Cloudflare D1 Schema (Production v2.6.0 — Backward-compatible)
 CREATE TABLE IF NOT EXISTS trades (
   trade_id TEXT PRIMARY KEY,
   strategy_id TEXT NOT NULL,
@@ -22,4 +22,10 @@ CREATE TABLE IF NOT EXISTS error_logs (
   source TEXT NOT NULL,
   message TEXT NOT NULL,
   created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_kv (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
 );

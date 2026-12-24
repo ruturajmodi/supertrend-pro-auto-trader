@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.5</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.7</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.5.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.5.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.7.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.7.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -93,6 +93,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
           <span class="nav-label">Market Scanner</span>
         </button>
+        <button class="nav-item" data-page="options" title="Option Chain & Greeks">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span class="nav-label">Option Chain</span>
+        </button>
         <button class="nav-item" data-page="signals" title="Live Signals (3)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           <span class="nav-label">Live Signals</span>
@@ -142,7 +146,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.5.0</span>
+          <span class="num">v2.7.0</span>
         </div>
       </div>
     </aside>
@@ -390,6 +394,95 @@
         </div>
       </section>
 
+
+      <!-- ==================== PAGE 12: REAL OPTION CHAIN & GREEKS TERMINAL ==================== -->
+      <section id="page-options" class="page-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Option Chain &amp; Greeks Terminal</h1>
+            <div class="page-sub" id="oc-source-sub">Angel One SmartAPI Live Option Chain · Spot-based SL/TP with Greeks-selected Option Strike Execution</div>
+          </div>
+          <div class="flex">
+            <span id="oc-source-badge" class="badge b-neutral">AWAITING CHAIN</span>
+            <button id="btn-oc-refresh" class="btn btn-sm">Fetch Angel One Chain</button>
+          </div>
+        </div>
+
+        <!-- Option Chain Controls & Greeks Entry Rules -->
+        <div class="panel" style="margin-bottom:10px;">
+          <div class="grid-4" style="margin-bottom:8px;">
+            <div>
+              <label class="field-lbl">Index Underlying</label>
+              <select id="oc-symbol" class="sel">
+                <option value="NIFTY">NIFTY (Lot 65 · Step 50)</option>
+                <option value="SENSEX">SENSEX (Lot 20 · Step 100)</option>
+                <option value="BANKNIFTY">BANKNIFTY (Lot 30 · Step 100)</option>
+                <option value="FINNIFTY">FINNIFTY (Lot 60 · Step 50)</option>
+                <option value="MIDCPNIFTY">MIDCPNIFTY (Lot 120 · Step 25)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Expiry Date (Angel One)</label>
+              <select id="oc-expiry" class="sel num"></select>
+            </div>
+            <div>
+              <label class="field-lbl">Target Entry Delta (Greeks Rule)</label>
+              <div class="flex">
+                <input id="oc-target-delta" type="number" step="0.05" min="0.25" max="0.80" value="0.55" class="inp inp-sm num" style="width:74px;" />
+                <span class="muted" style="font-size:11px;">Band: 0.42–0.72</span>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl">Max IV % Cap / Theta Guard</label>
+              <div class="flex">
+                <input id="oc-max-iv" type="number" min="15" max="120" value="45" class="inp inp-sm num" style="width:68px;" />
+                <button id="btn-oc-save-greeks" class="btn btn-sm btn-ghost">Save Greeks</button>
+              </div>
+            </div>
+          </div>
+          <div id="oc-greeks-reco" class="row" style="padding-top:6px;border-top:1px dashed var(--border-subtle);font-size:11.5px;"></div>
+        </div>
+
+        <!-- Chain Analytics KPI Strip (Spot, PCR, Max Pain, ATM Straddle, Call Wall, Put Wall) -->
+        <div class="oc-kpi-strip" id="oc-kpi-strip"></div>
+
+        <!-- Institutional Option Chain Table -->
+        <div class="panel">
+          <div class="panel-hdr">
+            <span class="panel-title">CALLS (CE) &nbsp;|&nbsp; STRIKE &nbsp;|&nbsp; PUTS (PE) — Tap BUY CE / BUY PE for Spot-SL Broker Order Ticket</span>
+            <span id="oc-updated-meta" class="num muted" style="font-size:11px;">--</span>
+          </div>
+          <div class="table-wrap" style="max-height:calc(100vh - 330px);overflow:auto;">
+            <table class="oc-table">
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>OI</th>
+                  <th>IV%</th>
+                  <th>Δ</th>
+                  <th>Θ</th>
+                  <th>Γ</th>
+                  <th>Bid/Ask</th>
+                  <th>CE LTP</th>
+                  <th class="oc-center">STRIKE</th>
+                  <th>PE LTP</th>
+                  <th>Bid/Ask</th>
+                  <th>Δ</th>
+                  <th>Θ</th>
+                  <th>Γ</th>
+                  <th>IV%</th>
+                  <th>OI</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="oc-tbody">
+                <tr><td colspan="17" class="muted" style="text-align:center;">Click <strong>Fetch Angel One Chain</strong> or switch to Demo Mode to view Greeks &amp; Strikes.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- ==================== PAGE 3: LIVE SIGNALS (FIT-TO-SCREEN) ==================== -->
       <section id="page-signals" class="page-view hidden">
         <div class="page-header" style="margin-bottom:8px;">
@@ -482,7 +575,7 @@
             <span class="panel-title">Active Positions</span>
             <span id="open-trades-count" class="muted" style="font-size:11.5px;">0 open</span>
           </div>
-          <div class="table-wrap">
+          <div id="open-trades-table-wrap" class="table-wrap">
             <table>
               <thead>
                 <tr>
@@ -494,6 +587,7 @@
               <tbody id="open-trades-tbody"></tbody>
             </table>
           </div>
+          <div id="open-trades-mobile-cards" class="mobile-positions-list"></div>
         </div>
 
         <div class="panel">
@@ -518,6 +612,7 @@
             <div class="page-sub">Complete closed-trade audit with Gross P&amp;L, charges, Net P&amp;L, chart replay, and CSV export</div>
           </div>
           <div class="flex">
+            <button id="btn-hist-clear-mode" class="btn btn-sm btn-bear">Clear Selected Mode</button>
             <button id="btn-export-csv" class="btn btn-sm">Export CSV (UTF-8)</button>
           </div>
         </div>
@@ -534,7 +629,7 @@
               <option value="CLEAN_LEVELS_SWING">Clean Levels Swing</option>
             </select>
             <select id="hist-mode" class="sel sel-sm">
-              <option value="NON_DEMO">Paper + Live (Isolated from Demo)</option>
+              <option value="ACTIVE">Active Mode (Strict Isolation)</option>
               <option value="PAPER">Paper Only</option>
               <option value="LIVE">Live Only</option>
               <option value="DEMO">Demo Only</option>
@@ -567,7 +662,7 @@
           </div>
           <div class="flex">
             <select id="analytics-mode-filter" class="sel sel-sm">
-              <option value="NON_DEMO">Paper + Live Trades</option>
+              <option value="ACTIVE">Active Mode (Strict Isolation)</option>
               <option value="PAPER">Paper Only</option>
               <option value="LIVE">Live Only</option>
               <option value="DEMO">Demo Only (Isolated)</option>
@@ -951,15 +1046,21 @@
 
             <!-- 2. Angel One API -->
             <div class="panel set-sec hidden" data-set-panel="angel">
-              <div class="panel-hdr"><span class="panel-title">2. Angel One SmartAPI (Market Data)</span></div>
+              <div class="panel-hdr"><span class="panel-title">2. Angel One SmartAPI (Live Candles, Option Chain &amp; Greeks)</span></div>
               <p class="muted" style="margin-bottom:10px;">
-                Configure <code>ANGEL_API_KEY</code> and daily <code>ANGEL_JWT_TOKEN</code> as Cloudflare Worker secrets using <code>wrangler secret put</code>. Never paste SmartAPI keys or TOTP secrets into browser storage.
+                Set <code>ANGEL_API_KEY</code> once as a Cloudflare Worker secret, then authenticate each morning below using your Client Code, MPIN, and 6-digit TOTP (session stays cached in Worker/D1 until midnight IST — API key never enters browser code).
               </p>
+              <div class="grid-3" style="margin-bottom:10px;">
+                <div><label class="field-lbl">Angel One Client Code</label><input id="angel-client-code" class="inp num" placeholder="e.g. R123456" /></div>
+                <div><label class="field-lbl">MPIN (4-digit PIN)</label><input id="angel-mpin" type="password" inputmode="numeric" maxlength="6" class="inp num" placeholder="••••" /></div>
+                <div><label class="field-lbl">Authenticator 6-Digit TOTP</label><input id="angel-totp" type="text" inputmode="numeric" maxlength="6" class="inp num" placeholder="123456" /></div>
+              </div>
               <div class="flex" style="margin-bottom:10px;">
-                <button id="btn-test-angel" class="btn btn-sm">Verify Angel One Connection</button>
+                <button id="btn-angel-login" class="btn btn-sm btn-bull">Login Daily Session (TOTP)</button>
+                <button id="btn-test-angel" class="btn btn-sm btn-ghost">Verify Angel One Connection</button>
                 <span id="angel-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
               </div>
-              <div class="muted" style="font-size:11.5px;">Endpoint routed via Worker: <code>/api/angel/status</code> &amp; <code>/api/angel/candles</code> → <code>https://apiconnect.angelone.in</code></div>
+              <div class="muted" style="font-size:11.5px;">Endpoints via Worker: <code>/api/angel/login</code>, <code>/api/angel/option-chain</code> (<code>/marketData/v1/optionGreek</code> + <code>/market/v1/quote/</code> FULL), and <code>/api/angel/candles</code>.</div>
             </div>
 
             <!-- 3. Sahi API -->
@@ -1188,11 +1289,36 @@
               <button id="btn-save-appearance" class="btn btn-sm">Apply Appearance</button>
             </div>
 
-            <!-- 13. Application Preferences -->
+            <!-- 13. Data Separation, Clear Manager & App Preferences -->
             <div class="panel set-sec hidden" data-set-panel="preferences">
-              <div class="panel-hdr"><span class="panel-title">13. Application Preferences &amp; Maintenance</span></div>
-              <p class="muted" style="margin-bottom:10px;">Export non-secret workstation settings or reset UI layout preferences without touching trade history.</p>
-              <div class="flex">
+              <div class="panel-hdr"><span class="panel-title">13. Mode Data Separation &amp; Clear Manager</span></div>
+              <p class="muted" style="margin-bottom:10px;">
+                Demo, Paper, and Live modes store trades, orders, logs, and P&amp;L in completely isolated storage vaults so they never clash. Clear any single mode safely without touching the other modes.
+              </p>
+              <div class="data-clear-grid" style="margin-bottom:14px;">
+                <div class="data-clear-card">
+                  <div>
+                    <span class="badge b-demo">DEMO VAULT</span>
+                    <div id="clear-demo-stats" class="num muted" style="font-size:11.5px;margin-top:6px;">0 open · 0 closed</div>
+                  </div>
+                  <button id="btn-clear-demo-all" class="btn btn-sm btn-warn">Clear Demo Data</button>
+                </div>
+                <div class="data-clear-card">
+                  <div>
+                    <span class="badge b-accent">PAPER VAULT</span>
+                    <div id="clear-paper-stats" class="num muted" style="font-size:11.5px;margin-top:6px;">0 open · 0 closed</div>
+                  </div>
+                  <button id="btn-clear-paper-all" class="btn btn-sm btn-bear">Clear Paper Data</button>
+                </div>
+                <div class="data-clear-card">
+                  <div>
+                    <span class="badge b-live">LIVE VAULT</span>
+                    <div id="clear-live-stats" class="num muted" style="font-size:11.5px;margin-top:6px;">0 open · 0 closed</div>
+                  </div>
+                  <button id="btn-clear-live-all" class="btn btn-sm btn-ghost">Clear Live Local Logs</button>
+                </div>
+              </div>
+              <div class="flex" style="padding-top:10px;border-top:1px solid var(--border-subtle);">
                 <button id="btn-export-prefs" class="btn btn-sm btn-ghost">Export Settings JSON</button>
                 <button id="btn-reset-layout" class="btn btn-sm btn-ghost">Reset Layout Preferences</button>
               </div>
@@ -1261,15 +1387,15 @@
     </main>
   </div>
 
-  <!-- MOBILE BOTTOM NAVIGATION -->
+  <!-- MOBILE BOTTOM NAVIGATION (Real Broker Bar: Home · Options · Signals · Trades · More) -->
   <nav class="mobile-nav" aria-label="Mobile Navigation">
     <button data-page="dashboard" class="active">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
       <span>Home</span>
     </button>
-    <button data-page="scanner">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-      <span>Scanner</span>
+    <button data-page="options">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+      <span>Options</span>
     </button>
     <button data-page="signals">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
@@ -1277,6 +1403,7 @@
     </button>
     <button data-page="trades">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+      <span id="mob-trades-badge" class="mob-nav-badge hidden">0</span>
       <span>Trades</span>
     </button>
     <button id="btn-mobile-more">
@@ -1351,6 +1478,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.5.0"></script>
+  <script type="module" src="./js/app.js?v=2.7.0"></script>
 </body>
 </html>
