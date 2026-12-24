@@ -9,6 +9,7 @@ import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
 import { runMultiModelBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
+import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks } from '../js/option-chain-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -125,7 +126,41 @@ assert.ok(btReport.ranked[0].metrics.netINR >= btReport.ranked[btReport.ranked.l
 const btCsv = buildBacktestCSV(btReport.ranked[0]);
 assert.ok(btCsv.startsWith('\uFEFF') && btCsv.includes('SL Strategy'));
 
-console.log('ALL v2.5.0 REDESIGN TESTS PASSED');
+// 11. Verify Option Chain Greeks, Greeks-Based Strike Selection, and Spot-SL/TP Option Projection
+const bsCE = calcBlackScholesGreeks({ spot: 25800, strike: 25800, dteDays: 4, ivPct: 14, optionType: 'CE' });
+assert.ok(bsCE.delta > 0.45 && bsCE.delta < 0.60, 'ATM Call Delta must be ~0.50');
+assert.ok(bsCE.theta < 0, 'Option Theta must be negative');
+
+const estChain = buildEstimatedOptionChain({ symbol: 'NIFTY', spot: 25800, strikeStep: 50, expiry: '29DEC2026', vix: 14.5 });
+assert.equal(estChain.rows.length, 17, 'Option chain must contain 17 strikes (ATM ± 8)');
+const picked = selectStrikeByGreeks(estChain, 'LONG', { targetDelta: 0.55 });
+assert.equal(picked.ok, true);
+assert.equal(picked.optionType, 'CE');
+
+const proj = projectOptionLevelsFromSpot({
+  spotEntry: 25800, spotSL: 25740, spotT1: 25860, spotT2: 25920, spotT3: 25980,
+  optionLeg: picked.leg, lotSize: 65
+});
+assert.ok(proj.sl < proj.premium && proj.t1 > proj.premium && proj.t2 > proj.t1 && proj.t3 > proj.t2, 'Projected Option SL/T1/T2/T3 must be monotonic');
+
+// 12. Verify Dual Spot-SL/TP Trailing closes Option Strike at live Option LTP!
+const tmDual = new CentralTradeManager({ modeTag: 'PAPER' });
+const dualOpen = tmDual.openTradeFromSignal({
+  id: 'DUAL_1', strategyId: 'SUPERTREND_PRO_V2', instrument: proj.contractSymbol, direction: 'LONG',
+  confirmed: true, entry: proj.premium, sl: proj.sl, t1: proj.t1, t2: proj.t2, t3: proj.t3,
+  spotTracking: proj.spotTracking, greeks: proj.greeks
+}, 65);
+assert.equal(dualOpen.ok, true);
+dualOpen.trade.underlying = 'NIFTY';
+dualOpen.trade.underlyingDirection = 'LONG';
+tmDual.updateSpotAndOptionPrice(dualOpen.trade.tradeId, 25865, proj.t1);
+assert.equal(dualOpen.trade.spotTracking.currentSpotSL, 25800, 'Spot T1 must trail Spot SL to Spot Entry');
+const dualClose = tmDual.updateSpotAndOptionPrice(dualOpen.trade.tradeId, 25799, proj.premium + 3);
+assert.equal(dualClose.action, 'CLOSED');
+assert.equal(dualClose.trade.exitPrice, proj.premium + 3, 'Must exit Option Strike at real live Option LTP');
+
+console.log('ALL v2.6.0 REDESIGN TESTS PASSED');
+
 
 
 

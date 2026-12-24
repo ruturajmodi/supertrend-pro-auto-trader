@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.5.0)
+// js/app.js — Institutional Workstation Controller (v2.6.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -8,6 +8,14 @@ import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
 import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
 import { runMultiModelBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
+import {
+  DEFAULT_GREEKS_ENTRY_CONFIG,
+  getUpcomingExpiries,
+  fetchAngelOptionChain,
+  buildEstimatedOptionChain,
+  selectStrikeByGreeks,
+  projectOptionLevelsFromSpot
+} from './option-chain-engine.js';
 import {
   computeDailyATR14,
   selectCompletedDailyBar,
@@ -70,6 +78,7 @@ const uiPrefs = {
   signalFreshnessMin: 25,
   chartHeightCustom: false,
   tradingInstruments: ['NIFTY', 'SENSEX'],
+  greeksCfg: { ...DEFAULT_GREEKS_ENTRY_CONFIG },
   sigTradeListOnly: false,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
@@ -119,6 +128,9 @@ const state = {
   backtestSelectedModel: 'ATR_BASELINE',
   backtestBars: null,
   backtestCsvBars: null,
+  optionChainSymbol: 'NIFTY',
+  optionChainExpiry: '',
+  optionChainsBySymbol: new Map(),
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
   scanFilter: 'ALL',
   scanSort: { key: 'symbol', asc: true },
@@ -156,14 +168,47 @@ const notifMgr = new NotificationManager({
   onInApp: (rec) => { showToast(rec); renderNotifBadge(); }
 });
 
+// Safe one-time migration from legacy shared key (`st_pro_trades_v2`) into isolated PAPER & LIVE vaults
+(function migrateLegacyTradesOnce() {
+  try {
+    if (localStorage.getItem('st_pro_migrated_v3')) return;
+    const raw = localStorage.getItem('st_pro_trades_v2');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed.trades) ? parsed.trades : [];
+      const paperTrades = list.filter((t) => (t.executionMode || 'PAPER') === 'PAPER');
+      const liveTrades = list.filter((t) => t.executionMode === 'LIVE');
+      if (paperTrades.length && !localStorage.getItem('st_pro_paper_trades_v3')) {
+        localStorage.setItem('st_pro_paper_trades_v3', JSON.stringify({ modeTag: 'PAPER', savedAt: Date.now(), trades: paperTrades, events: parsed.events || [] }));
+      }
+      if (liveTrades.length && !localStorage.getItem('st_pro_live_trades_v3')) {
+        localStorage.setItem('st_pro_live_trades_v3', JSON.stringify({ modeTag: 'LIVE', savedAt: Date.now(), trades: liveTrades, events: [] }));
+      }
+    }
+    localStorage.setItem('st_pro_migrated_v3', '1');
+  } catch (_) {}
+})();
+
+// STRICTLY SEPARATED 3-MODE VAULTS (DEMO / PAPER / LIVE never clash!)
 const tradeManager = new CentralTradeManager({
   workerUrl: state.workerUrl,
-  apiSecret: state.workerApiKey
+  apiSecret: state.workerApiKey,
+  modeTag: 'PAPER',
+  storageKey: 'st_pro_paper_trades_v3'
+});
+
+const liveTradeManager = new CentralTradeManager({
+  workerUrl: state.workerUrl,
+  apiSecret: state.workerApiKey,
+  modeTag: 'LIVE',
+  storageKey: 'st_pro_live_trades_v3'
 });
 
 const execEngine = new UnifiedExecutionEngine(tradeManager, {
   workerUrl: state.workerUrl,
   apiSecret: state.workerApiKey,
+  defaultMode: 'PAPER',
+  storageKey: 'st_pro_paper_exec_v3',
   brokerName: 'SAHI',
   signalMaxAgeMs: (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000,
   indexSpotOnly: true,
@@ -172,6 +217,22 @@ const execEngine = new UnifiedExecutionEngine(tradeManager, {
   onNotify: (payload) => notifMgr.notify(payload)
 });
 execEngine.restoreConfig();
+
+const liveExecEngine = new UnifiedExecutionEngine(liveTradeManager, {
+  workerUrl: state.workerUrl,
+  apiSecret: state.workerApiKey,
+  defaultMode: 'PAPER',
+  storageKey: 'st_pro_live_exec_v3',
+  brokerName: 'SAHI',
+  signalMaxAgeMs: (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000,
+  indexSpotOnly: true,
+  allowedTradeInstruments: uiPrefs.tradingInstruments,
+  requireStaticIpForLive: uiPrefs.enforceStaticIpGate,
+  onNotify: (payload) => notifMgr.notify(payload)
+});
+liveExecEngine.restoreConfig();
+liveExecEngine.riskCfg = { ...execEngine.riskCfg };
+liveExecEngine.autoReversalEnabled = execEngine.autoReversalEnabled;
 
 const demoEngine = new DemoTradingEngine({
   onNotify: (payload) => notifMgr.notify(payload)
@@ -188,8 +249,9 @@ const mainChart = new WorkstationChart(
 );
 
 function isDemoActive() { return state.workspaceMode === 'DEMO'; }
-function activeTM() { return isDemoActive() ? demoEngine.tradeManager : tradeManager; }
-function activeExec() { return isDemoActive() ? demoEngine.execEngine : execEngine; }
+function isLiveActive() { return state.workspaceMode === 'LIVE'; }
+function activeTM() { return isDemoActive() ? demoEngine.tradeManager : (isLiveActive() ? liveTradeManager : tradeManager); }
+function activeExec() { return isDemoActive() ? demoEngine.execEngine : (isLiveActive() ? liveExecEngine : execEngine); }
 
 function fmtINR(val, signed = false) {
   if (!Number.isFinite(val)) return '--';
@@ -327,7 +389,7 @@ updateMarketClock();
 setInterval(updateMarketClock, 1000);
 
 // ---------- Navigation & Modals ----------
-const PAGES = ['dashboard', 'scanner', 'signals', 'trades', 'history', 'analytics', 'backtest', 'strategies', 'demo', 'paper', 'settings'];
+const PAGES = ['dashboard', 'scanner', 'options', 'signals', 'trades', 'history', 'analytics', 'backtest', 'strategies', 'demo', 'paper', 'settings'];
 
 function navigateTo(page) {
   if (!PAGES.includes(page)) return;
@@ -446,7 +508,8 @@ function renderTopbarStatuses() {
     banner.className = 'mode-banner mode-banner-live';
     banner.innerHTML = `<span><strong>LIVE BROKER MODE (SAHI)</strong> — Real-money execution via Worker + Verified Static-IP Gateway.</span>
       <button class="btn btn-sm btn-bear" id="btn-banner-kill-live">Disable Live</button>`;
-    document.getElementById('btn-banner-kill-live').onclick = () => { execEngine.disableLiveMode(); switchWorkspaceMode('PAPER'); };
+    document.getElementById('btn-banner-kill-live').onclick = () => { execEngine.disableLiveMode();
+    liveExecEngine.disableLiveMode(); switchWorkspaceMode('PAPER'); };
   } else {
     banner.className = 'mode-banner hidden';
   }
@@ -482,6 +545,7 @@ async function verifyWorkerHealth(silent = false) {
     state.conn.sahi.staticIpVerified = Boolean(d.sahiStaticIpVerified);
     state.conn.sahi.gatewayConfigured = Boolean(d.sahiStaticIpGatewayConfigured);
     execEngine.sahiStaticIpVerified = Boolean(d.sahiStaticIpVerified);
+    liveExecEngine.sahiStaticIpVerified = Boolean(d.sahiStaticIpVerified);
 
     if (!d.angelConfigured) {
       state.conn.angel = { state: 'disconnected', detail: 'Angel One secrets not configured in Worker' };
@@ -537,6 +601,7 @@ async function verifySahiStatus() {
       detail: res.error || res.reason || (res.staticIpVerified ? 'Connected · Static IP Verified' : 'Connected (Read-Only) · Static IP NOT verified')
     };
     execEngine.sahiStaticIpVerified = Boolean(res.staticIpVerified);
+    liveExecEngine.sahiStaticIpVerified = Boolean(res.staticIpVerified);
     renderTopbarStatuses();
     return res;
   } catch (err) {
@@ -679,8 +744,10 @@ function updateTradingInstruments(nextSymbols, { silentToast = false } = {}) {
   uiPrefs.tradingInstruments = clean;
   saveUIPrefs();
   execEngine.setTradeInstrumentScope({ indexSpotOnly: true, allowedSymbols: clean });
+  liveExecEngine.setTradeInstrumentScope({ indexSpotOnly: true, allowedSymbols: clean });
   syncTradingListBadges();
   renderSettingsTradeLists();
+  syncClearVaultStats();
   renderAll();
   if (!silentToast) {
     showToast({
@@ -820,6 +887,7 @@ function switchWorkspaceMode(targetMode) {
   if (targetMode === 'PAPER') {
     demoEngine.pause();
     execEngine.disableLiveMode();
+    liveExecEngine.disableLiveMode();
     state.workspaceMode = 'PAPER';
     configurePolling();
     selectActiveSymbol(state.activeSymbol, { autoFetch: false });
@@ -836,7 +904,7 @@ function switchWorkspaceMode(targetMode) {
       'Confirm you have verified broker authentication, risk limits, and static IP registration.'
     );
     if (!ok) return false;
-    const res = execEngine.enableLiveMode(true, {
+    const res = liveExecEngine.enableLiveMode(true, {
       requireStaticIp: uiPrefs.enforceStaticIpGate,
       sahiStaticIpVerified: state.conn.sahi.staticIpVerified
     });
@@ -913,45 +981,120 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
  * Update open trades for a symbol (including Paper Index Options tracked via underlying index LTP)
  * and trigger T1->Cost, T2->T1, T3/SL Exit automatically.
  */
+async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverride = null } = {}) {
+  const inst = getInstrumentBySymbol(symbol);
+  if (!inst || inst.category !== 'INDEX' || symbol === 'INDIAVIX') return null;
+
+  const cached = state.optionChainsBySymbol.get(symbol);
+  const exp = expiryOverride || cached?.expiry || getUpcomingExpiries(symbol, 1)[0]?.angelExpiry;
+  const spot = (isDemoActive() && symbol === demoEngine.symbol)
+    ? demoEngine.getCurrentLTP()
+    : (state.marketQuotes.get(symbol)?.ltp ?? state.barsBySymbol.get(symbol)?.ltp ?? state.ltp);
+
+  if (!forceRefresh && cached && cached.expiry === exp && (Date.now() - cached.fetchedAt) < 12000 && cached.isLiveBrokerData) {
+    return cached;
+  }
+
+  if (!isDemoActive() && state.workerUrl && state.conn.angel.state === 'connected') {
+    try {
+      const liveChain = await fetchAngelOptionChain({
+        workerUrl: state.workerUrl,
+        apiSecret: state.workerApiKey,
+        symbol,
+        expiry: exp,
+        spot,
+        strikeStep: inst.strikeStep || 50,
+        strikesEachSide: 8
+      });
+      state.optionChainsBySymbol.set(symbol, liveChain);
+      return liveChain;
+    } catch (_) {}
+  }
+
+  if (!Number.isFinite(spot) || spot <= 0) return cached || null;
+  const vix = state.marketQuotes.get('INDIAVIX')?.ltp || 14.5;
+  const estChain = buildEstimatedOptionChain({
+    symbol, spot, strikeStep: inst.strikeStep || 50, expiry: exp, vix, strikesEachSide: 8, isDemo: isDemoActive()
+  });
+  if (estChain) state.optionChainsBySymbol.set(symbol, estChain);
+  return estChain;
+}
+
+function lookupOptionMarkPrice(trade, spotLtp) {
+  const chain = state.optionChainsBySymbol.get(trade.underlying);
+  if (chain && Number.isFinite(trade.strike) && trade.optionType) {
+    const row = chain.rows.find((r) => r.strike === trade.strike);
+    const leg = trade.optionType === 'PE' ? row?.pe : row?.ce;
+    if (leg && Number.isFinite(leg.ltp) && leg.ltp > 0 && chain.isLiveBrokerData) {
+      return leg.ltp;
+    }
+  }
+  const refSpot = trade.spotTracking?.spotEntry ?? trade.underlyingEntryRef ?? spotLtp;
+  const dS = spotLtp - refSpot;
+  const signedDelta = Number.isFinite(trade.greeks?.delta)
+    ? trade.greeks.delta
+    : (trade.underlyingDirection === 'LONG' ? 0.55 : -0.55);
+  const gamma = Number.isFinite(trade.greeks?.gamma) ? trade.greeks.gamma : 0;
+  const dOpt = (signedDelta * dS) + (0.5 * gamma * dS * dS);
+  return Math.max(0.5, Number((trade.originalEntry + dOpt).toFixed(2)));
+}
+
+async function resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerChain = false } = {}) {
+  const chain = await getOrFetchOptionChain(inst.symbol, { forceRefresh: false });
+  if (!chain) return { ok: false, reason: `Option chain unavailable for ${inst.symbol} — fetch live price first.` };
+  if (requireLiveBrokerChain && !chain.isLiveBrokerData) {
+    return { ok: false, reason: `LIVE Mode requires Angel One live Option Chain for ${inst.symbol}. Connect Angel One in Settings -> 2. Angel One API.` };
+  }
+  const picked = selectStrikeByGreeks(chain, sig.direction, uiPrefs.greeksCfg);
+  if (!picked.ok) return picked;
+
+  const projected = projectOptionLevelsFromSpot({
+    spotEntry: sig.entry,
+    spotSL: sig.sl,
+    spotT1: sig.t1,
+    spotT2: sig.t2,
+    spotT3: sig.t3,
+    optionLeg: picked.leg,
+    lotSize: inst.lotSize
+  });
+  if (!projected) return { ok: false, reason: 'Unable to project option risk from Greeks.' };
+  return { ok: true, quote: { ...projected, expiry: picked.expiry, isLiveBrokerData: chain.isLiveBrokerData, warnings: picked.warnings }, picked, chain };
+}
+
 function markAndTrailOpenTrades(symbol, ltp) {
   let changed = false;
-  if (!Number.isFinite(ltp)) return false;
-  for (const t of tradeManager.getOpenTrades()) {
-    let markPx = null;
-    if (t.instrument === symbol) {
-      markPx = ltp;
-    } else if (t.underlying === symbol && (t.executionMode || 'PAPER') === 'PAPER') {
-      const refSpot = Number.isFinite(t.underlyingEntryRef) ? t.underlyingEntryRef : ltp;
-      const deltaMove = (t.underlyingDirection === 'LONG' ? 1 : -1) * (ltp - refSpot) * 0.5;
-      markPx = Math.max(5, Number((t.originalEntry + deltaMove).toFixed(2)));
-    }
-    if (Number.isFinite(markPx)) {
-      t.lastMarkedPrice = markPx;
-      const tickRes = execEngine.evaluatePriceTick(t.tradeId, markPx);
-      if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) {
-        changed = true;
-      }
+  if (!Number.isFinite(ltp) || isDemoActive()) return false;
+  const tm = activeTM();
+  const ex = activeExec();
+
+  for (const t of tm.getOpenTrades()) {
+    if (t.underlying === symbol && t.spotTracking) {
+      const optMark = lookupOptionMarkPrice(t, ltp);
+      t.lastMarkedPrice = optMark;
+      const tickRes = ex.evaluateSpotAndOptionTick(t.tradeId, ltp, optMark);
+      if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) changed = true;
+    } else if (t.instrument === symbol) {
+      t.lastMarkedPrice = ltp;
+      const tickRes = ex.evaluatePriceTick(t.tradeId, ltp);
+      if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) changed = true;
     }
   }
   return changed;
 }
 
-/**
- * Notify with Sound Tune + Push on newly confirmed signals and automatically execute eligible signals
- * (Stocks & Paper Indices via ATM option contract) respecting risk, freshness, and Live-mode gates.
- */
 async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false } = {}) {
-  if (!state.engines.supertrend || !stRes?.signals?.length) return;
+  if (!state.engines.supertrend || !stRes?.signals?.length || isDemoActive()) return;
   const latestSig = stRes.signals[stRes.signals.length - 1];
   if (!latestSig || !latestSig.confirmed) return;
 
+  const ex = activeExec();
+  const tm = activeTM();
   const nowMs = Date.now();
   const candleCloseMs = latestSig.timestamp + 5 * 60 * 1000;
   const maxAgeMs = Math.max(2 * 60 * 1000, (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000);
-  execEngine.signalMaxAgeMs = maxAgeMs;
+  ex.signalMaxAgeMs = maxAgeMs;
   const isFresh = (nowMs - candleCloseMs) <= maxAgeMs;
 
-  // 1. Fire Signal Notification + Sound Tune once per unique confirmed signal
   if (!state.seenAlertSignalIds.has(latestSig.id)) {
     state.seenAlertSignalIds.add(latestSig.id);
     if (isFresh) {
@@ -959,50 +1102,33 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
         eventId: `SIG_${latestSig.id}`,
         type: latestSig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
         title: `${latestSig.tier} ${latestSig.direction}: ${inst.symbol}`,
-        body: `${latestSig.setup} @ ${latestSig.entry} | SL ${latestSig.sl} | T1 ${latestSig.t1} (${latestSig.quality.label})`
+        body: `${latestSig.setup} @ ${latestSig.entry} | Spot SL ${latestSig.sl} | Spot T1 ${latestSig.t1} (${latestSig.quality.label})`
       });
     }
   }
 
-  // 2. Automatic Trade Execution — STRICTLY limited to selected Index Spot Trading Instruments (no stocks!)
-  if (!allowAutoExec || execEngine.automationPaused || !isFresh) return;
+  if (!allowAutoExec || ex.automationPaused || !isFresh) return;
   if (state.rejectedSignalIds.has(latestSig.id)) return;
-  const scopeCheck = execEngine.isInstrumentAllowedForTrade(inst);
+  const scopeCheck = ex.isInstrumentAllowedForTrade(inst);
   if (!scopeCheck.ok) {
-    execEngine._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason);
+    ex._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason);
     return;
   }
 
-  let optQuote = null;
-  if (inst.category === 'INDEX') {
-    if (execEngine.executionMode === 'PAPER') {
-      // Paper mode: synthesize realistic ATM option contract from ATR risk distance so Indices auto-trade cleanly
-      const estPrem = Math.max(40, Number((Math.max(15, latestSig.riskDistance || 40) * 1.8).toFixed(2)));
-      optQuote = {
-        contractSymbol: `${inst.symbol}_${latestSig.refStrike}${latestSig.optionBias}`,
-        premium: estPrem,
-        sl: Number((estPrem * 0.85).toFixed(2)),
-        lotSize: inst.lotSize
-      };
-    } else {
-      // LIVE mode: never place blind option order without live option chain quote
-      await notifMgr.notify({
-        eventId: `LIVE_IDX_MANUAL_${latestSig.id}`,
-        type: 'NEW_SIGNAL',
-        title: `LIVE Index Signal Ready: ${inst.symbol} ${latestSig.refStrike}${latestSig.optionBias}`,
-        body: 'Confirm actual option premium in Live Signals to place live Sahi order.'
-      });
-      return;
-    }
+  const gk = await resolveGreeksOptionQuoteForSignal(latestSig, inst, { requireLiveBrokerChain: isLiveActive() });
+  if (!gk.ok) {
+    ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Auto-exec skipped ${inst.symbol}: ${gk.reason}`);
+    return;
   }
 
-  const res = await execEngine.processConfirmedSignal(latestSig, inst, optQuote, nowMs);
+  const res = await ex.processConfirmedSignal(latestSig, inst, gk.quote, nowMs);
   if (res.ok && res.trade) {
     res.trade.underlyingEntryRef = latestSig.entry;
     res.trade.lastMarkedPrice = res.trade.originalEntry;
-    tradeManager.persist();
+    tm.persist();
+    ex.saveConfig();
   } else if (!res.ok && res.reason && !res.reason.includes('Duplicate signal event')) {
-    execEngine._log('WARN', 'AUTO_EXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${res.reason}`);
+    ex._log('WARN', 'AUTO_EXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${res.reason}`);
   }
 }
 
@@ -1745,6 +1871,170 @@ async function runBatchedScan(symbols) {
   renderAll();
 }
 
+
+// ---------- PAGE 12: REAL OPTION CHAIN & GREEKS CONTROLLER ----------
+function populateOptionExpirySelect(symbol) {
+  const sel = document.getElementById('oc-expiry');
+  if (!sel) return;
+  const exps = getUpcomingExpiries(symbol, 5);
+  const current = state.optionChainExpiry;
+  sel.innerHTML = exps.map((e, idx) => `<option value="${e.angelExpiry}" ${(current === e.angelExpiry || (!current && idx === 0)) ? 'selected' : ''}>${e.angelExpiry} (${e.dteDays.toFixed(1)}d)</option>`).join('');
+  if (!exps.some((e) => e.angelExpiry === state.optionChainExpiry)) {
+    state.optionChainExpiry = exps[0]?.angelExpiry || '';
+  }
+}
+
+async function fetchOptionChainForUI(forceRefresh = true) {
+  const sym = document.getElementById('oc-symbol')?.value || state.optionChainSymbol || 'NIFTY';
+  state.optionChainSymbol = sym;
+  populateOptionExpirySelect(sym);
+  const exp = document.getElementById('oc-expiry')?.value || state.optionChainExpiry;
+  state.optionChainExpiry = exp;
+
+  const btn = document.getElementById('btn-oc-refresh');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Fetching...'; }
+  try {
+    if (!isDemoActive() && !state.marketQuotes.has(sym)) {
+      await runLiveQuoteTick(true);
+    }
+    await getOrFetchOptionChain(sym, { forceRefresh, expiryOverride: exp });
+    renderOptionChainPage();
+  } catch (err) {
+    alert(`Option Chain Error: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Fetch Angel One Chain'; }
+  }
+}
+
+function renderOptionChainPage() {
+  const symSel = document.getElementById('oc-symbol');
+  if (symSel) symSel.value = state.optionChainSymbol || 'NIFTY';
+  populateOptionExpirySelect(state.optionChainSymbol || 'NIFTY');
+
+  const tdEl = document.getElementById('oc-target-delta');
+  const ivEl = document.getElementById('oc-max-iv');
+  if (tdEl) tdEl.value = uiPrefs.greeksCfg?.targetDelta ?? 0.55;
+  if (ivEl) ivEl.value = uiPrefs.greeksCfg?.maxIV ?? 45;
+
+  const chain = state.optionChainsBySymbol.get(state.optionChainSymbol);
+  const badge = document.getElementById('oc-source-badge');
+  const sub = document.getElementById('oc-source-sub');
+  const kpiBox = document.getElementById('oc-kpi-strip');
+  const recoBox = document.getElementById('oc-greeks-reco');
+  const tbody = document.getElementById('oc-tbody');
+
+  if (!chain) {
+    if (badge) { badge.textContent = 'AWAITING CHAIN'; badge.className = 'badge b-neutral'; }
+    if (kpiBox) kpiBox.innerHTML = '';
+    if (recoBox) recoBox.innerHTML = '<span class="muted">Tap <strong>Fetch Angel One Chain</strong> to load strikes, OI, and Greeks.</span>';
+    return;
+  }
+
+  if (badge) {
+    badge.textContent = chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : (isDemoActive() ? 'DEMO GREEKS' : 'MODEL ESTIMATE');
+    badge.className = `badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}`;
+  }
+  if (sub) sub.textContent = `${chain.source} · Expiry ${chain.expiry} (${chain.dteDays}d DTE) · Spot-based SL/TP executed in Option Strike`;
+  const updEl = document.getElementById('oc-updated-meta');
+  if (updEl) updEl.textContent = `Updated ${fmtISTTime(chain.fetchedAt)} IST`;
+
+  const an = chain.analytics || {};
+  kpiBox.innerHTML = [
+    { lbl: `${chain.symbol} Spot`, val: Number.isFinite(chain.spot) ? chain.spot.toFixed(2) : '--', sub: `ATM ${chain.atmStrike}` },
+    { lbl: 'PCR (Put/Call OI)', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '', sub: an.pcr != null ? (an.pcr > 1 ? 'Bullish OI Support' : 'Bearish Call Resistance') : 'Connect Angel One for OI' },
+    { lbl: 'Max Pain', val: an.maxPain ? String(an.maxPain) : '--', sub: 'Option writer equilibrium' },
+    { lbl: 'ATM Straddle', val: an.atmStraddle ? `₹${an.atmStraddle}` : '--', sub: an.expectedMovePct ? `±${an.expectedMovePct}% move` : '--' },
+    { lbl: 'Call OI Wall (Res)', val: an.maxCallWall ? String(an.maxCallWall) : '--', cls: 'bear', sub: an.totalCallOI ? `Total ${(an.totalCallOI / 1e5).toFixed(1)}L` : '--' },
+    { lbl: 'Put OI Wall (Sup)', val: an.maxPutWall ? String(an.maxPutWall) : '--', cls: 'bull', sub: an.totalPutOI ? `Total ${(an.totalPutOI / 1e5).toFixed(1)}L` : '--' }
+  ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+
+  const pickCE = selectStrikeByGreeks(chain, 'LONG', uiPrefs.greeksCfg);
+  const pickPE = selectStrikeByGreeks(chain, 'SHORT', uiPrefs.greeksCfg);
+  recoBox.innerHTML = `
+    <div>
+      <strong>Greeks Optimal LONG (CE):</strong>
+      ${pickCE.ok ? `<span class="badge b-bull">${pickCE.strike} CE</span> <span class="num">₹${pickCE.leg.ltp} · Δ${pickCE.leg.delta} · Θ${pickCE.leg.theta} · IV ${pickCE.leg.iv}%</span>` : '--'}
+    </div>
+    <div>
+      <strong>Greeks Optimal SHORT (PE):</strong>
+      ${pickPE.ok ? `<span class="badge b-bear">${pickPE.strike} PE</span> <span class="num">₹${pickPE.leg.ltp} · Δ${pickPE.leg.delta} · Θ${pickPE.leg.theta} · IV ${pickPE.leg.iv}%</span>` : '--'}
+    </div>`;
+
+  const fmtOI = (v) => Number.isFinite(v) && v > 0 ? `${(v / 1000).toFixed(1)}k` : '--';
+  const fmtBA = (leg) => (Number.isFinite(leg?.bid) && Number.isFinite(leg?.ask)) ? `${leg.bid}/${leg.ask}` : '--';
+
+  tbody.innerHTML = chain.rows.map((r) => {
+    const ce = r.ce || {};
+    const pe = r.pe || {};
+    const ceItm = r.strike < chain.spot ? 'oc-itm-ce' : '';
+    const peItm = r.strike > chain.spot ? 'oc-itm-pe' : '';
+    const cePick = pickCE.ok && pickCE.strike === r.strike ? 'oc-picked-ce' : '';
+    const pePick = pickPE.ok && pickPE.strike === r.strike ? 'oc-picked-pe' : '';
+    return `
+      <tr class="${r.isATM ? 'oc-atm-row' : ''}">
+        <td class="${ceItm}"><button class="oc-buy-btn oc-buy-ce" data-oc-buy="CE" data-oc-strike="${r.strike}">BUY CE</button></td>
+        <td class="num ${ceItm}">${fmtOI(ce.oi)}</td>
+        <td class="num ${ceItm}">${Number.isFinite(ce.iv) ? ce.iv.toFixed(1) : '--'}</td>
+        <td class="num ${ceItm}" style="font-weight:700;">${Number.isFinite(ce.delta) ? ce.delta.toFixed(2) : '--'}</td>
+        <td class="num bear ${ceItm}">${Number.isFinite(ce.theta) ? ce.theta.toFixed(1) : '--'}</td>
+        <td class="num muted ${ceItm}">${Number.isFinite(ce.gamma) ? ce.gamma.toFixed(4) : '--'}</td>
+        <td class="num muted ${ceItm}">${fmtBA(ce)}</td>
+        <td class="num bull ${ceItm} ${cePick}" style="font-weight:800;">${Number.isFinite(ce.ltp) ? ce.ltp.toFixed(2) : '--'}</td>
+        <td class="num oc-center">${r.strike}${r.isATM ? ' ATM' : ''}</td>
+        <td class="num bear ${peItm} ${pePick}" style="font-weight:800;">${Number.isFinite(pe.ltp) ? pe.ltp.toFixed(2) : '--'}</td>
+        <td class="num muted ${peItm}">${fmtBA(pe)}</td>
+        <td class="num ${peItm}" style="font-weight:700;">${Number.isFinite(pe.delta) ? pe.delta.toFixed(2) : '--'}</td>
+        <td class="num bear ${peItm}">${Number.isFinite(pe.theta) ? pe.theta.toFixed(1) : '--'}</td>
+        <td class="num muted ${peItm}">${Number.isFinite(pe.gamma) ? pe.gamma.toFixed(4) : '--'}</td>
+        <td class="num ${peItm}">${Number.isFinite(pe.iv) ? pe.iv.toFixed(1) : '--'}</td>
+        <td class="num ${peItm}">${fmtOI(pe.oi)}</td>
+        <td class="${peItm}"><button class="oc-buy-btn oc-buy-pe" data-oc-buy="PE" data-oc-strike="${r.strike}">BUY PE</button></td>
+      </tr>`;
+  }).join('');
+
+  tbody.querySelectorAll('[data-oc-buy]').forEach((b) => {
+    b.onclick = () => {
+      const ot = b.dataset.ocBuy;
+      const st = Number(b.dataset.ocStrike);
+      const row = chain.rows.find((x) => x.strike === st);
+      const leg = ot === 'PE' ? row?.pe : row?.ce;
+      const inst = getInstrumentBySymbol(chain.symbol);
+      if (!leg || !inst) return;
+      openBrokerOptionOrderTicket({ inst, leg, chain, direction: ot === 'PE' ? 'SHORT' : 'LONG' });
+    };
+  });
+}
+
+// ---------- Strict Mode-Separated Clear Data Controller ----------
+function syncClearVaultStats() {
+  const fmt = (tm) => `${tm.getOpenTrades().length} open · ${tm.getClosedTrades().length} closed`;
+  const d = document.getElementById('clear-demo-stats');
+  const p = document.getElementById('clear-paper-stats');
+  const l = document.getElementById('clear-live-stats');
+  if (d) d.textContent = fmt(demoEngine.tradeManager);
+  if (p) p.textContent = fmt(tradeManager);
+  if (l) l.textContent = fmt(liveTradeManager);
+}
+
+async function clearModeDataPrompt(targetMode) {
+  const mode = String(targetMode || state.workspaceMode).toUpperCase();
+  if (mode === 'DEMO') {
+    if (!confirm('CLEAR DEMO DATA?\n\nDeletes ALL Demo open trades, closed history, and logs. Paper and Live vaults remain 100% untouched.')) return;
+    demoEngine.resetDemo(Number(document.getElementById('demo-capital')?.value) || 200000);
+    showToast({ type: 'NEW_SIGNAL', title: 'Demo Vault Cleared', body: 'All Demo trades & playback state reset cleanly.' });
+  } else if (mode === 'PAPER') {
+    if (!confirm('CLEAR PAPER TRADING DATA?\n\nDeletes ALL Paper open positions, closed history, order book, daily stats, and logs (including D1 Paper records if bound). Demo and Live vaults remain 100% untouched.')) return;
+    await execEngine.clearModeData({ clearWorkerD1: Boolean(state.workerUrl) });
+    showToast({ type: 'NEW_SIGNAL', title: 'Paper Vault Cleared', body: 'All Paper trades, orders, and logs cleared cleanly.' });
+  } else if (mode === 'LIVE') {
+    if (!confirm('CLEAR LIVE LOCAL LOGS & HISTORY?\n\nClears locally cached Live trade journal & logs (does NOT cancel or exit any real broker positions at Sahi).')) return;
+    await liveExecEngine.clearModeData({ clearWorkerD1: false });
+    showToast({ type: 'NEW_SIGNAL', title: 'Live Local Cache Cleared', body: 'Live local journal cleared without touching Sahi broker orders.' });
+  }
+  syncClearVaultStats();
+  renderAll();
+}
+
 // ---------- PAGE 3: LIVE SIGNALS (FIT-TO-SCREEN + SCENARIO VERDICT) ----------
 function computeSuggestedQtyPreview(sig) {
   const inst = getInstrumentBySymbol(sig.instrument) || { symbol: sig.instrument, category: sig.category || 'STOCK', lotSize: 1 };
@@ -1767,9 +2057,7 @@ async function executeSignalPrompt(sig) {
     if (!scopeCheck.ok) {
       showToast({ type: 'REJECTED_ORDER', title: 'Blocked by Trade List', body: scopeCheck.reason });
       if (isTradableIndexSpot(inst.symbol)) {
-        if (confirm(`${scopeCheck.reason}
-
-Open the Trading Instruments menu to add ${inst.symbol}?`)) {
+        if (confirm(`${scopeCheck.reason}\n\nOpen the Trading Instruments menu to add ${inst.symbol}?`)) {
           openTradingInstrumentsMenu();
         }
       } else {
@@ -1778,36 +2066,158 @@ Open the Trading Instruments menu to add ${inst.symbol}?`)) {
       return;
     }
   }
-  let optQuote = null;
+
   if (inst.category === 'INDEX') {
-    const defaultPrem = isDemoActive() ? Math.max(40, Number((sig.riskDistance * 1.8).toFixed(2))) : 180;
-    const premStr = prompt(`Index ${inst.symbol} executes via ${sig.refStrike} ${sig.optionBias} option.\nEnter actual option contract premium (Rs):`, String(defaultPrem));
-    if (!premStr) return;
-    const prem = Number(premStr);
-    if (!Number.isFinite(prem) || prem <= 0) { alert('Invalid option premium.'); return; }
-    optQuote = {
-      contractSymbol: `${inst.symbol}_${sig.refStrike}${sig.optionBias}`,
-      premium: prem,
-      sl: Number((prem * 0.85).toFixed(2)),
-      lotSize: inst.lotSize
-    };
-  }
-  if (state.workspaceMode === 'LIVE') {
-    if (!confirm(`Confirm LIVE broker order submission for ${sig.instrument} (${sig.direction}) via Sahi?`)) return;
-  }
-  const res = await ex.processConfirmedSignal(sig, inst, optQuote, isDemoActive() ? sig.timestamp : Date.now());
-  if (res.ok) {
-    if (res.trade) {
-      res.trade.underlyingEntryRef = sig.entry;
-      res.trade.lastMarkedPrice = res.trade.originalEntry;
-      activeTM().persist();
+    const gk = await resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerChain: false });
+    if (gk.ok) {
+      openBrokerOptionOrderTicket({
+        inst,
+        leg: gk.picked.leg,
+        chain: gk.chain,
+        signal: sig,
+        direction: sig.direction
+      });
+      return;
     }
+  }
+
+  const res = await ex.processConfirmedSignal(sig, inst, null, isDemoActive() ? sig.timestamp : Date.now());
+  if (res.ok) {
+    if (res.trade) { res.trade.lastMarkedPrice = res.trade.originalEntry; activeTM().persist(); ex.saveConfig(); }
     showToast({ type: 'ENTRY', title: `Executed (${ex.executionMode})`, body: `${sig.instrument} ${res.action}` });
   } else {
-    showToast({ type: 'REJECTED_ORDER', title: 'Signal Not Executed', body: res.reason });
     alert(`Rejected: ${res.reason}`);
   }
   renderAll();
+}
+
+function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, direction = null }) {
+  const dir = direction || (leg.optionType === 'PE' ? 'SHORT' : 'LONG');
+  const isSpotLong = dir === 'LONG';
+  const spotEntry = Number(signal?.entry || chain.spot || state.marketQuotes.get(inst.symbol)?.ltp || leg.strike);
+  const atrEst = Math.max(20, Number((state.dailyATR ? state.dailyATR * 0.14 : spotEntry * 0.0028).toFixed(2)));
+  const defSpotSL = Number((signal?.sl ?? (isSpotLong ? spotEntry - atrEst : spotEntry + atrEst)).toFixed(2));
+  const defSpotT1 = Number((signal?.t1 ?? (isSpotLong ? spotEntry + atrEst : spotEntry - atrEst)).toFixed(2));
+  const defSpotT2 = Number((signal?.t2 ?? (isSpotLong ? spotEntry + atrEst * 2 : spotEntry - atrEst * 2)).toFixed(2));
+  const defSpotT3 = Number((signal?.t3 ?? (isSpotLong ? spotEntry + atrEst * 3 : spotEntry - atrEst * 3)).toFixed(2));
+  const ex = activeExec();
+  const modeLabel = state.workspaceMode;
+
+  openModal(
+    `Broker Order Ticket [${modeLabel}] — BUY ${leg.tradingSymbol}`,
+    `
+      <div class="row" style="margin-bottom:4px;">
+        <div>
+          <span class="badge ${leg.optionType === 'CE' ? 'b-bull' : 'b-bear'}">BUY ${leg.optionType}</span>
+          <strong class="num" style="margin-left:5px;">${leg.tradingSymbol}</strong>
+        </div>
+        <span class="badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}">${chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : 'MODEL ESTIMATE'}</span>
+      </div>
+
+      <div class="panel" style="background:var(--bg-subtle);font-size:11.5px;">
+        <div class="grid-4">
+          <div><span class="muted">Option LTP</span><div class="num" style="font-weight:800;font-size:14px;">₹${leg.ltp ?? '--'}</div></div>
+          <div><span class="muted">Delta (Δ)</span><div class="num" style="font-weight:700;">${Number.isFinite(leg.delta) ? leg.delta.toFixed(3) : '--'}</div></div>
+          <div><span class="muted">Theta (Θ)</span><div class="num bear" style="font-weight:700;">${Number.isFinite(leg.theta) ? leg.theta.toFixed(2) : '--'}</div></div>
+          <div><span class="muted">IV / Gamma</span><div class="num">${Number.isFinite(leg.iv) ? leg.iv.toFixed(1) + '%' : '--'} / ${Number.isFinite(leg.gamma) ? leg.gamma.toFixed(4) : '--'}</div></div>
+        </div>
+        <div class="muted" style="font-size:10.5px;margin-top:5px;">
+          Spot SL/TP Rule: Stop-Loss &amp; T1/T2/T3 are tracked on <strong>${inst.symbol} Spot</strong>; order fills &amp; exits execute in <strong>${leg.tradingSymbol}</strong> (Lot ${inst.lotSize}).
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div><label class="field-lbl">Option Entry Price (₹)</label><input id="tk-opt-px" type="number" step="0.05" class="inp num" value="${leg.ltp || 100}" /></div>
+        <div><label class="field-lbl">${inst.symbol} Spot Ref</label><input id="tk-spot-entry" type="number" step="0.05" class="inp num" value="${spotEntry}" /></div>
+        <div><label class="field-lbl">${inst.symbol} Spot SL</label><input id="tk-spot-sl" type="number" step="0.05" class="inp num" value="${defSpotSL}" /></div>
+        <div><label class="field-lbl">Spot T1 (SL→Cost)</label><input id="tk-spot-t1" type="number" step="0.05" class="inp num" value="${defSpotT1}" /></div>
+        <div><label class="field-lbl">Spot T2 (SL→T1)</label><input id="tk-spot-t2" type="number" step="0.05" class="inp num" value="${defSpotT2}" /></div>
+        <div><label class="field-lbl">Spot T3 (Full Exit)</label><input id="tk-spot-t3" type="number" step="0.05" class="inp num" value="${defSpotT3}" /></div>
+      </div>
+
+      <div id="tk-greeks-preview" class="panel" style="background:var(--accent-soft);border-color:var(--accent-border);font-size:11.5px;"></div>
+    `,
+    `
+      <button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Cancel</button>
+      <button class="btn btn-sm ${leg.optionType === 'CE' ? 'btn-bull' : 'btn-bear'}" id="btn-tk-submit">Place ${modeLabel} Order (BUY ${leg.optionType})</button>
+    `
+  );
+
+  const computePreview = () => {
+    const optPx = Number(document.getElementById('tk-opt-px').value) || leg.ltp;
+    const sE = Number(document.getElementById('tk-spot-entry').value);
+    const sSL = Number(document.getElementById('tk-spot-sl').value);
+    const sT1 = Number(document.getElementById('tk-spot-t1').value);
+    const sT2 = Number(document.getElementById('tk-spot-t2').value);
+    const sT3 = Number(document.getElementById('tk-spot-t3').value);
+    const proj = projectOptionLevelsFromSpot({
+      spotEntry: sE, spotSL: sSL, spotT1: sT1, spotT2: sT2, spotT3: sT3,
+      optionLeg: { ...leg, ltp: optPx }, lotSize: inst.lotSize
+    });
+    const box = document.getElementById('tk-greeks-preview');
+    if (!proj || !box) return null;
+    const qtyRes = calculateTradeQuantity({
+      instrument: { ...inst, category: 'INDEX_OPT', symbol: proj.contractSymbol },
+      entryPrice: proj.premium, slPrice: proj.sl, strategyId: signal?.strategyId || 'SUPERTREND_PRO_V2', riskCfg: ex.riskCfg
+    });
+    box.innerHTML =
+      `<strong>Greeks Delta-Gamma Projection:</strong> Est. Option SL <strong class="num bear">₹${proj.sl}</strong> · ` +
+      `Est. Option T1/T2/T3 <strong class="num bull">₹${proj.t1} / ₹${proj.t2} / ₹${proj.t3}</strong><br/>` +
+      `Est. Risk/Lot: <strong class="num">₹${proj.estRiskPerLot.toLocaleString('en-IN')}</strong> · ` +
+      (qtyRes.ok
+        ? `Sized Quantity: <strong class="num bull">${qtyRes.lots} Lot (${qtyRes.quantity} qty) · Capital ₹${qtyRes.requiredCapital.toLocaleString('en-IN')}</strong>`
+        : `<span class="bear"><strong>Sizing Blocked:</strong> ${escapeHtml(qtyRes.reason)}</span>`);
+    return proj;
+  };
+
+  ['tk-opt-px', 'tk-spot-entry', 'tk-spot-sl', 'tk-spot-t1', 'tk-spot-t2', 'tk-spot-t3'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', computePreview);
+  });
+  computePreview();
+
+  document.getElementById('btn-tk-submit').onclick = async () => {
+    const proj = computePreview();
+    if (!proj) { alert('Invalid Spot/Option inputs.'); return; }
+    if (isLiveActive()) {
+      if (!chain.isLiveBrokerData) {
+        alert('LIVE execution blocked: connect Angel One SmartAPI first for verified live option chain quotes.');
+        return;
+      }
+      if (!confirm(`Confirm LIVE Sahi order: BUY ${proj.contractSymbol} @ ₹${proj.premium}?\nSpot SL: ${proj.spotTracking.initialSpotSL}`)) return;
+    }
+    const orderSignal = signal || {
+      id: `MANUAL_OC_${Date.now()}`,
+      strategyId: 'OPTION_CHAIN_GREEKS',
+      instrument: inst.symbol,
+      category: 'INDEX',
+      direction: dir,
+      optionBias: leg.optionType,
+      tier: 'MANUAL',
+      setup: 'GREEKS_CHAIN',
+      timestamp: Date.now(),
+      confirmed: true,
+      entry: proj.spotTracking.spotEntry,
+      sl: proj.spotTracking.initialSpotSL,
+      t1: proj.spotTracking.spotTargets.t1,
+      t2: proj.spotTracking.spotTargets.t2,
+      t3: proj.spotTracking.spotTargets.t3,
+      refStrike: leg.strike
+    };
+    const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, isDemoActive() ? orderSignal.timestamp : Date.now());
+    if (res.ok) {
+      if (res.trade) {
+        res.trade.underlyingEntryRef = proj.spotTracking.spotEntry;
+        res.trade.lastMarkedPrice = res.trade.originalEntry;
+        activeTM().persist();
+        ex.saveConfig();
+      }
+      closeModal('modal-generic');
+      showToast({ type: 'ENTRY', title: `Order Filled [${modeLabel}]`, body: `BUY ${proj.contractSymbol} @ ₹${res.order?.fillPrice || proj.premium}` });
+      renderAll();
+    } else {
+      alert(`Order Rejected: ${res.reason}`);
+    }
+  };
 }
 
 function renderSignals() {
@@ -2017,9 +2427,9 @@ function renderOpenTrades() {
           <td class="num">${ltp ?? '--'}</td>
           <td class="num">${t.remainingQuantity} / ${t.executedQuantity}</td>
           <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
-          <td class="num muted">${t.initialSL}</td>
-          <td class="num bear" style="font-weight:700;">${t.currentSL}</td>
-          <td class="num">${t.targets.t1} / ${t.targets.t2} / ${t.targets.t3}</td>
+          <td class="num muted">${t.spotTracking ? `Spot ${t.spotTracking.initialSpotSL}` : t.initialSL}${t.greeks ? `<div style="font-size:9.5px;">Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}</div>` : ''}</td>
+          <td class="num bear" style="font-weight:700;">${t.spotTracking ? `Spot ${t.spotTracking.currentSpotSL}` : t.currentSL}${t.spotTracking ? `<div class="muted" style="font-size:9.5px;">Opt ${t.currentSL}</div>` : ''}</td>
+          <td class="num">${t.spotTracking ? `${t.spotTracking.spotTargets.t1}/${t.spotTracking.spotTargets.t2}/${t.spotTracking.spotTargets.t3}<div class="muted" style="font-size:9.5px;">Spot Targets</div>` : `${t.targets.t1} / ${t.targets.t2} / ${t.targets.t3}`}</td>
           <td>
             <div class="tp-stepper">
               <span class="tp-step ${m.t1 ? 'hit' : ''}" title="T1 Hit -> SL to Entry Cost">T1${m.t1 ? '✓' : ''}</span>
@@ -2121,11 +2531,10 @@ function showTradeDetailModal(t) {
 
 // ---------- PAGE 5: TRADE HISTORY ----------
 function getTradesByModeFilter(modeFilter) {
-  if (modeFilter === 'DEMO') return demoEngine.tradeManager.getClosedTrades();
-  const realClosed = tradeManager.getClosedTrades();
-  if (modeFilter === 'PAPER') return realClosed.filter((t) => (t.executionMode || 'PAPER') === 'PAPER');
-  if (modeFilter === 'LIVE') return realClosed.filter((t) => t.executionMode === 'LIVE');
-  return realClosed;
+  const effective = (!modeFilter || modeFilter === 'ACTIVE' || modeFilter === 'NON_DEMO') ? state.workspaceMode : modeFilter;
+  if (effective === 'DEMO') return demoEngine.tradeManager.getClosedTrades();
+  if (effective === 'LIVE') return liveTradeManager.getClosedTrades();
+  return tradeManager.getClosedTrades();
 }
 
 function getFilteredHistoryTrades() {
@@ -2133,7 +2542,7 @@ function getFilteredHistoryTrades() {
   const from = document.getElementById('hist-from')?.value || '';
   const to = document.getElementById('hist-to')?.value || '';
   const strat = document.getElementById('hist-strategy')?.value || 'ALL';
-  const mode = document.getElementById('hist-mode')?.value || 'NON_DEMO';
+  const mode = document.getElementById('hist-mode')?.value || 'ACTIVE';
 
   return getTradesByModeFilter(mode).filter((t) => {
     if (strat !== 'ALL' && t.strategyId !== strat) return false;
@@ -2207,7 +2616,7 @@ document.getElementById('btn-export-csv')?.addEventListener('click', () => {
 
 // ---------- PAGE 6: ANALYTICS ----------
 function renderAnalytics() {
-  const modeF = document.getElementById('analytics-mode-filter')?.value || 'NON_DEMO';
+  const modeF = document.getElementById('analytics-mode-filter')?.value || 'ACTIVE';
   const trades = getTradesByModeFilter(modeF);
   const cap = modeF === 'DEMO' ? demoEngine.execEngine.riskCfg.availableCapital : execEngine.riskCfg.availableCapital;
   const a = computeAnalytics(trades, cap);
@@ -2824,6 +3233,7 @@ function syncSettingsInputs() {
   syncSoundIcon();
   syncSecurityUI();
   renderSettingsTradeLists();
+  syncClearVaultStats();
 
   syncAutomationControlsUI();
 
@@ -2910,6 +3320,7 @@ document.getElementById('btn-emg-exit-all')?.addEventListener('click', async () 
 });
 document.getElementById('btn-emg-kill-live')?.addEventListener('click', () => {
   execEngine.disableLiveMode();
+    liveExecEngine.disableLiveMode();
   switchWorkspaceMode('PAPER');
   reportEmergencyResult('Disable Live Trading', 'CONFIRMED', 'Switched to PAPER mode.');
 });
@@ -2932,9 +3343,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.5.0)', `
+  openModal('Documentation & Workstation Info (v2.6.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.5.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.6.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -2957,6 +3368,7 @@ document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
 document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
   openModal('Workspaces, Theme & Tools', `
     <div class="more-tile-grid">
+      <button class="more-tile" data-more-go="options"><span>Option Chain &amp; Greeks</span><span>Δ</span></button>
       <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
       <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
       <button class="more-tile" data-more-go="backtest"><span>SL Backtester (12)</span><span>★</span></button>
@@ -3350,13 +3762,61 @@ document.getElementById('btn-demo-reset')?.addEventListener('click', () => {
 
 // Paper Trading listeners
 document.getElementById('btn-activate-paper-mode')?.addEventListener('click', () => switchWorkspaceMode('PAPER'));
-document.getElementById('btn-paper-reset')?.addEventListener('click', () => {
-  if (!confirm('Clear local PAPER orders and daily paper stats? (Does not delete Live trades)')) return;
-  execEngine.paperAdapter.orders.clear();
-  execEngine.paperAdapter.positions.clear();
-  execEngine.dailyStats = execEngine._freshDailyStats();
-  execEngine.saveConfig();
-  renderAll();
+document.getElementById('btn-paper-reset')?.addEventListener('click', () => clearModeDataPrompt('PAPER'));
+document.getElementById('btn-clear-demo-all')?.addEventListener('click', () => clearModeDataPrompt('DEMO'));
+document.getElementById('btn-clear-paper-all')?.addEventListener('click', () => clearModeDataPrompt('PAPER'));
+document.getElementById('btn-clear-live-all')?.addEventListener('click', () => clearModeDataPrompt('LIVE'));
+document.getElementById('btn-hist-clear-mode')?.addEventListener('click', () => {
+  const m = document.getElementById('hist-mode')?.value || 'ACTIVE';
+  clearModeDataPrompt(m === 'ACTIVE' ? state.workspaceMode : m);
+});
+
+document.getElementById('oc-symbol')?.addEventListener('change', (e) => {
+  state.optionChainSymbol = e.target.value;
+  state.optionChainExpiry = '';
+  fetchOptionChainForUI(true);
+});
+document.getElementById('oc-expiry')?.addEventListener('change', (e) => {
+  state.optionChainExpiry = e.target.value;
+  fetchOptionChainForUI(true);
+});
+document.getElementById('btn-oc-refresh')?.addEventListener('click', () => fetchOptionChainForUI(true));
+document.getElementById('btn-oc-save-greeks')?.addEventListener('click', () => {
+  const td = Math.max(0.25, Math.min(0.80, Number(document.getElementById('oc-target-delta')?.value) || 0.55));
+  const miv = Math.max(15, Math.min(150, Number(document.getElementById('oc-max-iv')?.value) || 45));
+  uiPrefs.greeksCfg = { ...(uiPrefs.greeksCfg || DEFAULT_GREEKS_ENTRY_CONFIG), targetDelta: td, maxIV: miv };
+  saveUIPrefs();
+  renderOptionChainPage();
+  showToast({ type: 'NEW_SIGNAL', title: 'Greeks Entry Rules Saved', body: `Target Delta: ${td.toFixed(2)} · Max IV: ${miv}%` });
+});
+
+document.getElementById('btn-angel-login')?.addEventListener('click', async () => {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const clientcode = document.getElementById('angel-client-code')?.value.trim() || '';
+  const password = document.getElementById('angel-mpin')?.value.trim() || '';
+  const totp = document.getElementById('angel-totp')?.value.trim() || '';
+  if (!clientcode || !password || !totp) { alert('Enter Angel One Client Code, MPIN, and 6-digit TOTP.'); return; }
+  const out = document.getElementById('angel-test-out');
+  if (out) out.textContent = 'Authenticating Angel One SmartAPI...';
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.workerApiKey) headers['X-API-Key'] = state.workerApiKey;
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/angel/login`, {
+      method: 'POST', headers, body: JSON.stringify({ clientcode, password, totp })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) throw new Error(d.error || `HTTP ${res.status}`);
+    document.getElementById('angel-mpin').value = '';
+    document.getElementById('angel-totp').value = '';
+    state.conn.angel = { state: 'connected', detail: 'Authenticated via TOTP until midnight IST' };
+    if (out) out.textContent = 'CONNECTED: Angel One session active until midnight IST.';
+    renderTopbarStatuses();
+    soundEngine.playTune('ENTRY', true);
+    showToast({ type: 'ENTRY', title: 'Angel One Connected', body: 'Live Candles, Option Chain & Greeks unlocked until midnight IST.' });
+  } catch (err) {
+    if (out) out.textContent = `Login failed: ${err.message}`;
+    alert(`Angel One Login Failed: ${err.message}`);
+  }
 });
 
 // Settings listeners (Every save propagates globally)
@@ -3382,8 +3842,11 @@ document.getElementById('btn-save-worker')?.addEventListener('click', () => {
   localStorage.setItem('st_worker_url', state.workerUrl);
   localStorage.setItem('st_worker_api_key', state.workerApiKey);
   tradeManager.setWorkerUrl(state.workerUrl, state.workerApiKey);
+  liveTradeManager.setWorkerUrl(state.workerUrl, state.workerApiKey);
   execEngine.liveAdapter.workerUrl = state.workerUrl.replace(/\/+$/, '');
   execEngine.liveAdapter.apiSecret = state.workerApiKey;
+  liveExecEngine.liveAdapter.workerUrl = state.workerUrl.replace(/\/+$/, '');
+  liveExecEngine.liveAdapter.apiSecret = state.workerApiKey;
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
   configurePolling();
   verifyWorkerHealth(false);
@@ -3444,7 +3907,9 @@ document.getElementById('btn-save-risk')?.addEventListener('click', () => {
   r.maxPerInstrumentExposure = Number(document.getElementById('cfg-max-inst').value) || 100000;
   r.maxPerStrategyExposure = Number(document.getElementById('cfg-max-strat').value) || 150000;
   execEngine.paperAdapter.riskCfg = r;
+  liveExecEngine.riskCfg = { ...r };
   execEngine.saveConfig();
+  liveExecEngine.saveConfig();
   showToast({ type: 'NEW_SIGNAL', title: 'Risk Settings Applied', body: `Propagated across Dashboard, Signals & Execution.` });
   renderAll();
 });
@@ -3458,7 +3923,9 @@ document.getElementById('btn-save-qty')?.addEventListener('click', () => {
   r.spreadBps = Number(document.getElementById('cfg-spread-bps').value) ?? 5;
   r.slippageBps = Number(document.getElementById('cfg-slippage-bps').value) ?? 5;
   execEngine.paperAdapter.riskCfg = r;
+  liveExecEngine.riskCfg = { ...r };
   execEngine.saveConfig();
+  liveExecEngine.saveConfig();
   showToast({ type: 'NEW_SIGNAL', title: 'Quantity Settings Applied', body: `Mode: ${r.quantityMode} synced across Signals & Paper desk.` });
   renderAll();
 });
@@ -3568,6 +4035,7 @@ function renderCurrentPage() {
   switch (state.activePage) {
     case 'dashboard': renderDashboard(); break;
     case 'scanner': renderScanner(); break;
+    case 'options': if (!state.optionChainsBySymbol.has(state.optionChainSymbol)) fetchOptionChainForUI(false); else renderOptionChainPage(); break;
     case 'signals': renderSignals(); break;
     case 'trades': renderOpenTrades(); break;
     case 'history': renderHistory(); break;
@@ -3800,7 +4268,7 @@ document.getElementById('btn-sec-save-policy')?.addEventListener('click', () => 
 
 // Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
 if (securityLock.shouldLockOnBoot()) securityLock.lockNow();
-tradeManager.restoreAndReconcile().then(async () => {
+Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReconcile()]).then(async () => {
   syncSettingsInputs();
   renderAll();
   if (state.workerUrl) verifyWorkerHealth(true);

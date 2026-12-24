@@ -151,10 +151,24 @@ export function resolveExecutionContract(signal, instrument, optionQuote = null)
     const optType = signal.direction === 'LONG' ? 'CE' : 'PE';
     const optSL = Number.isFinite(optionQuote.sl) ? optionQuote.sl : Number((optionQuote.premium * 0.85).toFixed(2));
     const risk = Math.max(1, Number((optionQuote.premium - optSL).toFixed(2)));
+    const t1Opt = Number.isFinite(optionQuote.t1) ? optionQuote.t1 : Number((optionQuote.premium + risk * 1.0).toFixed(2));
+    const t2Opt = Number.isFinite(optionQuote.t2) ? optionQuote.t2 : Number((optionQuote.premium + risk * 2.0).toFixed(2));
+    const t3Opt = Number.isFinite(optionQuote.t3) ? optionQuote.t3 : Number((optionQuote.premium + risk * 3.0).toFixed(2));
+    const spotTracking = optionQuote.spotTracking || (
+      Number.isFinite(signal.entry) && Number.isFinite(signal.sl) && Number.isFinite(signal.t1)
+        ? {
+            spotEntry: signal.entry,
+            initialSpotSL: signal.sl,
+            currentSpotSL: signal.sl,
+            spotTargets: { t1: signal.t1, t2: signal.t2, t3: signal.t3 }
+          }
+        : null
+    );
     return {
       ok: true,
       execInstrument: {
         symbol: optionQuote.contractSymbol || `${instrument.symbol}_${signal.refStrike}${optType}`,
+        symbolToken: optionQuote.symbolToken || null,
         underlying: instrument.symbol,
         category: 'INDEX_OPT',
         exchange: instrument.exchange === 'BSE' ? 'BFO' : 'NFO',
@@ -167,9 +181,11 @@ export function resolveExecutionContract(signal, instrument, optionQuote = null)
       execSide: 'BUY',
       entryPrice: optionQuote.premium,
       slPrice: optSL,
-      t1: Number((optionQuote.premium + risk * 1.0).toFixed(2)),
-      t2: Number((optionQuote.premium + risk * 2.0).toFixed(2)),
-      t3: Number((optionQuote.premium + risk * 3.0).toFixed(2))
+      t1: t1Opt,
+      t2: t2Opt,
+      t3: t3Opt,
+      greeks: optionQuote.greeks || null,
+      spotTracking
     };
   }
 
@@ -345,6 +361,37 @@ export class UnifiedExecutionEngine {
       if (this.dailyStats.realizedPnL <= -Math.abs(this.riskCfg.maxDailyLoss)) {
         this._emitNotification('DAILY_LOSS_LIMIT', 'Daily Loss Limit Breached', `Net P&L Rs ${this.dailyStats.realizedPnL} reached limit -Rs ${this.riskCfg.maxDailyLoss}`);
       }
+    }
+    return res;
+  }
+
+
+  /**
+   * Evaluate live Index Spot + live Option Strike LTP for dual Spot-SL/TP option trades.
+   */
+  evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp) {
+    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp);
+    if (!res.ok) return res;
+    if (res.actions?.includes('T1_REACHED_SL_TO_COST')) {
+      this._emitNotification('T1', `Spot T1 Hit: ${res.trade.instrument}`, `Spot SL trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1_${tradeId}`);
+    }
+    if (res.actions?.includes('T2_REACHED_SL_TO_T1')) {
+      this._emitNotification('T2', `Spot T2 Hit: ${res.trade.instrument}`, `Spot SL trailed to T1 (${res.trade.spotTracking?.currentSpotSL})`, `T2_${tradeId}`);
+    }
+    if (res.action === 'CLOSED' && res.trade) {
+      const t = res.trade;
+      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg);
+      t.charges = charges;
+      t.netPnL = Number((t.realizedPnL - charges).toFixed(2));
+      this._ensureTodayStats();
+      this.dailyStats.realizedPnL = Number((this.dailyStats.realizedPnL + t.netPnL).toFixed(2));
+      this.dailyStats.totalCharges = Number((this.dailyStats.totalCharges + charges).toFixed(2));
+      if (t.netPnL >= 0) this.dailyStats.wins++; else this.dailyStats.losses++;
+      this.tradeManager.persist();
+      this.saveConfig();
+
+      const evtType = String(res.reason || '').includes('T3') ? 'T3' : 'SL_HIT';
+      this._emitNotification(evtType, `${res.reason}: ${t.instrument}`, `Exited Option @ ${t.exitPrice} | Net P&L: ₹${t.netPnL}`, `CLOSE_${tradeId}`);
     }
     return res;
   }
@@ -605,7 +652,9 @@ export class UnifiedExecutionEngine {
       sl: contract.slPrice,
       t1: contract.t1,
       t2: contract.t2,
-      t3: contract.t3
+      t3: contract.t3,
+      greeks: contract.greeks || null,
+      spotTracking: contract.spotTracking || null
     };
 
     const opened = this.tradeManager.openTradeFromSignal(execSignal, ord.filledQty, ord.orderId);
@@ -616,10 +665,17 @@ export class UnifiedExecutionEngine {
     opened.trade.underlyingDirection = signal.direction;
     opened.trade.quantityMode = qtyRes.mode;
     opened.trade.lots = qtyRes.lots;
+    if (contract.execInstrument.symbolToken) opened.trade.symbolToken = contract.execInstrument.symbolToken;
+    if (contract.execInstrument.strike) opened.trade.strike = contract.execInstrument.strike;
+    if (contract.execInstrument.expiry) opened.trade.expiry = contract.execInstrument.expiry;
+    if (contract.execInstrument.optionType) opened.trade.optionType = contract.execInstrument.optionType;
+    if (contract.greeks) opened.trade.greeks = contract.greeks;
+    if (contract.spotTracking) opened.trade.spotTracking = contract.spotTracking;
     if (meta.previousTradeId) opened.trade.reversedFromTradeId = meta.previousTradeId;
 
     this.dailyStats.tradesToday++;
     this.tradeManager.persist();
+    this.saveConfig();
     this._log('INFO', 'ORDER_FILLED', `[${this.executionMode}] Filled ${ord.side} ${ord.symbol} x${ord.filledQty} @ ${ord.fillPrice}`);
     this._emitNotification('ENTRY', `Entry Filled [${this.executionMode}]: ${ord.symbol}`, `${ord.side} x${ord.filledQty} @ ${ord.fillPrice} | SL ${contract.slPrice}`, `ENTRY_${ord.orderId}`);
     return { ok: true, action: 'EXECUTED', trade: opened.trade, order: ord };
@@ -628,11 +684,15 @@ export class UnifiedExecutionEngine {
   saveConfig() {
     try {
       if (typeof localStorage !== 'undefined') {
+        const savedOrders = Array.from(this.paperAdapter.orders.values()).slice(-150);
+        const savedPositions = Array.from(this.paperAdapter.positions.entries());
         localStorage.setItem(this.storageKey, JSON.stringify({
           riskCfg: this.riskCfg,
           autoReversalEnabled: this.autoReversalEnabled,
           dailyStats: this.dailyStats,
-          executionLogs: this.executionLogs.slice(0, 120)
+          executionLogs: this.executionLogs.slice(0, 150),
+          paperOrders: savedOrders,
+          paperPositions: savedPositions
         }));
       }
     } catch (_) {}
@@ -648,11 +708,29 @@ export class UnifiedExecutionEngine {
           if (typeof p.autoReversalEnabled === 'boolean') this.autoReversalEnabled = p.autoReversalEnabled;
           if (p.dailyStats) this.dailyStats = p.dailyStats;
           if (Array.isArray(p.executionLogs)) this.executionLogs = p.executionLogs;
+          if (Array.isArray(p.paperOrders)) {
+            this.paperAdapter.orders.clear();
+            p.paperOrders.forEach((o) => { if (o?.orderId) this.paperAdapter.orders.set(o.orderId, o); });
+          }
+          if (Array.isArray(p.paperPositions)) {
+            this.paperAdapter.positions = new Map(p.paperPositions);
+          }
         }
       }
     } catch (_) {}
     // Enforce safety invariant: NEVER auto-reactivate LIVE mode on restart
     this.executionMode = this.isDemoIsolated ? 'DEMO' : 'PAPER';
     this.paperAdapter.riskCfg = this.riskCfg;
+  }
+
+  async clearModeData({ clearWorkerD1 = false } = {}) {
+    await this.tradeManager.clearAllData({ clearWorkerD1 });
+    this.paperAdapter.orders.clear();
+    this.paperAdapter.positions.clear();
+    this.processedEventIds.clear();
+    this.executionLogs = [];
+    this.dailyStats = this._freshDailyStats();
+    this.saveConfig();
+    return { ok: true, mode: this.tradeManager.modeTag };
   }
 }

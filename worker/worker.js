@@ -1,21 +1,20 @@
-// Cloudflare Worker (Production v2.2.0):
-// - Preserves ALL existing endpoints: /api/health, /api/notify, /api/backup, /api/trades,
-//   /api/trades/sync, /api/angel/*, /api/broker/*, /?symbol=..., TradeCoordinator DO, Cron monitor.
-// - Adds ultra-fast batch quote endpoint `/api/quotes?symbols=...` (350ms micro-cache) for
-//   sub-second (0.5s / 1s) broker-style live index & watchlist streaming.
+// Cloudflare Worker (Production v2.6.0):
+// - Real Angel One SmartAPI Option Chain + Option Greeks + Batch Quote + Daily TOTP Login
+// - Mode-separated Cloudflare D1 Trade Persistence (PAPER vs LIVE never clash) + Clear endpoint
+// - Sahi Trade API v1 Read-Only Direct + Mandatory Static-IP VPS Execution Gateway
+// - Fast Batch Index Quotes (/api/quotes) + Extended 5m Historical Candles + Cron Monitor + Durable Object
 
 const SAHI_DIRECT_BASE = 'https://direct.sahi.com/v1';
 const ANGEL_BASE = 'https://apiconnect.angelone.in';
 
-// Short isolate micro-cache so rapid 0.5s/1s polling stays fast and avoids hammering upstreams
-const QUOTE_CACHE = new Map(); // key -> { ts, payload }
+const QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
+const SCRIP_CACHE = new Map(); // key -> { ts, items }
+const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
+let runtimeAngelSession = null; // { jwtToken, feedToken, clientName, expiresAt }
 
 export class TradeCoordinator {
-  constructor(state) {
-    this.state = state;
-  }
-
+  constructor(state) { this.state = state; }
   async fetch(request) {
     const u = new URL(request.url);
     if (u.pathname === '/lock' && request.method === 'POST') {
@@ -39,8 +38,7 @@ export class TradeCoordinator {
 
 function checkAuth(request, env) {
   if (!env?.APP_API_SECRET) return true;
-  const provided = request.headers.get('X-API-Key') || '';
-  return provided === env.APP_API_SECRET;
+  return (request.headers.get('X-API-Key') || '') === env.APP_API_SECRET;
 }
 
 async function logAudit(env, source, message) {
@@ -49,6 +47,39 @@ async function logAudit(env, source, message) {
     await env.DB.prepare('INSERT INTO error_logs (source, message, created_at) VALUES (?, ?, ?)')
       .bind(source, String(message).slice(0, 500), Date.now()).run();
   } catch (_) {}
+}
+
+async function getAngelJwt(env) {
+  if (runtimeAngelSession?.jwtToken && runtimeAngelSession.expiresAt > Date.now()) {
+    return runtimeAngelSession.jwtToken;
+  }
+  if (env?.DB) {
+    try {
+      const row = await env.DB.prepare("SELECT v FROM app_kv WHERE k = 'angel_session'").first();
+      if (row?.v) {
+        const parsed = JSON.parse(row.v);
+        if (parsed.jwtToken && parsed.expiresAt > Date.now()) {
+          runtimeAngelSession = parsed;
+          return parsed.jwtToken;
+        }
+      }
+    } catch (_) {}
+  }
+  return env?.ANGEL_JWT_TOKEN || '';
+}
+
+function angelHeaders(env, jwt) {
+  return {
+    'Authorization': `Bearer ${jwt}`,
+    'X-PrivateKey': env.ANGEL_API_KEY,
+    'X-UserType': 'USER',
+    'X-SourceID': 'WEB',
+    'X-ClientLocalIP': '127.0.0.1',
+    'X-ClientPublicIP': '127.0.0.1',
+    'X-MACAddress': '00:00:00:00:00:00',
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
 }
 
 async function sendTelegram(env, chatId, text) {
@@ -65,14 +96,11 @@ async function sendTelegram(env, chatId, text) {
 
 async function sendEmail(env, to, subject, text) {
   if (!env?.RESEND_API_KEY || !env?.EMAIL_FROM || !to) {
-    return { ok: false, reason: 'Email provider secrets (RESEND_API_KEY / EMAIL_FROM) not configured' };
+    return { ok: false, reason: 'Email provider secrets not configured' };
   }
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
+    headers: { 'Authorization': `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ from: env.EMAIL_FROM, to: [to], subject, text })
   });
   return { ok: res.ok, status: res.status };
@@ -80,16 +108,13 @@ async function sendEmail(env, to, subject, text) {
 
 async function dispatchNotifications(env, payload) {
   const { eventId, type, title, body, telegram, email } = payload;
-
   if (env?.DB && eventId) {
     const exists = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(eventId).first();
     if (exists) return { ok: true, duplicate: true };
   }
-
   const msg = `<b>${title}</b>\n${body}`;
   const results = { ok: true, telegram: null, email: null };
   const channels = [];
-
   if (telegram) {
     results.telegram = await sendTelegram(env, telegram.chatId, msg);
     if (results.telegram.ok) channels.push('TELEGRAM');
@@ -98,11 +123,9 @@ async function dispatchNotifications(env, payload) {
     results.email = await sendEmail(env, email.to, title, body);
     if (results.email.ok) channels.push('EMAIL');
   }
-
   if (env?.DB && eventId) {
-    await env.DB.prepare(
-      'INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)'
-    ).bind(eventId, type || 'EVENT', channels.join(',') || 'NONE', Date.now()).run();
+    await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)')
+      .bind(eventId, type || 'EVENT', channels.join(',') || 'NONE', Date.now()).run();
   }
   return results;
 }
@@ -113,21 +136,15 @@ function getSahiToken(env) {
 
 async function callSahiRead(env, path) {
   const token = getSahiToken(env);
-  if (!token) {
-    return { ok: false, status: 503, error: 'SAHI_ACCESS_TOKEN secret is not configured in Cloudflare Worker.' };
-  }
+  if (!token) return { ok: false, status: 503, error: 'SAHI_ACCESS_TOKEN secret is not configured in Cloudflare Worker.' };
   try {
     const res = await fetch(`${SAHI_DIRECT_BASE}${path}`, {
       method: 'GET',
       headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' }
     });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401) {
-      return { ok: false, status: 401, authExpired: true, error: 'Sahi access token expired (tokens reset daily at 06:00 AM IST).' };
-    }
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: data.message || data.error || `Sahi HTTP ${res.status}`, raw: data };
-    }
+    if (res.status === 401) return { ok: false, status: 401, authExpired: true, error: 'Sahi access token expired (resets 06:00 AM IST).' };
+    if (!res.ok) return { ok: false, status: res.status, error: data.message || data.error || `Sahi HTTP ${res.status}`, raw: data };
     return { ok: true, status: res.status, data };
   } catch (err) {
     return { ok: false, status: 502, error: `Sahi upstream error: ${err.message}` };
@@ -136,26 +153,23 @@ async function callSahiRead(env, path) {
 
 async function callSahiStaticIpGateway(env, actionPath, body) {
   const token = getSahiToken(env);
-  if (!token) {
-    return { ok: false, status: 503, error: 'SAHI_ACCESS_TOKEN secret is not configured in Cloudflare Worker.' };
-  }
+  if (!token) return { ok: false, status: 503, error: 'SAHI_ACCESS_TOKEN secret is not configured in Cloudflare Worker.' };
   if (!env?.SAHI_EXECUTION_GATEWAY_URL || env?.SAHI_STATIC_IP_VERIFIED !== 'true') {
     return {
       ok: false,
       status: 412,
-      error: 'Sahi order placement/modification/cancellation requires a registered Static IP (403 IP_NOT_ALLOWED on dynamic Cloudflare IPs). Configure SAHI_EXECUTION_GATEWAY_URL on a static-IP VPS and set SAHI_STATIC_IP_VERIFIED=true.'
+      error: 'Sahi order placement/modification/cancellation requires a registered Static IP (403 IP_NOT_ALLOWED on dynamic Cloudflare IPs). Configure SAHI_EXECUTION_GATEWAY_URL and SAHI_STATIC_IP_VERIFIED=true.'
     };
   }
   const gwUrl = env.SAHI_EXECUTION_GATEWAY_URL.replace(/\/+$/, '');
   const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` };
   if (env.SAHI_GATEWAY_SECRET) headers['X-Gateway-Secret'] = env.SAHI_GATEWAY_SECRET;
-
   try {
     const res = await fetch(`${gwUrl}${actionPath}`, { method: 'POST', headers, body: JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       await logAudit(env, 'SAHI_GATEWAY', `${actionPath} failed (${res.status}): ${data.error || data.message || 'unknown'}`);
-      return { ok: false, status: res.status, error: data.error || data.message || `Static-IP Gateway HTTP ${res.status}`, raw: data };
+      return { ok: false, status: res.status, error: data.error || data.message || `Gateway HTTP ${res.status}`, raw: data };
     }
     return { ok: true, status: res.status, ...data };
   } catch (err) {
@@ -182,27 +196,18 @@ async function fetchYahooFastQuote(ySym) {
     yahoo: ySym,
     ltp: Number.isFinite(ltp) ? ltp : null,
     prevClose: Number.isFinite(prevClose) ? prevClose : null,
-    change,
-    changePct,
-    high: Number.isFinite(Number(meta.regularMarketDayHigh)) ? Number(meta.regularMarketDayHigh) : null,
-    low: Number.isFinite(Number(meta.regularMarketDayLow)) ? Number(meta.regularMarketDayLow) : null,
+    change, changePct,
     volume: vols.length ? vols[vols.length - 1] : (Number(meta.regularMarketVolume) || 0),
     marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : Date.now()
   };
 }
 
 async function fetchAngelBatchQuotes(env, exchangeTokens) {
-  if (!env?.ANGEL_API_KEY || !env?.ANGEL_JWT_TOKEN) return null;
+  const jwt = await getAngelJwt(env);
+  if (!env?.ANGEL_API_KEY || !jwt) return null;
   const res = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/market/v1/quote/`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
-      'X-PrivateKey': env.ANGEL_API_KEY,
-      'X-UserType': 'USER',
-      'X-SourceID': 'WEB',
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
+    headers: angelHeaders(env, jwt),
     body: JSON.stringify({ mode: 'FULL', exchangeTokens })
   });
   const d = await res.json().catch(() => ({}));
@@ -210,52 +215,235 @@ async function fetchAngelBatchQuotes(env, exchangeTokens) {
   return d.data.fetched;
 }
 
+/**
+ * Assemble a REAL Angel One Option Chain (Live FULL Quotes + Live Option Greeks)
+ * using official SmartAPI endpoints:
+ * 1) /rest/secure/angelbroking/marketData/v1/optionGreek
+ * 2) /rest/secure/angelbroking/order/v1/searchScrip (cached 10m to resolve exact NFO/BFO strike tokens)
+ * 3) /rest/secure/angelbroking/market/v1/quote/ (mode: FULL for LTP, OI, Volume, Bid/Ask depth)
+ */
+async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep = 50, strikesEachSide = 8 }) {
+  const jwt = await getAngelJwt(env);
+  if (!env?.ANGEL_API_KEY || !jwt) {
+    return { ok: false, status: 503, error: 'Angel One SmartAPI not authenticated. Configure ANGEL_API_KEY + ANGEL_JWT_TOKEN or sign in via Settings -> Angel One TOTP Login.' };
+  }
+
+  const headers = angelHeaders(env, jwt);
+  const fnoExch = symbol === 'SENSEX' ? 'BFO' : 'NFO';
+  const spotMap = {
+    NIFTY: { ex: 'NSE', tok: '99926000' },
+    BANKNIFTY: { ex: 'NSE', tok: '99926009' },
+    FINNIFTY: { ex: 'NSE', tok: '99926037' },
+    MIDCPNIFTY: { ex: 'NSE', tok: '99926074' },
+    SENSEX: { ex: 'BSE', tok: '99919000' }
+  };
+
+  // 1. Live Spot LTP from Angel One (falls back to spotHint if needed)
+  let spot = Number(spotHint) || 0;
+  const sm = spotMap[symbol];
+  if (sm) {
+    try {
+      const sq = await fetchAngelBatchQuotes(env, { [sm.ex]: [sm.tok] });
+      if (sq?.[0]?.ltp) spot = Number(sq[0].ltp);
+    } catch (_) {}
+  }
+  if (!Number.isFinite(spot) || spot <= 0) {
+    return { ok: false, status: 400, error: `Unable to determine live Spot price for ${symbol}.` };
+  }
+
+  const atmStrike = Math.round(spot / strikeStep) * strikeStep;
+  const targetStrikes = [];
+  const half = Math.max(4, Math.min(10, Number(strikesEachSide) || 8));
+  for (let k = -half; k <= half; k++) targetStrikes.push(atmStrike + k * strikeStep);
+
+  // 2. Fetch official Angel One Option Greeks (POST /marketData/v1/optionGreek)
+  const greeksByKey = new Map();
+  let greeksFromAngel = false;
+  try {
+    const grRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/marketData/v1/optionGreek`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: symbol, expirydate: expiry })
+    });
+    const grJson = await grRes.json().catch(() => ({}));
+    if (grRes.ok && grJson.status && Array.isArray(grJson.data)) {
+      greeksFromAngel = true;
+      for (const item of grJson.data) {
+        const st = Math.round(Number(item.strikePrice));
+        const ot = String(item.optionType || '').toUpperCase();
+        if (!Number.isFinite(st) || (ot !== 'CE' && ot !== 'PE')) continue;
+        greeksByKey.set(`${st}_${ot}`, {
+          delta: Number(item.delta),
+          gamma: Number(item.gamma),
+          theta: Number(item.theta),
+          vega: Number(item.vega),
+          iv: Number(item.impliedVolatility),
+          tradeVolume: Number(item.tradeVolume) || 0
+        });
+      }
+    }
+  } catch (_) {}
+
+  // 3. Resolve exact NFO/BFO symboltokens for ATM ± half strikes via searchScrip (cached 10 min)
+  const shortExp = expiry.slice(0, 5) + expiry.slice(-2); // e.g. 29DEC26
+  const scripKey = `${fnoExch}:${symbol}${shortExp}`;
+  let scripList = SCRIP_CACHE.get(scripKey);
+  if (!scripList || (Date.now() - scripList.ts) > SCRIP_CACHE_TTL_MS) {
+    const srRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/order/v1/searchScrip`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ exchange: fnoExch, searchscrip: `${symbol}${shortExp}` })
+    });
+    const srJson = await srRes.json().catch(() => ({}));
+    if (srRes.ok && srJson.status && Array.isArray(srJson.data)) {
+      scripList = { ts: Date.now(), items: srJson.data };
+      SCRIP_CACHE.set(scripKey, scripList);
+    } else {
+      scripList = { ts: Date.now(), items: [] };
+    }
+  }
+
+  const tokenByKey = new Map();
+  const symByToken = new Map();
+  const batchTokens = [];
+
+  for (const st of targetStrikes) {
+    for (const ot of ['CE', 'PE']) {
+      const exactTsym = `${symbol}${shortExp}${st}${ot}`;
+      const found = scripList.items.find((x) => String(x.tradingsymbol || '').toUpperCase() === exactTsym)
+        || scripList.items.find((x) => {
+          const ts = String(x.tradingsymbol || '').toUpperCase();
+          return ts.startsWith(symbol) && ts.endsWith(`${st}${ot}`);
+        });
+      if (found && found.symboltoken) {
+        const tok = String(found.symboltoken);
+        tokenByKey.set(`${st}_${ot}`, { token: tok, tradingSymbol: found.tradingsymbol });
+        symByToken.set(tok, { strike: st, optionType: ot, tradingSymbol: found.tradingsymbol });
+        if (batchTokens.length < 50) batchTokens.push(tok);
+      }
+    }
+  }
+
+  // 4. Fetch real FULL quotes (LTP, OI, Volume, Bid/Ask) in ONE 50-symbol batch call
+  const quoteByKey = new Map();
+  if (batchTokens.length) {
+    const fetched = await fetchAngelBatchQuotes(env, { [fnoExch]: batchTokens });
+    if (Array.isArray(fetched)) {
+      for (const q of fetched) {
+        const meta = symByToken.get(String(q.symbolToken));
+        if (!meta) continue;
+        const bestBid = Number(q.depth?.buy?.[0]?.price) || null;
+        const bestAsk = Number(q.depth?.sell?.[0]?.price) || null;
+        quoteByKey.set(`${meta.strike}_${meta.optionType}`, {
+          tradingSymbol: meta.tradingSymbol,
+          symbolToken: String(q.symbolToken),
+          ltp: Number(q.ltp),
+          bid: bestBid,
+          ask: bestAsk,
+          oi: Number(q.opnInterest) || 0,
+          volume: Number(q.tradeVolume) || 0,
+          netChange: Number(q.netChange) || 0,
+          percentChange: Number(q.percentChange) || 0
+        });
+      }
+    }
+  }
+
+  if (!quoteByKey.size && !greeksByKey.size) {
+    return {
+      ok: false,
+      status: 404,
+      error: `No live Angel One option contracts returned for ${symbol} expiry ${expiry}. Verify expiry date or Angel One JWT session.`
+    };
+  }
+
+  const rows = targetStrikes.map((st) => {
+    const buildLeg = (ot) => {
+      const k = `${st}_${ot}`;
+      const q = quoteByKey.get(k);
+      const g = greeksByKey.get(k);
+      const tk = tokenByKey.get(k);
+      return {
+        tradingSymbol: q?.tradingSymbol || tk?.tradingSymbol || `${symbol}${shortExp}${st}${ot}`,
+        symbolToken: q?.symbolToken || tk?.token || null,
+        strike: st,
+        optionType: ot,
+        ltp: q?.ltp ?? null,
+        bid: q?.bid ?? null,
+        ask: q?.ask ?? null,
+        oi: q?.oi ?? null,
+        volume: q?.volume ?? g?.tradeVolume ?? null,
+        netChange: q?.netChange ?? null,
+        percentChange: q?.percentChange ?? null,
+        iv: g?.iv ?? null,
+        delta: g?.delta ?? null,
+        gamma: g?.gamma ?? null,
+        theta: g?.theta ?? null,
+        vega: g?.vega ?? null
+      };
+    };
+    return { strike: st, ce: buildLeg('CE'), pe: buildLeg('PE') };
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    source: greeksFromAngel ? 'LIVE (Angel One SmartAPI + Greeks)' : 'LIVE LTP (Angel One + BS Greeks)',
+    symbol,
+    expiry,
+    spot,
+    atmStrike,
+    rows,
+    timestamp: Date.now()
+  };
+}
+
 async function runScheduledReconciliation(env) {
   if (!env?.DB) return;
   const rows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING')").all();
   const openTrades = (rows.results || []).map((r) => JSON.parse(r.payload_json));
   if (!openTrades.length) return;
-
   const yahooMap = { NIFTY: '^NSEI', BANKNIFTY: '^NSEBANK', FINNIFTY: 'NIFTY_FIN_SERVICE.NS', SENSEX: '^BSESN', MIDCPNIFTY: 'NIFTY_MID_SELECT.NS' };
 
   for (const t of openTrades) {
     try {
-      const ySym = yahooMap[t.instrument] || (t.instrument.includes('_') ? null : `${t.instrument}.NS`);
+      const refSym = t.underlying || t.instrument;
+      const ySym = yahooMap[refSym] || (refSym.includes('_') ? null : `${refSym}.NS`);
       if (!ySym) continue;
       const q = await fetchYahooFastQuote(ySym);
       const ltp = q.ltp;
       if (!Number.isFinite(ltp)) continue;
 
-      const isLong = t.direction === 'LONG';
+      const isLong = (t.underlyingDirection || t.direction) === 'LONG';
+      const st = t.spotTracking;
+      const curSL = st ? st.currentSpotSL : t.currentSL;
+      const tgts = st ? st.spotTargets : t.targets;
+      const refEntry = st ? st.spotEntry : t.originalEntry;
       let changed = false;
       let alertEvent = null;
 
-      if (isLong ? ltp <= t.currentSL : ltp >= t.currentSL) {
-        t.status = 'CLOSED';
-        t.exitPrice = t.currentSL;
+      if (isLong ? ltp <= curSL : ltp >= curSL) {
+        t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice || t.currentSL;
         t.exitReason = t.achievedMilestones?.t1 ? 'TRAILING_SL_HIT' : 'SL_HIT';
-        t.remainingQuantity = 0;
+        t.remainingQuantity = 0; changed = true;
+        alertEvent = { type: 'SL_HIT', title: `SL Hit: ${t.instrument}`, body: `Spot ${ltp} hit SL ${curSL}` };
+      } else if (isLong ? ltp >= tgts.t3 : ltp <= tgts.t3) {
+        t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice || t.targets.t3;
+        t.exitReason = 'T3_TARGET'; t.achievedMilestones = { t1: true, t2: true, t3: true };
+        t.remainingQuantity = 0; changed = true;
+        alertEvent = { type: 'T3', title: `T3 Full Exit: ${t.instrument}`, body: `Spot ${ltp} hit T3 ${tgts.t3}` };
+      } else if ((isLong ? ltp >= tgts.t2 : ltp <= tgts.t2) && !t.achievedMilestones?.t2) {
+        t.achievedMilestones.t1 = true; t.achievedMilestones.t2 = true;
+        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, tgts.t1) : Math.min(st.currentSpotSL, tgts.t1);
+        t.currentSL = Math.max(t.currentSL, t.targets.t1);
         changed = true;
-        alertEvent = { type: 'SL_HIT', title: `SL Hit: ${t.instrument}`, body: `Closed @ ${t.currentSL} (LTP ${ltp})` };
-      } else if (isLong ? ltp >= t.targets.t3 : ltp <= t.targets.t3) {
-        t.status = 'CLOSED';
-        t.exitPrice = t.targets.t3;
-        t.exitReason = 'T3_TARGET';
-        t.achievedMilestones = { t1: true, t2: true, t3: true };
-        t.remainingQuantity = 0;
-        changed = true;
-        alertEvent = { type: 'T3', title: `T3 Full Exit: ${t.instrument}`, body: `Exited @ ${t.targets.t3}` };
-      } else if ((isLong ? ltp >= t.targets.t2 : ltp <= t.targets.t2) && !t.achievedMilestones?.t2) {
+        alertEvent = { type: 'SL_TO_T1', title: `T2 Hit: ${t.instrument}`, body: `SL trailed to T1` };
+      } else if ((isLong ? ltp >= tgts.t1 : ltp <= tgts.t1) && !t.achievedMilestones?.t1) {
         t.achievedMilestones.t1 = true;
-        t.achievedMilestones.t2 = true;
-        t.currentSL = isLong ? Math.max(t.currentSL, t.targets.t1) : Math.min(t.currentSL, t.targets.t1);
+        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
+        t.currentSL = Math.max(t.currentSL, t.originalEntry);
         changed = true;
-        alertEvent = { type: 'SL_TO_T1', title: `T2 Hit: ${t.instrument}`, body: `SL trailed to T1 (${t.currentSL})` };
-      } else if ((isLong ? ltp >= t.targets.t1 : ltp <= t.targets.t1) && !t.achievedMilestones?.t1) {
-        t.achievedMilestones.t1 = true;
-        t.currentSL = isLong ? Math.max(t.currentSL, t.originalEntry) : Math.min(t.currentSL, t.originalEntry);
-        changed = true;
-        alertEvent = { type: 'SL_TO_COST', title: `T1 Hit: ${t.instrument}`, body: `SL trailed to Entry (${t.currentSL})` };
+        alertEvent = { type: 'SL_TO_COST', title: `T1 Hit: ${t.instrument}`, body: `SL trailed to Cost` };
       }
 
       if (changed) {
@@ -263,11 +451,7 @@ async function runScheduledReconciliation(env) {
         await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
           .bind(t.status, JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
         if (alertEvent) {
-          await dispatchNotifications(env, {
-            eventId: `CRON_${t.tradeId}_${alertEvent.type}`,
-            ...alertEvent,
-            telegram: { chatId: env.TELEGRAM_CHAT_ID }
-          });
+          await dispatchNotifications(env, { eventId: `CRON_${t.tradeId}_${alertEvent.type}`, ...alertEvent, telegram: { chatId: env.TELEGRAM_CHAT_ID } });
         }
       }
     } catch (err) {
@@ -281,7 +465,7 @@ export default {
     const cors = {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
     };
 
@@ -290,24 +474,27 @@ export default {
 
     // Health check
     if (u.pathname === '/api/health') {
+      const jwt = await getAngelJwt(env);
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.5.0',
+        version: '2.6.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
         emailConfigured: Boolean(env?.RESEND_API_KEY),
         brokerConfigured: Boolean(getSahiToken(env)),
-        angelConfigured: Boolean(env?.ANGEL_API_KEY && env?.ANGEL_JWT_TOKEN),
+        angelConfigured: Boolean(env?.ANGEL_API_KEY && jwt),
+        angelApiKeyBound: Boolean(env?.ANGEL_API_KEY),
         sahiConfigured: Boolean(getSahiToken(env)),
         sahiStaticIpGatewayConfigured: Boolean(env?.SAHI_EXECUTION_GATEWAY_URL),
         sahiStaticIpVerified: env?.SAHI_STATIC_IP_VERIFIED === 'true',
         batchQuotesSupported: true,
+        optionChainSupported: true,
         timestamp: Date.now()
       }), { status: 200, headers: cors });
     }
 
-    // Fast Batch Live Quotes (Public read-only market quotes for 0.5s/1s live ticker)
+    // Fast Batch Live Quotes
     if (u.pathname === '/api/quotes' && request.method === 'GET') {
       const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^NSEBANK,NIFTY_FIN_SERVICE.NS,^BSESN,^INDIAVIX')
         .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
@@ -316,12 +503,9 @@ export default {
       if (cached && (Date.now() - cached.ts) < QUOTE_CACHE_TTL_MS) {
         return new Response(JSON.stringify({ ...cached.payload, cached: true }), { status: 200, headers: cors });
       }
-
       const settled = await Promise.allSettled(rawSyms.map((s) => fetchYahooFastQuote(s)));
       const quotes = {};
-      settled.forEach((res, idx) => {
-        if (res.status === 'fulfilled') quotes[rawSyms[idx]] = res.value;
-      });
+      settled.forEach((res, idx) => { if (res.status === 'fulfilled') quotes[rawSyms[idx]] = res.value; });
       const payload = { ok: true, source: 'WORKER (Yahoo Fast)', quotes, timestamp: Date.now() };
       QUOTE_CACHE.set(cacheKey, { ts: Date.now(), payload });
       return new Response(JSON.stringify(payload), { status: 200, headers: cors });
@@ -333,64 +517,77 @@ export default {
       }
     }
 
-    // Angel One Batch Live Quote (when Angel One JWT is bound)
+    // Angel One Daily TOTP Login (stores daily JWT in Worker memory + D1 app_kv — API key remains a Worker secret!)
+    if (u.pathname === '/api/angel/login' && request.method === 'POST') {
+      if (!env?.ANGEL_API_KEY) {
+        return new Response(JSON.stringify({ ok: false, error: 'ANGEL_API_KEY secret is not configured in Cloudflare Worker.' }), { status: 503, headers: cors });
+      }
+      const { clientcode, password, totp } = await request.json().catch(() => ({}));
+      if (!clientcode || !password || !totp) {
+        return new Response(JSON.stringify({ ok: false, error: 'Provide clientcode, MPIN (password), and 6-digit TOTP.' }), { status: 400, headers: cors });
+      }
+      try {
+        const res = await fetch(`${ANGEL_BASE}/rest/auth/angelbroking/user/v1/loginByPassword`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'X-UserType': 'USER',
+            'X-SourceID': 'WEB',
+            'X-ClientLocalIP': '127.0.0.1',
+            'X-ClientPublicIP': '127.0.0.1',
+            'X-MACAddress': '00:00:00:00:00:00',
+            'X-PrivateKey': env.ANGEL_API_KEY
+          },
+          body: JSON.stringify({ clientcode, password, totp })
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.status || !d.data?.jwtToken) {
+          return new Response(JSON.stringify({ ok: false, error: d.message || `Angel One login failed (HTTP ${res.status})` }), { status: 401, headers: cors });
+        }
+        // Sessions expire at midnight IST
+        const ist = new Date(Date.now() + 19800000);
+        const midnightIstUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + 1, 0, 0, 0) - 19800000;
+        const sess = { jwtToken: d.data.jwtToken, feedToken: d.data.feedToken || '', clientcode, expiresAt: midnightIstUtc };
+        runtimeAngelSession = sess;
+        if (env?.DB) {
+          await env.DB.prepare("INSERT OR REPLACE INTO app_kv (k, v, updated_at) VALUES ('angel_session', ?, ?)")
+            .bind(JSON.stringify(sess), Date.now()).run().catch(() => {});
+        }
+        return new Response(JSON.stringify({ ok: true, state: 'CONNECTED', message: 'Angel One SmartAPI authenticated until midnight IST.' }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
+
+    // Angel One Real Option Chain + Greeks
+    if (u.pathname === '/api/angel/option-chain' && request.method === 'GET') {
+      const symbol = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
+      const expiry = (u.searchParams.get('expiry') || '').toUpperCase();
+      const spotHint = Number(u.searchParams.get('spot') || 0);
+      const strikeStep = Number(u.searchParams.get('step') || 50);
+      const strikesEachSide = Number(u.searchParams.get('strikes') || 8);
+      if (!expiry) return new Response(JSON.stringify({ ok: false, error: 'Missing expiry (DDMMMYYYY).' }), { status: 400, headers: cors });
+      const out = await buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep, strikesEachSide });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
+    }
+
+    // Angel One Batch Live Quote
     if (u.pathname === '/api/angel/quotes' && request.method === 'POST') {
       const body = await request.json().catch(() => ({}));
       const fetched = await fetchAngelBatchQuotes(env, body.exchangeTokens || {});
-      if (!fetched) {
-        return new Response(JSON.stringify({ ok: false, error: 'Angel One batch quote unavailable' }), { status: 503, headers: cors });
-      }
+      if (!fetched) return new Response(JSON.stringify({ ok: false, error: 'Angel One batch quote unavailable' }), { status: 503, headers: cors });
       return new Response(JSON.stringify({ ok: true, source: 'LIVE (Angel One)', fetched, timestamp: Date.now() }), { status: 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/notify' && request.method === 'POST') {
-      const payload = await request.json();
-      const res = await dispatchNotifications(env, payload);
-      return new Response(JSON.stringify(res), { status: 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/backup' && request.method === 'GET') {
-      if (!env?.DB) return new Response(JSON.stringify({ error: 'D1 DB not bound' }), { status: 503, headers: cors });
-      const trades = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC').all();
-      const errors = await env.DB.prepare('SELECT * FROM error_logs ORDER BY created_at DESC LIMIT 50').all();
-      return new Response(JSON.stringify({
-        exportedAt: new Date().toISOString(),
-        trades: (trades.results || []).map((r) => JSON.parse(r.payload_json)),
-        recentErrors: errors.results || []
-      }), { status: 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/trades' && request.method === 'GET') {
-      if (!env?.DB) return new Response(JSON.stringify({ trades: [], warning: 'D1 DB not bound' }), { status: 200, headers: cors });
-      const rows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 200').all();
-      return new Response(JSON.stringify({ trades: (rows.results || []).map((r) => JSON.parse(r.payload_json)) }), { status: 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/trades/sync' && request.method === 'POST') {
-      if (!env?.DB) return new Response(JSON.stringify({ ok: false, error: 'D1 DB not bound' }), { status: 503, headers: cors });
-      const { trades = [] } = await request.json();
-      const stmt = env.DB.prepare(
-        'INSERT INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(trade_id) DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at'
-      );
-      const batch = trades.map((t) => stmt.bind(t.tradeId, t.strategyId, t.instrument, t.direction, t.status, JSON.stringify(t), t.timestamps?.updatedAt || Date.now()));
-      if (batch.length) await env.DB.batch(batch);
-      return new Response(JSON.stringify({ ok: true, synced: batch.length }), { status: 200, headers: cors });
     }
 
     // Angel One Status & Candles
     if (u.pathname === '/api/angel/status') {
-      if (!env?.ANGEL_API_KEY || !env?.ANGEL_JWT_TOKEN) {
-        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One SmartAPI secrets not configured in Worker.' }), { status: 200, headers: cors });
+      const jwt = await getAngelJwt(env);
+      if (!env?.ANGEL_API_KEY || !jwt) {
+        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One SmartAPI not authenticated.' }), { status: 200, headers: cors });
       }
       try {
-        const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/user/v1/getProfile`, {
-          headers: {
-            'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
-            'X-PrivateKey': env.ANGEL_API_KEY,
-            'X-UserType': 'USER', 'X-SourceID': 'WEB', 'Accept': 'application/json'
-          }
-        });
+        const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/user/v1/getProfile`, { headers: angelHeaders(env, jwt) });
         const d = await r.json().catch(() => ({}));
         if (r.status === 401 || d.errorcode === 'AG8001' || d.errorcode === 'AG8002') {
           return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d.message || 'Angel One JWT expired.' }), { status: 200, headers: cors });
@@ -407,8 +604,9 @@ export default {
     }
 
     if (u.pathname === '/api/angel/candles') {
-      if (!env?.ANGEL_API_KEY || !env?.ANGEL_JWT_TOKEN) {
-        return new Response(JSON.stringify({ ok: false, error: 'Angel One SmartAPI secrets not configured in Worker.' }), { status: 503, headers: cors });
+      const jwt = await getAngelJwt(env);
+      if (!env?.ANGEL_API_KEY || !jwt) {
+        return new Response(JSON.stringify({ ok: false, error: 'Angel One SmartAPI not authenticated.' }), { status: 503, headers: cors });
       }
       const exchange = u.searchParams.get('exchange') || 'NSE';
       const symboltoken = u.searchParams.get('symboltoken') || '';
@@ -423,12 +621,7 @@ export default {
       try {
         const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
           method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${env.ANGEL_JWT_TOKEN}`,
-            'X-PrivateKey': env.ANGEL_API_KEY,
-            'X-UserType': 'USER', 'X-SourceID': 'WEB',
-            'Content-Type': 'application/json', 'Accept': 'application/json'
-          },
+          headers: angelHeaders(env, jwt),
           body: JSON.stringify({ exchange, symboltoken, interval, fromdate: fmt(from), todate: fmt(now) })
         });
         const d = await r.json().catch(() => ({}));
@@ -450,18 +643,75 @@ export default {
       }
     }
 
+    if (u.pathname === '/api/notify' && request.method === 'POST') {
+      return new Response(JSON.stringify(await dispatchNotifications(env, await request.json())), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/backup' && request.method === 'GET') {
+      if (!env?.DB) return new Response(JSON.stringify({ error: 'D1 DB not bound' }), { status: 503, headers: cors });
+      const trades = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC').all();
+      const errors = await env.DB.prepare('SELECT * FROM error_logs ORDER BY created_at DESC LIMIT 50').all();
+      return new Response(JSON.stringify({
+        exportedAt: new Date().toISOString(),
+        trades: (trades.results || []).map((r) => JSON.parse(r.payload_json)),
+        recentErrors: errors.results || []
+      }), { status: 200, headers: cors });
+    }
+
+    // Mode-separated D1 Trades endpoints (PAPER vs LIVE never clash!)
+    if (u.pathname === '/api/trades' && request.method === 'GET') {
+      if (!env?.DB) return new Response(JSON.stringify({ trades: [], d1Bound: false, warning: 'D1 DB not bound' }), { status: 200, headers: cors });
+      const modeFilter = (u.searchParams.get('mode') || '').toUpperCase();
+      const rows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 300').all();
+      let trades = (rows.results || []).map((r) => JSON.parse(r.payload_json));
+      if (modeFilter === 'PAPER' || modeFilter === 'LIVE') {
+        trades = trades.filter((t) => (t.executionMode || 'PAPER').toUpperCase() === modeFilter);
+      }
+      return new Response(JSON.stringify({ trades, d1Bound: true }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/trades/sync' && request.method === 'POST') {
+      if (!env?.DB) return new Response(JSON.stringify({ ok: false, d1Bound: false, error: 'D1 DB not bound' }), { status: 503, headers: cors });
+      const { trades = [], mode = null } = await request.json();
+      const stmt = env.DB.prepare(
+        'INSERT INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(trade_id) DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at'
+      );
+      const batch = trades.map((t) => {
+        const enriched = mode && !t.executionMode ? { ...t, executionMode: mode } : t;
+        return stmt.bind(enriched.tradeId, enriched.strategyId, enriched.instrument, enriched.direction, enriched.status, JSON.stringify(enriched), enriched.timestamps?.updatedAt || Date.now());
+      });
+      if (batch.length) await env.DB.batch(batch);
+      return new Response(JSON.stringify({ ok: true, synced: batch.length }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/trades/clear' && (request.method === 'POST' || request.method === 'DELETE')) {
+      if (!env?.DB) return new Response(JSON.stringify({ ok: true, d1Bound: false, cleared: 0 }), { status: 200, headers: cors });
+      const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};
+      const mode = String(body.mode || u.searchParams.get('mode') || '').toUpperCase();
+      if (mode !== 'PAPER' && mode !== 'LIVE') {
+        return new Response(JSON.stringify({ ok: false, error: 'Specify mode=PAPER or mode=LIVE.' }), { status: 400, headers: cors });
+      }
+      const rows = await env.DB.prepare('SELECT trade_id, payload_json FROM trades').all();
+      const toDelete = (rows.results || []).filter((r) => {
+        try { return (JSON.parse(r.payload_json).executionMode || 'PAPER').toUpperCase() === mode; } catch (_) { return false; }
+      }).map((r) => r.trade_id);
+      if (toDelete.length) {
+        const delStmt = env.DB.prepare('DELETE FROM trades WHERE trade_id = ?');
+        await env.DB.batch(toDelete.map((id) => delStmt.bind(id)));
+      }
+      return new Response(JSON.stringify({ ok: true, mode, cleared: toDelete.length }), { status: 200, headers: cors });
+    }
+
     // Sahi Broker Gateway
     if (u.pathname === '/api/broker/status') {
       const hasToken = Boolean(getSahiToken(env));
       const gwConfigured = Boolean(env?.SAHI_EXECUTION_GATEWAY_URL);
       const ipVerified = env?.SAHI_STATIC_IP_VERIFIED === 'true';
-      if (!hasToken) {
-        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', staticIpVerified: ipVerified, gatewayConfigured: gwConfigured, error: 'SAHI_ACCESS_TOKEN not configured in Worker.' }), { status: 200, headers: cors });
-      }
+      if (!hasToken) return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', staticIpVerified: ipVerified, gatewayConfigured: gwConfigured, error: 'SAHI_ACCESS_TOKEN not configured.' }), { status: 200, headers: cors });
       const probe = await callSahiRead(env, '/profile');
       return new Response(JSON.stringify({
-        ok: probe.ok,
-        state: probe.ok ? 'CONNECTED' : (probe.authExpired ? 'AUTH_EXPIRED' : 'ERROR'),
+        ok: probe.ok, state: probe.ok ? 'CONNECTED' : (probe.authExpired ? 'AUTH_EXPIRED' : 'ERROR'),
         staticIpVerified: ipVerified, gatewayConfigured: gwConfigured,
         profile: probe.ok ? probe.data : null, error: probe.ok ? null : probe.error
       }), { status: 200, headers: cors });
@@ -517,14 +767,13 @@ export default {
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
 
-    // Single-symbol Yahoo OHLC proxy (supports both range=5d/1mo AND period1/period2 for up to 55d 5m backtesting)
+    // Yahoo OHLC proxy (supports range=5d/1mo AND period1/period2 for 55d backtesting)
     const symbol = u.searchParams.get('symbol') || '^NSEI';
     const fast = u.searchParams.get('fast') === '1';
     const range = fast ? '1d' : (u.searchParams.get('range') || '5d');
     const interval = fast ? '1m' : (u.searchParams.get('interval') || '5m');
     const p1 = u.searchParams.get('period1');
     const p2 = u.searchParams.get('period2');
-
     try {
       const timeQs = (p1 && p2)
         ? `period1=${encodeURIComponent(p1)}&period2=${encodeURIComponent(p2)}`
