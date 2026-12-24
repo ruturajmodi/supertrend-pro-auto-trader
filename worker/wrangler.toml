@@ -30,3 +30,7 @@ new_sqlite_classes = ["TradeCoordinator"]
 # - SAHI_EXECUTION_GATEWAY_URL     (HTTPS URL of your static-IP VPS execution proxy)
 # - SAHI_GATEWAY_SECRET            (shared secret between Worker and your static-IP VPS)
 # - SAHI_STATIC_IP_VERIFIED        ("true" ONLY after whitelisting VPS static IP in Sahi API Dashboard)
+# - VAPID_PUBLIC_KEY               (optional: for native closed-app PWA Web Push)
+# - VAPID_PRIVATE_KEY              (optional: P-256 private d component for Web Push)
+# - VAPID_SUBJECT                  (optional: mailto:you@example.com)
+# - NTFY_TOPIC                     (optional: default ntfy.sh topic for closed-app Android alerts)

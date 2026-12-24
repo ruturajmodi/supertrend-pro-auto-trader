@@ -16,6 +16,7 @@ export const DEFAULT_NOTIF_PREFS = Object.freeze({
   pushEnabled: false,
   telegramEnabled: false,
   telegramChatId: '',
+  ntfyTopic: '',
   emailEnabled: false,
   emailTo: '',
   enabledEvents: Object.fromEntries(NOTIFICATION_EVENTS.map((e) => [e, true]))
@@ -88,6 +89,44 @@ export class NotificationManager {
     return { ok: granted, permission: perm };
   }
 
+
+  async subscribeBackgroundWebPush() {
+    if (!this.workerUrl) return { ok: false, reason: 'Configure Cloudflare Worker URL first.' };
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+      return { ok: false, reason: 'Browser PushManager not supported on this browser.' };
+    }
+    const permRes = await this.requestPushPermission();
+    if (!permRes.ok) return permRes;
+
+    try {
+      const vRes = await fetch(`${this.workerUrl}/api/push/vapid-public`, { cache: 'no-store' });
+      const vData = await vRes.json().catch(() => ({}));
+      if (!vRes.ok || !vData.ok || !vData.publicKey) {
+        return { ok: true, localPushOnly: true, reason: 'Browser push granted! To wake app when closed, bind VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY in Worker (or enter an ntfy / Telegram target).' };
+      }
+
+      const b64 = vData.publicKey.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+      const bin = atob(b64 + pad);
+      const appKey = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) appKey[i] = bin.charCodeAt(i);
+
+      const reg = await navigator.serviceWorker.ready;
+      if (reg.active) reg.active.postMessage({ type: 'SET_WORKER_URL', workerUrl: this.workerUrl });
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (this.apiSecret) headers['X-API-Key'] = this.apiSecret;
+      const sRes = await fetch(`${this.workerUrl}/api/push/subscribe`, {
+        method: 'POST', headers, body: JSON.stringify(sub.toJSON())
+      });
+      if (!sRes.ok) return { ok: false, reason: `Failed to register push subscription (HTTP ${sRes.status})` };
+      return { ok: true, backgroundPushActive: true };
+    } catch (err) {
+      return { ok: false, reason: err.message };
+    }
+  }
+
   async _showSystemNotification(title, body, dedupKey, data) {
     if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
       return false;
@@ -155,7 +194,7 @@ export class NotificationManager {
     }
 
     // 4. Backend Worker Dispatch (Telegram & Email — strictly skipped for Demo localOnly events)
-    if (!localOnly && this.workerUrl && (this.prefs.telegramEnabled || this.prefs.emailEnabled)) {
+    if (!localOnly && this.workerUrl && (this.prefs.telegramEnabled || this.prefs.emailEnabled || this.prefs.ntfyTopic)) {
       try {
         const headers = { 'Content-Type': 'application/json' };
         if (this.apiSecret) headers['X-API-Key'] = this.apiSecret;
@@ -168,13 +207,16 @@ export class NotificationManager {
             title,
             body,
             telegram: this.prefs.telegramEnabled ? { chatId: this.prefs.telegramChatId } : null,
-            email: this.prefs.emailEnabled ? { to: this.prefs.emailTo } : null
+            email: this.prefs.emailEnabled ? { to: this.prefs.emailTo } : null,
+            ntfyTopic: this.prefs.ntfyTopic || ''
           })
         });
         if (res.ok) {
           const out = await res.json();
           if (out.telegram?.ok) record.channels.push('TELEGRAM');
           if (out.email?.ok) record.channels.push('EMAIL');
+          if (out.ntfy?.ok) record.channels.push('NTFY');
+          if (out.webPush?.ok) record.channels.push('WEBPUSH');
         }
       } catch (_) {}
     }

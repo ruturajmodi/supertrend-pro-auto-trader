@@ -1386,22 +1386,19 @@ tbody tr:last-child td { border-bottom: none; }
 }
 
 @media (max-width: 960px) {
-  /* Compact horizontal-scroll KPI strip on mobile so Chart & Live Levels sit immediately above the fold */
+  /* Zero-scroll Mobile Cockpit: crisp 2-column grid immediately showing Net, Realised, Unrealised P&L & Active Trades */
   #dash-kpi-strip.kpi-strip {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scroll-snap-type: x proximity;
-    gap: 8px;
-    padding-bottom: 4px;
-    scrollbar-width: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    margin-bottom: 7px;
   }
-  #dash-kpi-strip.kpi-strip::-webkit-scrollbar { display: none; }
   #dash-kpi-strip .kpi-card {
-    flex: 0 0 156px;
-    scroll-snap-align: start;
+    padding: 8px 9px;
   }
+  #dash-kpi-strip .kpi-card.kpi-secondary { display: none; }
+  #dash-kpi-strip.show-all-kpis .kpi-card.kpi-secondary { display: block; }
+  .mob-kpi-more-wrap { display: flex; }
 
   /* Market overview 2-col crisp broker tiles OR horizontal scroll on small phones */
   .market-strip {
@@ -1501,4 +1498,76 @@ tbody tr:last-child td { border-bottom: none; }
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
+}
+
+
+/* ========== v2.8.0 Above-the-Fold Active Trade Bar & Cloud 24x7 Engine ========== */
+.mob-kpi-more-wrap {
+  display: none;
+  justify-content: flex-end;
+  margin: -3px 0 8px;
+}
+
+.active-trade-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.active-trade-pill {
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  border-left: 3.5px solid var(--accent);
+  border-radius: var(--radius-md);
+  padding: 8px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  box-shadow: var(--shadow-xs);
+}
+.active-trade-pill.is-idle {
+  border-color: var(--border-subtle);
+  border-left-color: var(--neutral);
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+.active-trade-pill.is-profit { border-left-color: var(--bull); }
+.active-trade-pill.is-loss { border-left-color: var(--bear); }
+
+.cloud-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bull-soft);
+  color: var(--bull-text);
+  border: 1px solid var(--bull-border);
+}
+.cloud-status-pill.is-offline {
+  background: var(--neutral-soft);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+}
+
+@media (max-width: 960px) {
+  /* Reorder Dashboard top on Mobile so KPIs (Realised/Unrealised/Net P&L) + Active Trade sit FIRST with zero scrolling! */
+  #page-dashboard {
+    display: flex;
+    flex-direction: column;
+  }
+  #dash-top-cockpit { order: 1; }
+  #page-dashboard > .page-header { order: 2; margin-top: 2px; }
+  #automation-control-bar { order: 3; }
+  #dash-market-overview { order: 4; }
+  #page-dashboard > .dash-main-grid { order: 5; }
+  #dash-strategy-cards { order: 6; }
+  #page-dashboard > .grid-2 { order: 7; }
+
+  .active-trade-pill { padding: 8px 10px; }
 }

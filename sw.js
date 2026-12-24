@@ -1,4 +1,4 @@
-const CACHE_NAME = 'st-pro-workstation-v2.7.0';
+const CACHE_NAME = 'st-pro-workstation-v2.8.0';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/icon.svg',
   './css/tokens.css', './css/workstation.css',
@@ -6,8 +6,17 @@ const ASSETS = [
   './js/clean-levels.js', './js/trade-manager.js', './js/quantity-risk.js',
   './js/execution-engine.js', './js/notifications.js',
   './js/chart-engine.js', './js/analytics-engine.js', './js/demo-engine.js',
-  './js/sound-engine.js', './js/security-lock.js', './js/backtest-engine.js', './js/option-chain-engine.js'
+  './js/sound-engine.js', './js/security-lock.js', './js/backtest-engine.js',
+  './js/option-chain-engine.js'
 ];
+
+let savedWorkerUrl = '';
+
+self.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'SET_WORKER_URL') {
+    savedWorkerUrl = String(e.data.workerUrl || '').replace(/\/+$/, '');
+  }
+});
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(ASSETS)).catch(() => {}));
@@ -36,21 +45,35 @@ self.addEventListener('fetch', (e) => {
   );
 });
 
+// Background Web Push handler — wakes up Android Chrome even when the app is completely closed!
 self.addEventListener('push', (event) => {
-  let payload = { title: 'Supertrend Pro Alert', body: 'New trading event received.' };
-  try {
-    if (event.data) payload = event.data.json();
-  } catch (_) {
-    if (event.data) payload.body = event.data.text();
-  }
-  event.waitUntil(
-    self.registration.showNotification(payload.title || 'Supertrend Pro', {
+  event.waitUntil((async () => {
+    let payload = { title: 'Supertrend Pro Alert', body: 'New background trading update — tap to open.' };
+    try {
+      if (event.data) {
+        const txt = event.data.text();
+        if (txt) {
+          try { payload = JSON.parse(txt); } catch (_) { payload.body = txt; }
+        }
+      } else if (savedWorkerUrl) {
+        const r = await fetch(`${savedWorkerUrl}/api/cloud/latest-alert`, { cache: 'no-store' });
+        if (r.ok) {
+          const d = await r.json();
+          if (d?.alert?.title) payload = d.alert;
+        }
+      }
+    } catch (_) {}
+
+    await self.registration.showNotification(payload.title || 'Supertrend Pro', {
       body: payload.body || '',
       icon: './assets/icon.svg',
-      tag: payload.eventId || 'st-pro-push',
+      badge: './assets/icon.svg',
+      vibrate: [120, 50, 120, 50, 180],
+      renotify: true,
+      tag: payload.eventId || 'st-pro-bg-push',
       data: payload.data || {}
-    })
-  );
+    });
+  })());
 });
 
 self.addEventListener('notificationclick', (event) => {

@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.7.0)
+// js/app.js — Institutional Workstation Controller (v2.8.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -131,6 +131,8 @@ const state = {
   optionChainSymbol: 'NIFTY',
   optionChainExpiry: '',
   optionChainsBySymbol: new Map(),
+  cloudStatus: null,
+  showAllMobileKpis: false,
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
   scanFilter: 'ALL',
   scanSort: { key: 'symbol', asc: true },
@@ -747,6 +749,7 @@ function updateTradingInstruments(nextSymbols, { silentToast = false } = {}) {
   liveExecEngine.setTradeInstrumentScope({ indexSpotOnly: true, allowedSymbols: clean });
   syncTradingListBadges();
   renderSettingsTradeLists();
+  syncCloudAutomationConfig(true);
   syncClearVaultStats();
   renderAll();
   if (!silentToast) {
@@ -1326,8 +1329,189 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
     }
   }
 
-  // 4. Update live status bar text without rebuilding selects/checkboxes
+  // 4. Live-patch Realised/Unrealised/Net P&L KPIs & Open Positions in-place at 0.5s/1s!
+  patchLivePositionsAndKPIsDOM();
+  // 5. Update live status bar text without rebuilding selects/checkboxes
   syncAutomationControlsUI();
+}
+
+
+// ---------- Cloud 24x7 Background Engine Sync & Foreground Catch-Up ----------
+async function syncCloudAutomationConfig(silent = true) {
+  if (!state.workerUrl) return false;
+  try {
+    const clean = state.workerUrl.replace(/\/+$/, '');
+    // Also inform active Service Worker of Worker URL so closed-app push can fetch exact alert payload
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.ready.then((reg) => {
+        if (reg.active) reg.active.postMessage({ type: 'SET_WORKER_URL', workerUrl: clean });
+      }).catch(() => {});
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.workerApiKey) headers['X-API-Key'] = state.workerApiKey;
+    const payload = {
+      enabled: !execEngine.automationPaused,
+      tradingInstruments: uiPrefs.tradingInstruments,
+      autoExecuteSignals: Boolean(uiPrefs.autoExecuteSignals),
+      autoMonitorTrades: Boolean(uiPrefs.autoMonitorTrades),
+      autoReversalEnabled: Boolean(execEngine.autoReversalEnabled),
+      executionMode: isLiveActive() ? 'LIVE' : 'PAPER',
+      strategyCfg: getActiveStrategyConfig(),
+      riskCfg: execEngine.riskCfg,
+      notif: {
+        telegramEnabled: Boolean(notifMgr.prefs.telegramEnabled),
+        telegramChatId: notifMgr.prefs.telegramChatId || '',
+        emailEnabled: Boolean(notifMgr.prefs.emailEnabled),
+        emailTo: notifMgr.prefs.emailTo || '',
+        ntfyTopic: notifMgr.prefs.ntfyTopic || ''
+      }
+    };
+    const res = await fetch(`${clean}/api/cloud/config`, { method: 'POST', headers, body: JSON.stringify(payload) });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      if (!silent) showToast({ type: 'NEW_SIGNAL', title: 'Cloud 24×7 Engine Synced', body: `Background trading synced for: ${uiPrefs.tradingInstruments.join(', ') || 'None'}` });
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+async function fetchCloudStatus() {
+  if (!state.workerUrl) return null;
+  try {
+    const headers = state.workerApiKey ? { 'X-API-Key': state.workerApiKey } : {};
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/cloud/status`, { headers, cache: 'no-store' });
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (d.ok) {
+      state.cloudStatus = d.status || null;
+      renderCloudStatusText();
+      return d;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function renderCloudStatusText() {
+  const box = document.getElementById('cloud-engine-status-text');
+  if (!box) return;
+  if (!state.workerUrl) {
+    box.textContent = 'Worker URL not set. Add Cloudflare Worker + D1 in Settings -> 4. Cloudflare Worker for 24×7 closed-app trading.';
+    return;
+  }
+  const s = state.cloudStatus;
+  if (!s) {
+    box.textContent = `Worker connected (${state.conn.worker.state}). Tap "Save & Sync to Cloud 24×7 Engine" or "Run Cloud Engine Now" to verify background cron.`;
+    return;
+  }
+  const acts = Array.isArray(s.actions) && s.actions.length ? ` · Actions: ${s.actions.join(' | ')}` : '';
+  box.textContent = `Last Cloud Run: ${s.istTime || fmtISTTime(s.ranAt)} (${fmtRelativeAge(s.ranAt)}) · Open Monitored: ${s.monitoredOpenTrades ?? 0} · Symbols: ${(s.evaluatedSymbols || []).join(', ') || '--'}${acts}${s.note ? ' · ' + s.note : ''}`;
+}
+
+/**
+ * Reconcile any trades opened, trailed, or closed by the Cloudflare Worker Cron while app was closed/backgrounded!
+ */
+async function reconcileFromCloudOnResume() {
+  if (!state.workerUrl || isDemoActive()) return;
+  const beforePaperIds = new Set(tradeManager.trades.map((t) => `${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
+  const beforeLiveIds = new Set(liveTradeManager.trades.map((t) => `${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
+
+  await Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReconcile(), fetchCloudStatus()]);
+
+  // Re-sync PaperBrokerAdapter open positions after cloud restore
+  execEngine.paperAdapter.positions.clear();
+  tradeManager.getOpenTrades().forEach((t) => {
+    execEngine.paperAdapter.positions.set(t.instrument, (execEngine.paperAdapter.positions.get(t.instrument) || 0) + t.remainingQuantity);
+  });
+
+  const changedPaper = tradeManager.trades.some((t) => !beforePaperIds.has(`${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
+  const changedLive = liveTradeManager.trades.some((t) => !beforeLiveIds.has(`${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
+  if (changedPaper || changedLive) {
+    showToast({ type: 'ENTRY', title: 'Synced Background Trades', body: 'Updated open positions & P&L from Cloudflare 24×7 Cloud Engine.' });
+    renderAll();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    reconcileFromCloudOnResume();
+    if (uiPrefs.autoPollEnabled && !isDemoActive()) runLiveQuoteTick(true);
+  }
+});
+window.addEventListener('focus', () => {
+  if (state.workerUrl && !isDemoActive()) reconcileFromCloudOnResume();
+});
+
+// Keep screen smoothly active on Android while monitoring live ticks if Wake Lock API is supported
+let wakeLockSentinel = null;
+async function refreshWakeLock() {
+  try {
+    if (!('wakeLock' in navigator)) return;
+    if (document.visibilityState === 'visible' && uiPrefs.autoPollEnabled && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+    }
+  } catch (_) {}
+}
+
+/**
+ * Real-Time In-Place P&L, KPI & Active Position Patcher (runs on EVERY 0.5s / 1s live tick!)
+ * Updates Today's Net P&L, Realised P&L, Unrealised P&L, Active Trade Bar, Desktop Table & Mobile Cards
+ * with zero DOM rebuilds, zero button flicker, and zero scroll jump!
+ */
+function patchLivePositionsAndKPIsDOM() {
+  const tm = activeTM();
+  const ex = activeExec();
+  const openTrades = tm.getOpenTrades();
+  const closedTrades = tm.getClosedTrades();
+
+  const todayIST = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const todayClosed = closedTrades.filter((t) => new Date((t.timestamps?.closedAt || 0) + 19800000).toISOString().slice(0, 10) === todayIST);
+  const realisedToday = todayClosed.reduce((s, t) => s + (t.netPnL ?? t.realizedPnL ?? 0), 0);
+
+  let unrealised = 0;
+  for (const t of openTrades) {
+    const ltp = getTradeMarkPrice(t);
+    const upnl = tm.calcUnrealizedPnL(t, ltp);
+    unrealised += upnl;
+
+    const ltpStr = Number.isFinite(ltp) ? `₹${ltp.toFixed(2)}` : '--';
+    const upnlStr = fmtINR(upnl, true);
+    const cls = upnl >= 0 ? 'bull' : 'bear';
+
+    // Patch Above-the-Fold Active Trade Bar + Dashboard Table + Open Trades Desktop & Mobile Cards
+    document.querySelectorAll(`[data-live-ltp="${t.tradeId}"]`).forEach((el) => { el.textContent = ltpStr; });
+    document.querySelectorAll(`[data-live-upnl="${t.tradeId}"]`).forEach((el) => {
+      el.textContent = upnlStr;
+      el.classList.remove('bull', 'bear');
+      el.classList.add(cls);
+    });
+    const pill = document.querySelector(`[data-at-pill="${t.tradeId}"]`);
+    if (pill) {
+      pill.classList.toggle('is-profit', upnl >= 0);
+      pill.classList.toggle('is-loss', upnl < 0);
+    }
+  }
+
+  const todayNet = realisedToday + unrealised;
+  const dailyLossUsed = Math.max(0, -Math.min(0, todayNet));
+  const maxDailyLoss = ex.riskCfg.maxDailyLoss || 6000;
+  const remRiskBudget = Math.max(0, maxDailyLoss - dailyLossUsed);
+
+  const patchKpi = (key, text, clsName = null) => {
+    const el = document.querySelector(`[data-kpi-val="${key}"]`);
+    if (!el) return;
+    el.textContent = text;
+    if (clsName !== null) {
+      el.classList.remove('bull', 'bear', 'warn');
+      if (clsName) el.classList.add(clsName);
+    }
+  };
+  patchKpi('today_net', fmtINR(todayNet, true), todayNet >= 0 ? 'bull' : 'bear');
+  patchKpi('realised', fmtINR(realisedToday, true), realisedToday >= 0 ? 'bull' : 'bear');
+  patchKpi('unrealised', fmtINR(unrealised, true), unrealised >= 0 ? 'bull' : 'bear');
+  patchKpi('risk_used', fmtINR(dailyLossUsed), dailyLossUsed > 0 ? 'warn' : '');
+  patchKpi('risk_rem', fmtINR(remRiskBudget), remRiskBudget < maxDailyLoss * 0.25 ? 'bear' : 'bull');
 }
 
 // ---------- Clean Levels Live Market Stage & R/S Analyzer ----------
@@ -1568,24 +1752,82 @@ function renderDashboard() {
     (state.lastEvalTime ? ` · Updated ${fmtISTTime(state.lastEvalTime)} IST` : '');
 
   const kpis = [
-    { lbl: 'Available Capital', val: fmtINR(ex.riskCfg.availableCapital), sub: `Margin ${fmtINR(ex.riskCfg.availableMargin)}` },
-    { lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: 'After charges' },
-    { lbl: 'Realised P&L', val: fmtINR(realisedToday, true), cls: realisedToday >= 0 ? 'bull' : 'bear', sub: `${todayClosed.length} closed today` },
-    { lbl: 'Unrealised P&L', val: fmtINR(unrealised, true), cls: unrealised >= 0 ? 'bull' : 'bear', sub: `${openTrades.length} open now` },
-    { lbl: 'Total Trades Today', val: `${ex.dailyStats.tradesToday} / ${ex.riskCfg.maxDailyTrades}`, sub: `Limit: ${ex.riskCfg.maxDailyTrades}/day` },
-    { lbl: 'Winning Trades', val: String(winsToday), cls: 'bull', sub: 'Closed profitable today' },
-    { lbl: 'Losing Trades', val: String(lossesToday), cls: lossesToday > 0 ? 'bear' : '', sub: 'Closed loss today' },
-    { lbl: 'Active Positions', val: `${openTrades.length} / ${ex.riskCfg.maxOpenPositions}`, sub: `Qty Mode: ${ex.riskCfg.quantityMode}` },
-    { lbl: 'Daily Risk Used', val: fmtINR(dailyLossUsed), cls: dailyLossUsed > 0 ? 'warn' : '', sub: `Limit ${fmtINR(maxDailyLoss)}` },
-    { lbl: 'Remaining Risk Budget', val: fmtINR(remRiskBudget), cls: remRiskBudget < maxDailyLoss * 0.25 ? 'bear' : 'bull', sub: `${((remRiskBudget / Math.max(1, maxDailyLoss)) * 100).toFixed(0)}% left` }
+    { key: 'today_net', primary: true, lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: `Cap ${fmtINR(ex.riskCfg.availableCapital)}` },
+    { key: 'active_pos', primary: true, lbl: 'Active Trades', val: `${openTrades.length} / ${ex.riskCfg.maxOpenPositions}`, cls: openTrades.length ? 'bull' : '', sub: `Today: ${ex.dailyStats.tradesToday}/${ex.riskCfg.maxDailyTrades} · ${ex.riskCfg.quantityMode}` },
+    { key: 'realised', primary: true, lbl: 'Realised P&L', val: fmtINR(realisedToday, true), cls: realisedToday >= 0 ? 'bull' : 'bear', sub: `${todayClosed.length} closed (${winsToday}W/${lossesToday}L)` },
+    { key: 'unrealised', primary: true, lbl: 'Unrealised P&L', val: fmtINR(unrealised, true), cls: unrealised >= 0 ? 'bull' : 'bear', sub: `${openTrades.length} open live MTM` },
+    { key: 'capital', primary: false, lbl: 'Available Capital', val: fmtINR(ex.riskCfg.availableCapital), sub: `Margin ${fmtINR(ex.riskCfg.availableMargin)}` },
+    { key: 'trades_today', primary: false, lbl: 'Total Trades Today', val: `${ex.dailyStats.tradesToday} / ${ex.riskCfg.maxDailyTrades}`, sub: `Limit: ${ex.riskCfg.maxDailyTrades}/day` },
+    { key: 'wins_today', primary: false, lbl: 'Winning Trades', val: String(winsToday), cls: 'bull', sub: 'Closed profitable today' },
+    { key: 'losses_today', primary: false, lbl: 'Losing Trades', val: String(lossesToday), cls: lossesToday > 0 ? 'bear' : '', sub: 'Closed loss today' },
+    { key: 'risk_used', primary: false, lbl: 'Daily Risk Used', val: fmtINR(dailyLossUsed), cls: dailyLossUsed > 0 ? 'warn' : '', sub: `Limit ${fmtINR(maxDailyLoss)}` },
+    { key: 'risk_rem', primary: false, lbl: 'Remaining Risk Budget', val: fmtINR(remRiskBudget), cls: remRiskBudget < maxDailyLoss * 0.25 ? 'bear' : 'bull', sub: `${((remRiskBudget / Math.max(1, maxDailyLoss)) * 100).toFixed(0)}% left` }
   ];
 
-  document.getElementById('dash-kpi-strip').innerHTML = kpis.map((k) => `
-    <div class="kpi-card">
+  const kpiStrip = document.getElementById('dash-kpi-strip');
+  kpiStrip.classList.toggle('show-all-kpis', Boolean(state.showAllMobileKpis));
+  kpiStrip.innerHTML = kpis.map((k) => `
+    <div class="kpi-card ${k.primary ? '' : 'kpi-secondary'}">
       <div class="kpi-lbl">${k.lbl}</div>
-      <div class="kpi-val num ${k.cls || ''}">${k.val}</div>
+      <div class="kpi-val num ${k.cls || ''}" data-kpi-val="${k.key}">${k.val}</div>
       <div class="kpi-sub">${k.sub}</div>
     </div>`).join('');
+
+  // Render Above-the-Fold Active Trade Live Bar (visible immediately on Mobile without scrolling!)
+  const atBar = document.getElementById('dash-active-trade-bar');
+  if (atBar) {
+    if (!openTrades.length) {
+      const cldOk = Boolean(state.workerUrl && state.conn.worker.health?.d1Bound);
+      const cldLbl = cldOk
+        ? `Cloud 24×7: ON${state.cloudStatus?.ranAt ? ' (' + fmtRelativeAge(state.cloudStatus.ranAt) + ')' : ''}`
+        : 'Cloud 24×7: Connect Worker + D1';
+      atBar.innerHTML = `
+        <div class="active-trade-pill is-idle">
+          <span><strong>Active Trade:</strong> <span class="muted">None open (${state.workspaceMode})</span></span>
+          <span class="cloud-status-pill ${cldOk ? '' : 'is-offline'}">${cldLbl}</span>
+        </div>`;
+    } else {
+      atBar.innerHTML = openTrades.map((t) => {
+        const ltp = getTradeMarkPrice(t);
+        const upnl = tm.calcUnrealizedPnL(t, ltp);
+        const slTxt = t.spotTracking ? `Spot SL ${t.spotTracking.currentSpotSL}` : `SL ₹${t.currentSL}`;
+        const m = t.achievedMilestones || {};
+        return `
+          <div class="active-trade-pill ${upnl >= 0 ? 'is-profit' : 'is-loss'}" data-at-pill="${t.tradeId}">
+            <div style="min-width:0;">
+              <div class="flex" style="gap:5px;">
+                <span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span>
+                <strong style="font-size:12.5px;">${t.instrument}</strong>
+                <span class="num muted" style="font-size:11px;">x${t.remainingQuantity}</span>
+                <span class="tp-stepper">
+                  <span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span>
+                  <span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span>
+                  <span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span>
+                </span>
+              </div>
+              <div class="num muted" style="font-size:11px;margin-top:2px;">
+                Avg ₹${t.originalEntry} · LTP <strong data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</strong> · <span class="bear">${slTxt}</span>
+              </div>
+            </div>
+            <div class="flex" style="gap:8px;">
+              <div class="num ${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}" style="font-size:14.5px;font-weight:800;">${fmtINR(upnl, true)}</div>
+              <button class="btn btn-sm btn-bear" data-at-exit="${t.tradeId}">Exit</button>
+            </div>
+          </div>`;
+      }).join('');
+
+      atBar.querySelectorAll('[data-at-exit]').forEach((b) => {
+        b.onclick = async () => {
+          const t = openTrades.find((x) => x.tradeId === b.dataset.atExit);
+          if (!t) return;
+          if (!confirm(`Confirm instant exit of ${t.instrument} (Qty ${t.remainingQuantity})?`)) return;
+          const res = await ex.exitPosition(t.tradeId, getTradeMarkPrice(t), 'QUICK_DASH_EXIT');
+          if (!res.ok) alert(`Exit failed: ${res.reason}`);
+          renderAll();
+        };
+      });
+    }
+  }
 
   document.getElementById('dash-market-overview').innerHTML = MARKET_OVERVIEW_SYMBOLS.map((sym) => {
     const inst = getInstrumentBySymbol(sym);
@@ -1719,9 +1961,9 @@ function renderDashboard() {
         <tr>
           <td><strong>${t.instrument}</strong></td>
           <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
-          <td class="num">${t.originalEntry} / ${ltp ?? '--'}</td>
+          <td class="num">${t.originalEntry} / <span data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</span></td>
           <td class="num">${t.remainingQuantity}</td>
-          <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
+          <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
           <td class="num">${t.currentSL} <span class="badge b-warn">${t.status}</span></td>
         </tr>`;
     }).join('');
@@ -2527,9 +2769,9 @@ function renderOpenTrades() {
           <td>${t.strategyId}</td>
           <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
           <td class="num">${t.originalEntry} / ${t.averagePrice ?? t.originalEntry}</td>
-          <td class="num">${ltp ?? '--'}</td>
+          <td class="num" data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</td>
           <td class="num">${t.remainingQuantity} / ${t.executedQuantity}</td>
-          <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
+          <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
           <td class="num muted">${t.spotTracking ? `Spot ${t.spotTracking.initialSpotSL}` : t.initialSL}${t.greeks ? `<div style="font-size:9.5px;">Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}</div>` : ''}</td>
           <td class="num bear" style="font-weight:700;">${t.spotTracking ? `Spot ${t.spotTracking.currentSpotSL}` : t.currentSL}${t.spotTracking ? `<div class="muted" style="font-size:9.5px;">Opt ${t.currentSL}</div>` : ''}</td>
           <td class="num">${t.spotTracking ? `${t.spotTracking.spotTargets.t1}/${t.spotTracking.spotTargets.t2}/${t.spotTracking.spotTargets.t3}<div class="muted" style="font-size:9.5px;">Spot Targets</div>` : `${t.targets.t1} / ${t.targets.t2} / ${t.targets.t3}`}</td>
@@ -2576,9 +2818,9 @@ function renderOpenTrades() {
                   Qty <strong class="num">${t.remainingQuantity}/${t.executedQuantity}</strong> · ${t.executionMode || state.workspaceMode}${t.greeks ? ` · Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}` : ''}
                 </div>
               </div>
-              <div class="pos-card-pnl num ${upnl >= 0 ? 'bull' : 'bear'}">
-                ${fmtINR(upnl, true)}
-                <div class="muted" style="font-size:10px;font-weight:600;">LTP ₹${ltp ?? '--'}</div>
+              <div class="pos-card-pnl num">
+                <div class="${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}">${fmtINR(upnl, true)}</div>
+                <div class="muted" style="font-size:10px;font-weight:600;">LTP <span data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</span></div>
               </div>
             </div>
             <div class="pos-card-grid num">
@@ -2794,6 +3036,7 @@ function applySLModelToLiveStrategy(modelId, targetMode = null) {
   strategyCfgOverrides = { ...strategyCfgOverrides, slModel: modelId, targetMode: tMode };
   localStorage.setItem(STRAT_CFG_KEY, JSON.stringify(strategyCfgOverrides));
   reEvaluateAllCachedSymbols();
+  syncCloudAutomationConfig(true);
   renderBacktestPage();
   soundEngine.playTune('TARGET', true);
   showToast({ type: 'ENTRY', title: 'Active SL Strategy Updated', body: `Now using: ${meta.short}` });
@@ -3337,6 +3580,8 @@ function syncSettingsInputs() {
   if (volLbl) volLbl.textContent = `${volPct}%`;
   setChk('notif-tg', notifMgr.prefs.telegramEnabled);
   setVal('notif-tg-chat', notifMgr.prefs.telegramChatId || '');
+  setVal('notif-ntfy-topic', notifMgr.prefs.ntfyTopic || '');
+  renderCloudStatusText();
   setChk('notif-email', notifMgr.prefs.emailEnabled);
   setVal('notif-email-to', notifMgr.prefs.emailTo || '');
   const permBadge = document.getElementById('notif-perm-badge');
@@ -3458,9 +3703,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.7.0)', `
+  openModal('Documentation & Workstation Info (v2.8.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.7.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.8.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -4058,13 +4303,24 @@ document.getElementById('btn-save-auto')?.addEventListener('click', () => {
   execEngine.saveConfig();
   saveUIPrefs();
   configurePolling();
+  syncCloudAutomationConfig(false);
   showToast({ type: 'NEW_SIGNAL', title: 'Automation Updated', body: `Auto-Poll: ${uiPrefs.autoPollEnabled ? 'ON' : 'OFF'} · Auto-Exec: ${uiPrefs.autoExecuteSignals ? 'ON' : 'OFF'}` });
   renderAll();
 });
 
 document.getElementById('btn-enable-push')?.addEventListener('click', async () => {
-  const res = await notifMgr.requestPushPermission();
-  alert(res.ok ? 'Browser Push Notifications enabled!' : `Push not enabled: ${res.reason || res.permission}`);
+  notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+  const res = state.workerUrl
+    ? await notifMgr.subscribeBackgroundWebPush()
+    : await notifMgr.requestPushPermission();
+  syncSettingsInputs();
+  if (res.ok && res.backgroundPushActive) {
+    alert('Closed-App Background Web Push (VAPID) is now ACTIVE on this device!');
+  } else if (res.ok) {
+    alert(res.reason || 'Browser Push Notifications enabled!');
+  } else {
+    alert(`Push not enabled: ${res.reason || res.permission}`);
+  }
 });
 document.getElementById('btn-save-notif')?.addEventListener('click', () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
@@ -4081,11 +4337,13 @@ document.getElementById('btn-save-notif')?.addEventListener('click', () => {
     soundEnabled: soundOn,
     telegramEnabled: document.getElementById('notif-tg').checked,
     telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
+    ntfyTopic: document.getElementById('notif-ntfy-topic')?.value.trim() || '',
     emailEnabled: document.getElementById('notif-email').checked,
     emailTo: document.getElementById('notif-email-to').value.trim()
   });
   syncSoundIcon();
   soundEngine.playTune('SIGNAL', true);
+  syncCloudAutomationConfig(true);
   showToast({ type: 'NEW_SIGNAL', title: 'Notifications & Sound Saved', body: `Pack: ${soundEngine.prefs.pack} · Volume: ${Math.round(vol * 100)}%` });
 });
 document.getElementById('btn-test-notif')?.addEventListener('click', async () => {
@@ -4384,6 +4642,41 @@ document.getElementById('btn-sec-save-policy')?.addEventListener('click', () => 
   showToast({ type: 'NEW_SIGNAL', title: 'Security Policy Saved', body: `Auto-lock: ${securityLock.config.autoLockMinutes || 'Off'} min` });
 });
 
+
+// Mobile Expand/Collapse Secondary KPIs toggle
+document.getElementById('btn-toggle-more-kpis')?.addEventListener('click', (e) => {
+  state.showAllMobileKpis = !state.showAllMobileKpis;
+  e.target.textContent = state.showAllMobileKpis ? 'Hide Extra KPIs ▴' : 'Show More KPIs ▾';
+  document.getElementById('dash-kpi-strip')?.classList.toggle('show-all-kpis', state.showAllMobileKpis);
+});
+
+// Trigger 24x7 Cloud Background Engine Immediately (verify closed-app trading & notifications right now!)
+document.getElementById('btn-cloud-run-now')?.addEventListener('click', async () => {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const btn = document.getElementById('btn-cloud-run-now');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Running Cloud Engine...';
+  try {
+    await syncCloudAutomationConfig(true);
+    const headers = state.workerApiKey ? { 'X-API-Key': state.workerApiKey } : {};
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/cloud/run-now`, { method: 'POST', headers });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) throw new Error(d.error || `HTTP ${res.status}`);
+    state.cloudStatus = d.report;
+    renderCloudStatusText();
+    await reconcileFromCloudOnResume();
+    soundEngine.playTune('ENTRY', true);
+    showToast({
+      type: 'ENTRY',
+      title: 'Cloud 24×7 Run Completed',
+      body: `Evaluated ${(d.report?.evaluatedSymbols || []).join(', ') || '0'} · Monitored ${d.report?.monitoredOpenTrades ?? 0} open trades.`
+    });
+  } catch (err) {
+    alert(`Cloud Engine Run Failed: ${err.message}`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Run Cloud Engine Now';
+  }
+});
+
 // Initial Boot — immediately hydrate all live index prices + active chart & Clean Levels
 if (securityLock.shouldLockOnBoot()) securityLock.lockNow();
 Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReconcile()]).then(async () => {
@@ -4405,7 +4698,8 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   });
   syncSettingsInputs();
   renderAll();
-  if (state.workerUrl) verifyWorkerHealth(true);
+  if (state.workerUrl) { verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }); }
+  refreshWakeLock();
   // Immediately populate all 6 Indian indices + Watchlist on open (no stuck '-- --')
   await runLiveQuoteTick(true);
   fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});

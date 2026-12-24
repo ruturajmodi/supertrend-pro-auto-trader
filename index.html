@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.7</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.8</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.7.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.7.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.8.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.8.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -146,7 +146,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.7.0</span>
+          <span class="num">v2.8.0</span>
         </div>
       </div>
     </aside>
@@ -212,8 +212,14 @@
           </div>
         </div>
 
-        <!-- 10 Real KPI Cards -->
-        <div class="kpi-strip" id="dash-kpi-strip"></div>
+        <!-- ABOVE-THE-FOLD COCKPIT: Realised, Unrealised, Today's Net P&L + Live Active Trade Bar (Zero-Scroll Mobile) -->
+        <div id="dash-top-cockpit">
+          <div class="kpi-strip" id="dash-kpi-strip"></div>
+          <div class="mob-kpi-more-wrap">
+            <button id="btn-toggle-more-kpis" class="chip-toggle">Show More KPIs ▾</button>
+          </div>
+          <div id="dash-active-trade-bar" class="active-trade-strip"></div>
+        </div>
 
         <!-- Market Overview Strip (NIFTY 50, BANKNIFTY, FINNIFTY, India VIX, SENSEX) -->
         <div class="market-strip" id="dash-market-overview"></div>
@@ -1177,7 +1183,14 @@
                 <label class="field-lbl">Signal Freshness Window After Candle Close (Minutes)</label>
                 <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
               </div>
-              <button id="btn-save-auto" class="btn btn-sm" style="margin-top:8px;">Save Automation Settings</button>
+              <div class="flex" style="margin-top:8px;">
+                <button id="btn-save-auto" class="btn btn-sm">Save &amp; Sync to Cloud 24×7 Engine</button>
+                <button id="btn-cloud-run-now" class="btn btn-sm btn-bull">Run Cloud Engine Now</button>
+              </div>
+              <div id="cloud-engine-status-box" class="panel" style="background:var(--bg-subtle);margin-top:10px;font-size:11.5px;">
+                <strong>24×7 Closed-App Cloud Engine (Cloudflare Worker Cron `* * * * *`):</strong>
+                <div id="cloud-engine-status-text" class="muted" style="margin-top:3px;">Connect Worker + D1 to trade &amp; notify automatically even when this app is closed.</div>
+              </div>
               <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-subtle);">
                 <div class="row" style="margin-bottom:6px;">
                   <strong style="font-size:12.5px;">Allowed Trading Instruments (Index Spot Only — No Stocks)</strong>
@@ -1226,6 +1239,10 @@
               </div>
               <label class="row" style="padding:5px 0;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
+              <div style="margin-bottom:8px;">
+                <label class="field-lbl">ntfy.sh Private Push Topic (Zero-Secret Closed-App Android Alerts)</label>
+                <input id="notif-ntfy-topic" class="inp" placeholder="e.g. stpro-my-private-topic (subscribe in free ntfy Android app)" />
+              </div>
               <label class="row" style="padding:5px 0;"><span>Email Alerts (via Worker Resend Secret)</span><input type="checkbox" id="notif-email" /></label>
               <input id="notif-email-to" class="inp" placeholder="Recipient Email (e.g. you@example.com)" style="margin-bottom:8px;" />
               <div class="flex">
@@ -1478,6 +1495,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.7.0"></script>
+  <script type="module" src="./js/app.js?v=2.8.0"></script>
 </body>
 </html>

@@ -1,17 +1,28 @@
-// Cloudflare Worker (Production v2.6.0):
-// - Real Angel One SmartAPI Option Chain + Option Greeks + Batch Quote + Daily TOTP Login
-// - Mode-separated Cloudflare D1 Trade Persistence (PAPER vs LIVE never clash) + Clear endpoint
-// - Sahi Trade API v1 Read-Only Direct + Mandatory Static-IP VPS Execution Gateway
-// - Fast Batch Index Quotes (/api/quotes) + Extended 5m Historical Candles + Cron Monitor + Durable Object
+// Cloudflare Worker (Production v2.8.0):
+// - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
+//   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
+//   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
+//   and dispatches closed-app notifications (Telegram + ntfy Push + Web Push VAPID + Email)!
+// - Timestamp-guarded D1 trade sync so stale browser tabs NEVER overwrite Cloud Cron exits.
+// - Real Angel One SmartAPI Option Chain + Greeks + Daily TOTP Login + Fast Batch Quotes.
+// - Sahi Trade API v1 Read-Only Direct + Mandatory Static-IP Execution Gateway.
 
 const SAHI_DIRECT_BASE = 'https://direct.sahi.com/v1';
 const ANGEL_BASE = 'https://apiconnect.angelone.in';
 
+const INDEX_META = {
+  NIFTY:      { yahoo: '^NSEI',                exchange: 'NSE', fnoExch: 'NFO', lotSize: 65,  strikeStep: 50 },
+  BANKNIFTY:  { yahoo: '^NSEBANK',             exchange: 'NSE', fnoExch: 'NFO', lotSize: 30,  strikeStep: 100 },
+  FINNIFTY:   { yahoo: 'NIFTY_FIN_SERVICE.NS', exchange: 'NSE', fnoExch: 'NFO', lotSize: 60,  strikeStep: 50 },
+  SENSEX:     { yahoo: '^BSESN',               exchange: 'BSE', fnoExch: 'BFO', lotSize: 20,  strikeStep: 100 },
+  MIDCPNIFTY: { yahoo: 'NIFTY_MID_SELECT.NS',  exchange: 'NSE', fnoExch: 'NFO', lotSize: 120, strikeStep: 25 }
+};
+
 const QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
-const SCRIP_CACHE = new Map(); // key -> { ts, items }
+const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
-let runtimeAngelSession = null; // { jwtToken, feedToken, clientName, expiresAt }
+let runtimeAngelSession = null;
 
 export class TradeCoordinator {
   constructor(state) { this.state = state; }
@@ -41,6 +52,23 @@ function checkAuth(request, env) {
   return (request.headers.get('X-API-Key') || '') === env.APP_API_SECRET;
 }
 
+async function kvGet(env, key, fallback = null) {
+  if (!env?.DB) return fallback;
+  try {
+    const row = await env.DB.prepare('SELECT v FROM app_kv WHERE k = ?').bind(key).first();
+    return row?.v ? JSON.parse(row.v) : fallback;
+  } catch (_) { return fallback; }
+}
+
+async function kvSet(env, key, val) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare('INSERT OR REPLACE INTO app_kv (k, v, updated_at) VALUES (?, ?, ?)')
+      .bind(key, JSON.stringify(val), Date.now()).run();
+    return true;
+  } catch (_) { return false; }
+}
+
 async function logAudit(env, source, message) {
   if (!env?.DB) return;
   try {
@@ -53,17 +81,10 @@ async function getAngelJwt(env) {
   if (runtimeAngelSession?.jwtToken && runtimeAngelSession.expiresAt > Date.now()) {
     return runtimeAngelSession.jwtToken;
   }
-  if (env?.DB) {
-    try {
-      const row = await env.DB.prepare("SELECT v FROM app_kv WHERE k = 'angel_session'").first();
-      if (row?.v) {
-        const parsed = JSON.parse(row.v);
-        if (parsed.jwtToken && parsed.expiresAt > Date.now()) {
-          runtimeAngelSession = parsed;
-          return parsed.jwtToken;
-        }
-      }
-    } catch (_) {}
+  const saved = await kvGet(env, 'angel_session', null);
+  if (saved?.jwtToken && saved.expiresAt > Date.now()) {
+    runtimeAngelSession = saved;
+    return saved.jwtToken;
   }
   return env?.ANGEL_JWT_TOKEN || '';
 }
@@ -80,6 +101,82 @@ function angelHeaders(env, jwt) {
     'Content-Type': 'application/json',
     'Accept': 'application/json'
   };
+}
+
+/* ---------- Closed-App Multi-Channel Notifications (Telegram + ntfy + VAPID Web Push + Email) ---------- */
+
+function b64UrlEncode(bytes) {
+  let bin = '';
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function b64UrlDecode(str) {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  const b64 = (str + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sendWebPushTrigger(env, subscription) {
+  if (!subscription?.endpoint || !env?.VAPID_PUBLIC_KEY || !env?.VAPID_PRIVATE_KEY) {
+    return { ok: false, reason: 'VAPID keys or subscription not configured' };
+  }
+  try {
+    const pubBytes = b64UrlDecode(env.VAPID_PUBLIC_KEY);
+    if (pubBytes.length !== 65 || pubBytes[0] !== 4) {
+      return { ok: false, reason: 'Invalid VAPID_PUBLIC_KEY format (expected 65-byte uncompressed P-256)' };
+    }
+    const x = b64UrlEncode(pubBytes.slice(1, 33));
+    const y = b64UrlEncode(pubBytes.slice(33, 65));
+    const jwk = { kty: 'EC', crv: 'P-256', x, y, d: env.VAPID_PRIVATE_KEY };
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+
+    const aud = new URL(subscription.endpoint).origin;
+    const exp = Math.floor(Date.now() / 1000) + 12 * 3600;
+    const sub = env.VAPID_SUBJECT || 'mailto:alerts@supertrend-pro.local';
+
+    const hdr = b64UrlEncode(new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+    const pay = b64UrlEncode(new TextEncoder().encode(JSON.stringify({ aud, exp, sub })));
+    const unsigned = `${hdr}.${pay}`;
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
+    const jwt = `${unsigned}.${b64UrlEncode(sig)}`;
+
+    const res = await fetch(subscription.endpoint, {
+      method: 'POST',
+      headers: {
+        'Authorization': `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`,
+        'TTL': '300',
+        'Urgency': 'high',
+        'Content-Length': '0'
+      }
+    });
+    return { ok: res.ok || res.status === 201, status: res.status };
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+}
+
+async function sendNtfyPush(topic, title, body, priority = 'high') {
+  const clean = String(topic || '').trim().replace(/^https?:\/\/ntfy\.sh\//i, '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!clean) return { ok: false, reason: 'ntfy topic not configured' };
+  try {
+    const res = await fetch(`https://ntfy.sh/${encodeURIComponent(clean)}`, {
+      method: 'POST',
+      headers: {
+        'Title': String(title || 'Supertrend Pro').slice(0, 120),
+        'Priority': priority,
+        'Tags': 'chart_with_upwards_trend'
+      },
+      body: String(body || '')
+    });
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
 }
 
 async function sendTelegram(env, chatId, text) {
@@ -107,28 +204,48 @@ async function sendEmail(env, to, subject, text) {
 }
 
 async function dispatchNotifications(env, payload) {
-  const { eventId, type, title, body, telegram, email } = payload;
+  const { eventId, type, title, body, telegram, email, ntfyTopic, includeWebPush = true } = payload;
   if (env?.DB && eventId) {
     const exists = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(eventId).first();
     if (exists) return { ok: true, duplicate: true };
   }
+
+  // Save latest alert in D1 so SW background push wakes up and displays the exact message!
+  await kvSet(env, 'latest_push_alert', { eventId, type, title, body, timestamp: Date.now() });
+
   const msg = `<b>${title}</b>\n${body}`;
-  const results = { ok: true, telegram: null, email: null };
+  const results = { ok: true, telegram: null, email: null, ntfy: null, webPush: null };
   const channels = [];
+
   if (telegram) {
     results.telegram = await sendTelegram(env, telegram.chatId, msg);
     if (results.telegram.ok) channels.push('TELEGRAM');
+  }
+  const effectiveNtfy = ntfyTopic || env?.NTFY_TOPIC || '';
+  if (effectiveNtfy) {
+    results.ntfy = await sendNtfyPush(effectiveNtfy, title, body);
+    if (results.ntfy.ok) channels.push('NTFY');
   }
   if (email && email.to) {
     results.email = await sendEmail(env, email.to, title, body);
     if (results.email.ok) channels.push('EMAIL');
   }
+  if (includeWebPush && env?.VAPID_PUBLIC_KEY && env?.VAPID_PRIVATE_KEY) {
+    const sub = await kvGet(env, 'web_push_subscription', null);
+    if (sub?.endpoint) {
+      results.webPush = await sendWebPushTrigger(env, sub);
+      if (results.webPush.ok) channels.push('WEBPUSH');
+    }
+  }
+
   if (env?.DB && eventId) {
     await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)')
       .bind(eventId, type || 'EVENT', channels.join(',') || 'NONE', Date.now()).run();
   }
   return results;
 }
+
+/* ---------- Sahi & Market Quote Helpers ---------- */
 
 function getSahiToken(env) {
   return env?.SAHI_ACCESS_TOKEN || env?.BROKER_ACCESS_TOKEN || '';
@@ -158,7 +275,7 @@ async function callSahiStaticIpGateway(env, actionPath, body) {
     return {
       ok: false,
       status: 412,
-      error: 'Sahi order placement/modification/cancellation requires a registered Static IP (403 IP_NOT_ALLOWED on dynamic Cloudflare IPs). Configure SAHI_EXECUTION_GATEWAY_URL and SAHI_STATIC_IP_VERIFIED=true.'
+      error: 'Sahi order mutations require a registered Static IP. Configure SAHI_EXECUTION_GATEWAY_URL and SAHI_STATIC_IP_VERIFIED=true.'
     };
   }
   const gwUrl = env.SAHI_EXECUTION_GATEWAY_URL.replace(/\/+$/, '');
@@ -176,6 +293,29 @@ async function callSahiStaticIpGateway(env, actionPath, body) {
     await logAudit(env, 'SAHI_GATEWAY', `${actionPath} unreachable: ${err.message}`);
     return { ok: false, status: 502, error: `Static-IP Execution Gateway unreachable: ${err.message}` };
   }
+}
+
+async function fetchYahooBars(ySym, interval = '5m', range = '5d') {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  if (!res.ok) throw new Error(`Yahoo HTTP ${res.status}`);
+  const json = await res.json();
+  const r0 = json?.chart?.result?.[0];
+  if (!r0) throw new Error('Invalid Yahoo payload');
+  const ts = r0.timestamp || [];
+  const q = r0.indicators?.quote?.[0] || {};
+  const bars = [];
+  for (let i = 0; i < ts.length; i++) {
+    const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], c = q.close?.[i], v = q.volume?.[i] ?? 0;
+    if ([o, h, l, c].some((x) => x == null || !Number.isFinite(x))) continue;
+    bars.push({ time: ts[i] * 1000, open: o, high: h, low: l, close: c, volume: Number.isFinite(v) ? v : 0, confirmed: i < ts.length - 1 });
+  }
+  const meta = r0.meta || {};
+  return {
+    bars,
+    ltp: Number(meta.regularMarketPrice) || bars[bars.length - 1]?.close || null,
+    prevClose: Number(meta.chartPreviousClose ?? meta.previousClose ?? bars[0]?.open) || null
+  };
 }
 
 async function fetchYahooFastQuote(ySym) {
@@ -215,30 +355,483 @@ async function fetchAngelBatchQuotes(env, exchangeTokens) {
   return d.data.fetched;
 }
 
+/* ---------- Server-Side Supertrend Pro V2 Engine (Exact Pine V2 Rules for Closed-App Cron Trading) ---------- */
+
+function wCalcEMA(src, len) {
+  const out = new Array(src.length).fill(NaN);
+  const alpha = 2 / (len + 1);
+  let sum = 0, cnt = 0, prev = NaN;
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i];
+    if (!Number.isFinite(v)) continue;
+    if (Number.isNaN(prev)) { sum += v; cnt++; if (cnt === len) { prev = sum / len; out[i] = prev; } }
+    else { prev = alpha * v + (1 - alpha) * prev; out[i] = prev; }
+  }
+  return out;
+}
+
+function wCalcRMA(src, len) {
+  const out = new Array(src.length).fill(NaN);
+  const alpha = 1 / len;
+  let sum = 0, cnt = 0, prev = NaN;
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i];
+    if (!Number.isFinite(v)) continue;
+    if (Number.isNaN(prev)) { sum += v; cnt++; if (cnt === len) { prev = sum / len; out[i] = prev; } }
+    else { prev = alpha * v + (1 - alpha) * prev; out[i] = prev; }
+  }
+  return out;
+}
+
+function wCalcSMA(src, len) {
+  const out = new Array(src.length).fill(NaN);
+  let sum = 0, valid = 0;
+  for (let i = 0; i < src.length; i++) {
+    if (Number.isFinite(src[i])) { sum += src[i]; valid++; }
+    if (i >= len && Number.isFinite(src[i - len])) { sum -= src[i - len]; valid--; }
+    if (i >= len - 1 && valid === len) out[i] = sum / len;
+  }
+  return out;
+}
+
+function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
+  const n = bars.length;
+  if (n < 60) return null;
+  const meta = INDEX_META[symbol] || { strikeStep: 50, lotSize: 65 };
+  const cfg = {
+    stLen: 10, stMult: 3.0, pbLen: 21, brkLen: 10, revLen: 20, gapBars: 5,
+    emaLen: 200, adxLen: 14, adxMin: 18.0, atrLen: 14, atrAvgLen: 50,
+    atrLowR: 0.6, atrExtR: 3.0, bodyMinPct: 50, closeLocPct: 65, extMult: 2.0,
+    minScore: 5, strongScore: 6, slMult: 1.5, t1R: 1.0, t2R: 2.0, t3R: 3.0,
+    slModel: 'ATR_BASELINE', targetMode: 'R_MULTIPLE',
+    ...userCfg
+  };
+
+  const closes = bars.map((b) => b.close);
+  const tr = bars.map((b, i) => i === 0 ? (b.high - b.low) : Math.max(b.high - b.low, Math.abs(b.high - bars[i - 1].close), Math.abs(b.low - bars[i - 1].close)));
+  const atrSt = wCalcRMA(tr, cfg.stLen);
+  const atrV = wCalcRMA(tr, cfg.atrLen);
+  const atrAvg = wCalcSMA(atrV, cfg.atrAvgLen);
+  const emaTrend = wCalcEMA(closes, cfg.emaLen);
+  const emaFast = wCalcEMA(closes, cfg.pbLen);
+
+  // Supertrend
+  const st = new Array(n).fill(NaN);
+  const dir = new Array(n).fill(NaN);
+  const ub = new Array(n).fill(NaN);
+  const lb = new Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(atrSt[i])) continue;
+    const hl2 = (bars[i].high + bars[i].low) / 2;
+    let u = hl2 + cfg.stMult * atrSt[i], l = hl2 - cfg.stMult * atrSt[i];
+    if (i > 0 && Number.isFinite(lb[i - 1])) l = (l > lb[i - 1] || bars[i - 1].close < lb[i - 1]) ? l : lb[i - 1];
+    if (i > 0 && Number.isFinite(ub[i - 1])) u = (u < ub[i - 1] || bars[i - 1].close > ub[i - 1]) ? u : ub[i - 1];
+    lb[i] = l; ub[i] = u;
+    const prevST = i > 0 ? st[i - 1] : NaN;
+    const d = !Number.isFinite(prevST) ? 1 : (prevST === ub[i - 1] ? (bars[i].close > u ? -1 : 1) : (bars[i].close < l ? 1 : -1));
+    dir[i] = d; st[i] = d === -1 ? l : u;
+  }
+
+  // DMI / ADX
+  const pDM = new Array(n).fill(0), mDM = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const up = bars[i].high - bars[i - 1].high, dn = bars[i - 1].low - bars[i].low;
+    pDM[i] = (up > dn && up > 0) ? up : 0; mDM[i] = (dn > up && dn > 0) ? dn : 0;
+  }
+  const trR = wCalcRMA(tr, cfg.adxLen), pR = wCalcRMA(pDM, cfg.adxLen), mR = wCalcRMA(mDM, cfg.adxLen);
+  const dx = trR.map((t, i) => {
+    if (!Number.isFinite(t) || t === 0) return NaN;
+    const dp = (100 * pR[i]) / t, dm = (100 * mR[i]) / t;
+    return (dp + dm) === 0 ? 0 : (100 * Math.abs(dp - dm)) / (dp + dm);
+  });
+  const adx = wCalcRMA(dx, cfg.adxLen);
+
+  // Resample 60m HTF from 5m bars
+  const htfMap = new Map();
+  const hMs = 60 * 60 * 1000;
+  for (const b of bars) {
+    const k = Math.floor(b.time / hMs) * hMs;
+    if (!htfMap.has(k)) htfMap.set(k, { time: k, close: b.close });
+    else htfMap.get(k).close = b.close;
+  }
+  const htfBars = Array.from(htfMap.values()).sort((a, b) => a.time - b.time);
+  const htfEma = wCalcEMA(htfBars.map((x) => x.close), 50);
+
+  // Evaluate only the latest CLOSED bar (index n - 2)
+  const i = n - 2;
+  if (i < 25 || !Number.isFinite(atrV[i]) || !Number.isFinite(adx[i])) return null;
+  const b = bars[i];
+  const ist = new Date(b.time + 19800000);
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (mins < 570 || mins > 915) return null; // 09:30 - 15:15 IST
+
+  const atrRatio = Number.isFinite(atrAvg[i]) && atrAvg[i] > 0 ? atrV[i] / atrAvg[i] : 1;
+  if (atrRatio < cfg.atrLowR || atrRatio > cfg.atrExtR) return null;
+  if (adx[i] <= cfg.adxMin) return null;
+
+  // Completed 60m HTF alignment
+  let hIdx = -1;
+  for (let k = 0; k < htfBars.length; k++) {
+    if (htfBars[k].time + hMs <= b.time) hIdx = k;
+  }
+  const htfBull = hIdx >= 0 && Number.isFinite(htfEma[hIdx]) ? htfBars[hIdx].close > htfEma[hIdx] : true;
+  const htfBear = hIdx >= 0 && Number.isFinite(htfEma[hIdx]) ? htfBars[hIdx].close < htfEma[hIdx] : true;
+
+  const upTrend = dir[i] < 0, dnTrend = dir[i] > 0;
+  const flipUp = upTrend && dir[i - 1] > 0, flipDn = dnTrend && dir[i - 1] < 0;
+  const trendBullOk = !Number.isFinite(emaTrend[i]) || b.close > emaTrend[i];
+  const trendBearOk = !Number.isFinite(emaTrend[i]) || b.close < emaTrend[i];
+  const crossUp = b.close > emaFast[i] && bars[i - 1].close <= emaFast[i - 1];
+  const crossDn = b.close < emaFast[i] && bars[i - 1].close >= emaFast[i - 1];
+
+  let hiN = -Infinity, loN = Infinity;
+  for (let k = Math.max(0, i - cfg.brkLen); k < i; k++) {
+    if (bars[k].high > hiN) hiN = bars[k].high;
+    if (bars[k].low < loN) loN = bars[k].low;
+  }
+  const brkL = upTrend && b.close > hiN && b.close > b.open;
+  const brkS = dnTrend && b.close < loN && b.close < b.open;
+  const pullL = upTrend && crossUp, pullS = dnTrend && crossDn;
+  const setupL = flipUp || pullL || brkL;
+  const setupS = flipDn || pullS || brkS;
+
+  const rng = b.high - b.low;
+  const bodyPct = rng > 0 ? (Math.abs(b.close - b.open) / rng) * 100 : 0;
+  const locBull = rng > 0 ? ((b.close - b.low) / rng) * 100 : 0;
+  const locBear = rng > 0 ? ((b.high - b.close) / rng) * 100 : 0;
+  const momBull = b.close > b.open && bodyPct >= cfg.bodyMinPct && locBull >= cfg.closeLocPct;
+  const momBear = b.close < b.open && bodyPct >= cfg.bodyMinPct && locBear >= cfg.closeLocPct;
+  const extOk = Number.isFinite(emaFast[i]) && Math.abs(b.close - emaFast[i]) <= cfg.extMult * atrV[i];
+  const volNorm = atrRatio >= cfg.atrLowR && atrRatio <= 1.5;
+
+  const scoreL = 3 + (volNorm ? 1 : 0) + (momBull ? 1 : 0) + (extOk ? 1 : 0);
+  const scoreS = 3 + (volNorm ? 1 : 0) + (momBear ? 1 : 0) + (extOk ? 1 : 0);
+  const buyL = setupL && htfBull && trendBullOk && scoreL >= (cfg.minScore - 1);
+  const buyS = setupS && htfBear && trendBearOk && scoreS >= (cfg.minScore - 1);
+  if (!buyL && !buyS) return null;
+
+  const isL = buyL;
+  const entry = Number(b.close.toFixed(2));
+  const baselineDist = atrV[i] * cfg.slMult;
+  let sl = isL ? entry - baselineDist : entry + baselineDist;
+
+  // Respect user's chosen SL model from Backtester!
+  const swing = (from, to) => {
+    let v = isL ? Infinity : -Infinity;
+    for (let k = Math.max(0, from); k <= Math.min(n - 1, to); k++) v = isL ? Math.min(v, bars[k].low) : Math.max(v, bars[k].high);
+    return v;
+  };
+  if (cfg.slModel === 'PREV3_INC') sl = swing(i - 2, i);
+  else if (cfg.slModel === 'PREV3_STRICT') sl = swing(i - 3, i - 1);
+  else if (cfg.slModel === 'PREV3_BUF') sl = isL ? swing(i - 2, i) - atrV[i] * 0.15 : swing(i - 2, i) + atrV[i] * 0.15;
+  else if (cfg.slModel === 'HALF_SIG_HL') sl = (b.high + b.low) / 2;
+  else if (cfg.slModel === 'HALF_SIG_BODY') sl = (b.open + b.close) / 2;
+  else if (cfg.slModel === 'HALF_PREV_HL') sl = (bars[i - 1].high + bars[i - 1].low) / 2;
+  else if (cfg.slModel === 'SIG_CANDLE_HL') sl = isL ? b.low : b.high;
+  else if (cfg.slModel === 'SUPERTREND_LINE' && Number.isFinite(st[i])) sl = st[i];
+  else if (cfg.slModel === 'ATR_TIGHT_1X') sl = isL ? entry - atrV[i] : entry + atrV[i];
+  else if (cfg.slModel === 'HYBRID_CLAMPED') {
+    const sw = swing(i - 2, i);
+    const d = Math.max(atrV[i] * 0.5, Math.min(atrV[i] * 1.5, isL ? (entry - sw) : (sw - entry)));
+    sl = isL ? entry - d : entry + d;
+  } else if (cfg.slModel === 'EMA21_STRUCT' && Number.isFinite(emaFast[i])) {
+    sl = isL ? emaFast[i] - atrV[i] * 0.1 : emaFast[i] + atrV[i] * 0.1;
+  }
+
+  let dist = isL ? (entry - sl) : (sl - entry);
+  if (!Number.isFinite(dist) || dist < Math.max(1, atrV[i] * 0.15)) {
+    dist = Math.max(1, atrV[i] * 0.5);
+    sl = isL ? entry - dist : entry + dist;
+  }
+  const unit = cfg.targetMode === 'FIXED_ATR' ? baselineDist : dist;
+  const r2 = (v) => Number(v.toFixed(2));
+  const strike = Math.round(entry / meta.strikeStep) * meta.strikeStep;
+  const optBias = isL ? 'CE' : 'PE';
+  const setup = (isL ? flipUp : flipDn) ? 'FLIP' : (isL ? pullL : pullS) ? 'PULLBACK' : 'BREAKOUT';
+
+  return {
+    id: `${symbol}_${b.time}_${isL ? 'LONG' : 'SHORT'}_${setup.slice(0, 3)}`,
+    strategyId: 'SUPERTREND_PRO_V2',
+    instrument: symbol,
+    direction: isL ? 'LONG' : 'SHORT',
+    optionBias: optBias,
+    tier: (isL ? scoreL : scoreS) >= (cfg.strongScore - 1) ? 'STRONG' : 'NORMAL',
+    setup,
+    timestamp: b.time,
+    confirmed: true,
+    entry,
+    sl: r2(sl),
+    t1: r2(isL ? entry + unit * cfg.t1R : entry - unit * cfg.t1R),
+    t2: r2(isL ? entry + unit * cfg.t2R : entry - unit * cfg.t2R),
+    t3: r2(isL ? entry + unit * cfg.t3R : entry - unit * cfg.t3R),
+    riskDistance: r2(dist),
+    refStrike: strike
+  };
+}
+
 /**
- * Assemble a REAL Angel One Option Chain (Live FULL Quotes + Live Option Greeks)
- * using official SmartAPI endpoints:
- * 1) /rest/secure/angelbroking/marketData/v1/optionGreek
- * 2) /rest/secure/angelbroking/order/v1/searchScrip (cached 10m to resolve exact NFO/BFO strike tokens)
- * 3) /rest/secure/angelbroking/market/v1/quote/ (mode: FULL for LTP, OI, Volume, Bid/Ask depth)
+ * 24x7 Autonomous Cloud Background Engine (Runs every 1 minute via Cloudflare Cron Trigger
+ * even when the user's phone is locked or the app is completely closed!).
  */
+async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
+  const ist = new Date(Date.now() + 19800000);
+  const dow = ist.getUTCDay();
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const isMarketOpen = dow >= 1 && dow <= 5 && mins >= 560 && mins <= 925; // 09:20 - 15:25 IST
+
+  const cloudCfg = await kvGet(env, 'cloud_auto_config', {
+    enabled: true,
+    tradingInstruments: ['NIFTY', 'SENSEX'],
+    autoExecuteSignals: true,
+    autoMonitorTrades: true,
+    executionMode: 'PAPER',
+    strategyCfg: {},
+    riskCfg: { availableCapital: 200000, maxRiskPerTradePct: 1.5, quantityMode: 'RISK_BASED', globalFixedLots: 1, maxOpenPositions: 3, brokeragePerOrder: 20, sttAndTaxesPct: 0.00125 },
+    notif: {}
+  });
+
+  const report = {
+    ranAt: Date.now(),
+    istTime: `${String(ist.getUTCHours()).padStart(2, '0')}:${String(ist.getUTCMinutes()).padStart(2, '0')} IST`,
+    marketOpen: isMarketOpen,
+    manualTrigger,
+    d1Bound: Boolean(env?.DB),
+    monitoredOpenTrades: 0,
+    evaluatedSymbols: [],
+    actions: []
+  };
+
+  if (!env?.DB) {
+    report.note = 'Bind Cloudflare D1 database (DB) to persist background trades & notifications.';
+    return report;
+  }
+
+  if (!isMarketOpen && !manualTrigger) {
+    report.note = 'Outside NSE/BSE market hours (09:20–15:25 IST). Sleeping.';
+    await kvSet(env, 'cloud_auto_status', report);
+    return report;
+  }
+
+  const notifTarget = {
+    telegram: cloudCfg.notif?.telegramEnabled !== false ? { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID } : null,
+    email: cloudCfg.notif?.emailEnabled && cloudCfg.notif?.emailTo ? { to: cloudCfg.notif.emailTo } : null,
+    ntfyTopic: cloudCfg.notif?.ntfyTopic || env.NTFY_TOPIC || '',
+    includeWebPush: true
+  };
+
+  // 1. Reconcile ALL Open D1 Trades (Spot T1->Cost, T2->T1, T3/SL Exit, 15:15 EOD Square-Off)
+  const openRows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING')").all();
+  const openTrades = (openRows.results || []).map((r) => JSON.parse(r.payload_json));
+  report.monitoredOpenTrades = openTrades.length;
+
+  const spotCache = new Map();
+  const getSpot = async (sym) => {
+    if (spotCache.has(sym)) return spotCache.get(sym);
+    const meta = INDEX_META[sym];
+    if (!meta) return null;
+    try {
+      const q = await fetchYahooFastQuote(meta.yahoo);
+      if (Number.isFinite(q.ltp)) { spotCache.set(sym, q.ltp); return q.ltp; }
+    } catch (_) {}
+    return null;
+  };
+
+  for (const t of openTrades) {
+    if (cloudCfg.autoMonitorTrades === false) break;
+    try {
+      const refSym = t.underlying || t.instrument;
+      const spotLtp = await getSpot(refSym);
+      if (!Number.isFinite(spotLtp)) continue;
+
+      const isLong = (t.underlyingDirection || t.direction) === 'LONG';
+      const st = t.spotTracking;
+      const curSL = st ? st.currentSpotSL : t.currentSL;
+      const tgts = st ? st.spotTargets : t.targets;
+      const refEntry = st ? st.spotEntry : t.originalEntry;
+
+      // Estimate Option Mark from Delta-Gamma if Spot-tracked option trade
+      let optMark = spotLtp;
+      if (st) {
+        const dS = spotLtp - st.spotEntry;
+        const delta = Number.isFinite(t.greeks?.delta) ? t.greeks.delta : (isLong ? 0.55 : -0.55);
+        const gamma = Number.isFinite(t.greeks?.gamma) ? t.greeks.gamma : 0;
+        optMark = Math.max(0.5, Number((t.originalEntry + delta * dS + 0.5 * gamma * dS * dS).toFixed(2)));
+        st.lastSpot = spotLtp;
+      }
+      t.lastMarkedPrice = optMark;
+
+      let changed = false;
+      let alertEvent = null;
+
+      const closeTradeCloud = (reason, exitPx) => {
+        const gross = Number(((exitPx - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * t.remainingQuantity).toFixed(2));
+        const brok = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2) + ((t.originalEntry + exitPx) * t.remainingQuantity * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.00125));
+        t.status = 'CLOSED';
+        t.exitPrice = exitPx;
+        t.exitReason = reason;
+        t.realizedPnL = gross;
+        t.charges = Number(brok.toFixed(2));
+        t.netPnL = Number((gross - t.charges).toFixed(2));
+        t.remainingQuantity = 0;
+        t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+        changed = true;
+      };
+
+      if (isLong ? spotLtp <= curSL : spotLtp >= curSL) {
+        const reason = t.achievedMilestones?.t1 ? 'CLOUD_TRAILING_SL' : 'CLOUD_SL_HIT';
+        closeTradeCloud(reason, optMark);
+        alertEvent = { type: 'SL_HIT', title: `SL Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} hit SL ${curSL} · Exited @ ₹${optMark} | Net ₹${t.netPnL}` };
+      } else if (isLong ? spotLtp >= tgts.t3 : spotLtp <= tgts.t3) {
+        t.achievedMilestones = { t1: true, t2: true, t3: true };
+        closeTradeCloud('CLOUD_T3_TARGET', optMark);
+        alertEvent = { type: 'T3', title: `T3 Full Exit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} hit T3 ${tgts.t3} · Exited @ ₹${optMark} | Net ₹${t.netPnL}` };
+      } else if (mins >= 915 && dow >= 1 && dow <= 5) {
+        closeTradeCloud('CLOUD_EOD_1515', optMark);
+        alertEvent = { type: 'EXIT', title: `15:15 EOD Exit [Cloud]: ${t.instrument}`, body: `Intraday square-off @ ₹${optMark} | Net ₹${t.netPnL}` };
+      } else if ((isLong ? spotLtp >= tgts.t2 : spotLtp <= tgts.t2) && !t.achievedMilestones?.t2) {
+        t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true, t2: true };
+        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, tgts.t1) : Math.min(st.currentSpotSL, tgts.t1);
+        t.currentSL = Math.max(t.currentSL, t.targets.t1);
+        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+        changed = true;
+        alertEvent = { type: 'T2', title: `T2 Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} reached T2 · Spot SL trailed to T1 (${st ? st.currentSpotSL : t.currentSL})` };
+      } else if ((isLong ? spotLtp >= tgts.t1 : spotLtp <= tgts.t1) && !t.achievedMilestones?.t1) {
+        t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true };
+        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
+        t.currentSL = Math.max(t.currentSL, t.originalEntry);
+        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+        changed = true;
+        alertEvent = { type: 'T1', title: `T1 Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} reached T1 · Spot SL trailed to Cost (${st ? st.currentSpotSL : t.currentSL})` };
+      }
+
+      if (changed) {
+        await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
+          .bind(t.status, JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+        report.actions.push(`${t.instrument}: ${alertEvent?.title}`);
+        if (alertEvent) {
+          await dispatchNotifications(env, { eventId: `CLD_${t.tradeId}_${alertEvent.type}`, ...alertEvent, ...notifTarget });
+        }
+      }
+    } catch (err) {
+      await logAudit(env, 'CLOUD_TRAIL', `${t.tradeId}: ${err.message}`);
+    }
+  }
+
+  // 2. Evaluate Confirmed 5m Signals on Synced Index Spot Trading List & Auto-Execute in Background!
+  const tradeList = (cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']).filter((s) => Boolean(INDEX_META[s])).slice(0, 5);
+  const currentOpenCount = openTrades.filter((t) => t.status !== 'CLOSED').length;
+  const maxOpen = cloudCfg.riskCfg?.maxOpenPositions || 3;
+
+  if (cloudCfg.enabled !== false && tradeList.length) {
+    for (const sym of tradeList) {
+      try {
+        const meta = INDEX_META[sym];
+        const fetched = await fetchYahooBars(meta.yahoo, '5m', '5d');
+        report.evaluatedSymbols.push(sym);
+        const sig = wEvaluateLatestClosedSignal(sym, fetched.bars, cloudCfg.strategyCfg || {});
+        if (!sig) continue;
+
+        // Freshness check: within 20 min of candle close
+        const closeMs = sig.timestamp + 5 * 60 * 1000;
+        if (!manualTrigger && (Date.now() - closeMs) > 20 * 60 * 1000) continue;
+
+        // Deduplicate signal across Cron runs via notifications_sent
+        const sigEvtId = `CLD_SIG_${sig.id}`;
+        const seen = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(sigEvtId).first();
+        if (seen) continue;
+
+        // Notify Signal immediately (even when phone screen is off / app closed!)
+        await dispatchNotifications(env, {
+          eventId: sigEvtId,
+          type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+          title: `[Cloud Signal] ${sig.tier} ${sig.direction} ${sym}`,
+          body: `${sig.setup} @ ${sig.entry} | Spot SL ${sig.sl} | T1 ${sig.t1} | Strike ${sig.refStrike}${sig.optionBias}`,
+          ...notifTarget
+        });
+        report.actions.push(`Signal ${sym} ${sig.direction} @ ${sig.entry}`);
+
+        // Auto-execute new Paper position in D1 if enabled & no open trade on this underlying
+        const alreadyOpenOnSym = openTrades.some((t) => t.status !== 'CLOSED' && (t.underlying === sym || t.instrument === sym));
+        if (cloudCfg.autoExecuteSignals && !alreadyOpenOnSym && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
+          const estDelta = sig.direction === 'LONG' ? 0.55 : -0.55;
+          const estPrem = Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.8).toFixed(2)));
+          const optRisk = Math.max(5, Number((sig.riskDistance * 0.55).toFixed(2)));
+          const optSL = Math.max(2, Number((estPrem - optRisk).toFixed(2)));
+          const lots = cloudCfg.riskCfg?.quantityMode === 'FIXED'
+            ? Math.max(1, Math.floor(Number(cloudCfg.riskCfg?.globalFixedLots) || 1))
+            : Math.max(1, Math.floor(((cloudCfg.riskCfg?.availableCapital || 200000) * ((cloudCfg.riskCfg?.maxRiskPerTradePct || 1.5) / 100)) / (optRisk * meta.lotSize)));
+          const qty = lots * meta.lotSize;
+          const now = Date.now();
+          const contractSym = `${sym}_${sig.refStrike}${sig.optionBias}`;
+          const newTrade = {
+            tradeId: `TRD_CLD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+            strategyId: 'SUPERTREND_PRO_V2',
+            executionMode: 'PAPER',
+            instrument: contractSym,
+            underlying: sym,
+            underlyingDirection: sig.direction,
+            underlyingEntryRef: sig.entry,
+            strike: sig.refStrike,
+            optionType: sig.optionBias,
+            direction: 'LONG',
+            originalEntry: estPrem,
+            averagePrice: estPrem,
+            executedQuantity: qty,
+            remainingQuantity: qty,
+            lots,
+            quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED',
+            initialSL: optSL,
+            currentSL: optSL,
+            targets: { t1: Number((estPrem + optRisk).toFixed(2)), t2: Number((estPrem + optRisk * 2).toFixed(2)), t3: Number((estPrem + optRisk * 3).toFixed(2)) },
+            achievedMilestones: { t1: false, t2: false, t3: false },
+            latestSignalId: sig.id,
+            orderIds: [`CLOUD_PAPER_${now}`],
+            executions: [{ orderId: `CLOUD_PAPER_${now}`, side: 'BUY', qty, price: estPrem, time: now, tag: 'CLOUD_AUTO_ENTRY' }],
+            status: 'OPEN',
+            exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
+            lastMarkedPrice: estPrem,
+            greeks: { delta: estDelta, gamma: 0.0004, theta: -8.5, vega: 6.0, iv: 14.5, source: 'CLOUD_ESTIMATE' },
+            spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
+            timestamps: { openedAt: now, updatedAt: now, closedAt: null }
+          };
+
+          await env.DB.prepare(
+            'INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+          ).bind(newTrade.tradeId, newTrade.strategyId, newTrade.instrument, newTrade.direction, newTrade.status, JSON.stringify(newTrade), now).run();
+
+          report.actions.push(`Cloud Auto-Entry: BUY ${contractSym} x${qty} @ ₹${estPrem}`);
+          await dispatchNotifications(env, {
+            eventId: `CLD_ENT_${newTrade.tradeId}`,
+            type: 'ENTRY',
+            title: `[Cloud Auto-Trade] BUY ${contractSym}`,
+            body: `Paper Qty ${qty} (${lots} lot) @ ₹${estPrem} | Spot SL ${sig.sl} | Spot T1 ${sig.t1}`,
+            ...notifTarget
+          });
+        }
+      } catch (err) {
+        await logAudit(env, 'CLOUD_EVAL', `${sym}: ${err.message}`);
+      }
+    }
+  }
+
+  await kvSet(env, 'cloud_auto_status', report);
+  return report;
+}
+
+/* ---------- Angel One Option Chain Builder ---------- */
 async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep = 50, strikesEachSide = 8 }) {
   const jwt = await getAngelJwt(env);
   if (!env?.ANGEL_API_KEY || !jwt) {
-    return { ok: false, status: 503, error: 'Angel One SmartAPI not authenticated. Configure ANGEL_API_KEY + ANGEL_JWT_TOKEN or sign in via Settings -> Angel One TOTP Login.' };
+    return { ok: false, status: 503, error: 'Angel One SmartAPI not authenticated. Sign in via Settings -> Angel One TOTP Login.' };
   }
-
   const headers = angelHeaders(env, jwt);
   const fnoExch = symbol === 'SENSEX' ? 'BFO' : 'NFO';
   const spotMap = {
-    NIFTY: { ex: 'NSE', tok: '99926000' },
-    BANKNIFTY: { ex: 'NSE', tok: '99926009' },
-    FINNIFTY: { ex: 'NSE', tok: '99926037' },
-    MIDCPNIFTY: { ex: 'NSE', tok: '99926074' },
+    NIFTY: { ex: 'NSE', tok: '99926000' }, BANKNIFTY: { ex: 'NSE', tok: '99926009' },
+    FINNIFTY: { ex: 'NSE', tok: '99926037' }, MIDCPNIFTY: { ex: 'NSE', tok: '99926074' },
     SENSEX: { ex: 'BSE', tok: '99919000' }
   };
 
-  // 1. Live Spot LTP from Angel One (falls back to spotHint if needed)
   let spot = Number(spotHint) || 0;
   const sm = spotMap[symbol];
   if (sm) {
@@ -247,23 +840,18 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
       if (sq?.[0]?.ltp) spot = Number(sq[0].ltp);
     } catch (_) {}
   }
-  if (!Number.isFinite(spot) || spot <= 0) {
-    return { ok: false, status: 400, error: `Unable to determine live Spot price for ${symbol}.` };
-  }
+  if (!Number.isFinite(spot) || spot <= 0) return { ok: false, status: 400, error: `Unable to determine live Spot for ${symbol}.` };
 
   const atmStrike = Math.round(spot / strikeStep) * strikeStep;
   const targetStrikes = [];
   const half = Math.max(4, Math.min(10, Number(strikesEachSide) || 8));
   for (let k = -half; k <= half; k++) targetStrikes.push(atmStrike + k * strikeStep);
 
-  // 2. Fetch official Angel One Option Greeks (POST /marketData/v1/optionGreek)
   const greeksByKey = new Map();
   let greeksFromAngel = false;
   try {
     const grRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/marketData/v1/optionGreek`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ name: symbol, expirydate: expiry })
+      method: 'POST', headers, body: JSON.stringify({ name: symbol, expirydate: expiry })
     });
     const grJson = await grRes.json().catch(() => ({}));
     if (grRes.ok && grJson.status && Array.isArray(grJson.data)) {
@@ -273,49 +861,34 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
         const ot = String(item.optionType || '').toUpperCase();
         if (!Number.isFinite(st) || (ot !== 'CE' && ot !== 'PE')) continue;
         greeksByKey.set(`${st}_${ot}`, {
-          delta: Number(item.delta),
-          gamma: Number(item.gamma),
-          theta: Number(item.theta),
-          vega: Number(item.vega),
-          iv: Number(item.impliedVolatility),
-          tradeVolume: Number(item.tradeVolume) || 0
+          delta: Number(item.delta), gamma: Number(item.gamma), theta: Number(item.theta),
+          vega: Number(item.vega), iv: Number(item.impliedVolatility), tradeVolume: Number(item.tradeVolume) || 0
         });
       }
     }
   } catch (_) {}
 
-  // 3. Resolve exact NFO/BFO symboltokens for ATM ± half strikes via searchScrip (cached 10 min)
-  const shortExp = expiry.slice(0, 5) + expiry.slice(-2); // e.g. 29DEC26
+  const shortExp = expiry.slice(0, 5) + expiry.slice(-2);
   const scripKey = `${fnoExch}:${symbol}${shortExp}`;
   let scripList = SCRIP_CACHE.get(scripKey);
   if (!scripList || (Date.now() - scripList.ts) > SCRIP_CACHE_TTL_MS) {
     const srRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/order/v1/searchScrip`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ exchange: fnoExch, searchscrip: `${symbol}${shortExp}` })
+      method: 'POST', headers, body: JSON.stringify({ exchange: fnoExch, searchscrip: `${symbol}${shortExp}` })
     });
     const srJson = await srRes.json().catch(() => ({}));
-    if (srRes.ok && srJson.status && Array.isArray(srJson.data)) {
-      scripList = { ts: Date.now(), items: srJson.data };
-      SCRIP_CACHE.set(scripKey, scripList);
-    } else {
-      scripList = { ts: Date.now(), items: [] };
-    }
+    scripList = (srRes.ok && srJson.status && Array.isArray(srJson.data))
+      ? { ts: Date.now(), items: srJson.data }
+      : { ts: Date.now(), items: [] };
+    SCRIP_CACHE.set(scripKey, scripList);
   }
 
-  const tokenByKey = new Map();
-  const symByToken = new Map();
-  const batchTokens = [];
-
+  const tokenByKey = new Map(), symByToken = new Map(), batchTokens = [];
   for (const st of targetStrikes) {
     for (const ot of ['CE', 'PE']) {
       const exactTsym = `${symbol}${shortExp}${st}${ot}`;
       const found = scripList.items.find((x) => String(x.tradingsymbol || '').toUpperCase() === exactTsym)
-        || scripList.items.find((x) => {
-          const ts = String(x.tradingsymbol || '').toUpperCase();
-          return ts.startsWith(symbol) && ts.endsWith(`${st}${ot}`);
-        });
-      if (found && found.symboltoken) {
+        || scripList.items.find((x) => { const ts = String(x.tradingsymbol || '').toUpperCase(); return ts.startsWith(symbol) && ts.endsWith(`${st}${ot}`); });
+      if (found?.symboltoken) {
         const tok = String(found.symboltoken);
         tokenByKey.set(`${st}_${ot}`, { token: tok, tradingSymbol: found.tradingsymbol });
         symByToken.set(tok, { strike: st, optionType: ot, tradingSymbol: found.tradingsymbol });
@@ -324,7 +897,6 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
     }
   }
 
-  // 4. Fetch real FULL quotes (LTP, OI, Volume, Bid/Ask) in ONE 50-symbol batch call
   const quoteByKey = new Map();
   if (batchTokens.length) {
     const fetched = await fetchAngelBatchQuotes(env, { [fnoExch]: batchTokens });
@@ -332,132 +904,38 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
       for (const q of fetched) {
         const meta = symByToken.get(String(q.symbolToken));
         if (!meta) continue;
-        const bestBid = Number(q.depth?.buy?.[0]?.price) || null;
-        const bestAsk = Number(q.depth?.sell?.[0]?.price) || null;
         quoteByKey.set(`${meta.strike}_${meta.optionType}`, {
-          tradingSymbol: meta.tradingSymbol,
-          symbolToken: String(q.symbolToken),
-          ltp: Number(q.ltp),
-          bid: bestBid,
-          ask: bestAsk,
-          oi: Number(q.opnInterest) || 0,
-          volume: Number(q.tradeVolume) || 0,
-          netChange: Number(q.netChange) || 0,
-          percentChange: Number(q.percentChange) || 0
+          tradingSymbol: meta.tradingSymbol, symbolToken: String(q.symbolToken),
+          ltp: Number(q.ltp), bid: Number(q.depth?.buy?.[0]?.price) || null, ask: Number(q.depth?.sell?.[0]?.price) || null,
+          oi: Number(q.opnInterest) || 0, volume: Number(q.tradeVolume) || 0
         });
       }
     }
   }
 
   if (!quoteByKey.size && !greeksByKey.size) {
-    return {
-      ok: false,
-      status: 404,
-      error: `No live Angel One option contracts returned for ${symbol} expiry ${expiry}. Verify expiry date or Angel One JWT session.`
-    };
+    return { ok: false, status: 404, error: `No live Angel One option contracts returned for ${symbol} expiry ${expiry}.` };
   }
 
   const rows = targetStrikes.map((st) => {
     const buildLeg = (ot) => {
-      const k = `${st}_${ot}`;
-      const q = quoteByKey.get(k);
-      const g = greeksByKey.get(k);
-      const tk = tokenByKey.get(k);
+      const k = `${st}_${ot}`, q = quoteByKey.get(k), g = greeksByKey.get(k), tk = tokenByKey.get(k);
       return {
         tradingSymbol: q?.tradingSymbol || tk?.tradingSymbol || `${symbol}${shortExp}${st}${ot}`,
-        symbolToken: q?.symbolToken || tk?.token || null,
-        strike: st,
-        optionType: ot,
-        ltp: q?.ltp ?? null,
-        bid: q?.bid ?? null,
-        ask: q?.ask ?? null,
-        oi: q?.oi ?? null,
-        volume: q?.volume ?? g?.tradeVolume ?? null,
-        netChange: q?.netChange ?? null,
-        percentChange: q?.percentChange ?? null,
-        iv: g?.iv ?? null,
-        delta: g?.delta ?? null,
-        gamma: g?.gamma ?? null,
-        theta: g?.theta ?? null,
-        vega: g?.vega ?? null
+        symbolToken: q?.symbolToken || tk?.token || null, strike: st, optionType: ot,
+        ltp: q?.ltp ?? null, bid: q?.bid ?? null, ask: q?.ask ?? null,
+        oi: q?.oi ?? null, volume: q?.volume ?? g?.tradeVolume ?? null,
+        iv: g?.iv ?? null, delta: g?.delta ?? null, gamma: g?.gamma ?? null, theta: g?.theta ?? null, vega: g?.vega ?? null
       };
     };
     return { strike: st, ce: buildLeg('CE'), pe: buildLeg('PE') };
   });
 
   return {
-    ok: true,
-    status: 200,
+    ok: true, status: 200,
     source: greeksFromAngel ? 'LIVE (Angel One SmartAPI + Greeks)' : 'LIVE LTP (Angel One + BS Greeks)',
-    symbol,
-    expiry,
-    spot,
-    atmStrike,
-    rows,
-    timestamp: Date.now()
+    symbol, expiry, spot, atmStrike, rows, timestamp: Date.now()
   };
-}
-
-async function runScheduledReconciliation(env) {
-  if (!env?.DB) return;
-  const rows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING')").all();
-  const openTrades = (rows.results || []).map((r) => JSON.parse(r.payload_json));
-  if (!openTrades.length) return;
-  const yahooMap = { NIFTY: '^NSEI', BANKNIFTY: '^NSEBANK', FINNIFTY: 'NIFTY_FIN_SERVICE.NS', SENSEX: '^BSESN', MIDCPNIFTY: 'NIFTY_MID_SELECT.NS' };
-
-  for (const t of openTrades) {
-    try {
-      const refSym = t.underlying || t.instrument;
-      const ySym = yahooMap[refSym] || (refSym.includes('_') ? null : `${refSym}.NS`);
-      if (!ySym) continue;
-      const q = await fetchYahooFastQuote(ySym);
-      const ltp = q.ltp;
-      if (!Number.isFinite(ltp)) continue;
-
-      const isLong = (t.underlyingDirection || t.direction) === 'LONG';
-      const st = t.spotTracking;
-      const curSL = st ? st.currentSpotSL : t.currentSL;
-      const tgts = st ? st.spotTargets : t.targets;
-      const refEntry = st ? st.spotEntry : t.originalEntry;
-      let changed = false;
-      let alertEvent = null;
-
-      if (isLong ? ltp <= curSL : ltp >= curSL) {
-        t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice || t.currentSL;
-        t.exitReason = t.achievedMilestones?.t1 ? 'TRAILING_SL_HIT' : 'SL_HIT';
-        t.remainingQuantity = 0; changed = true;
-        alertEvent = { type: 'SL_HIT', title: `SL Hit: ${t.instrument}`, body: `Spot ${ltp} hit SL ${curSL}` };
-      } else if (isLong ? ltp >= tgts.t3 : ltp <= tgts.t3) {
-        t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice || t.targets.t3;
-        t.exitReason = 'T3_TARGET'; t.achievedMilestones = { t1: true, t2: true, t3: true };
-        t.remainingQuantity = 0; changed = true;
-        alertEvent = { type: 'T3', title: `T3 Full Exit: ${t.instrument}`, body: `Spot ${ltp} hit T3 ${tgts.t3}` };
-      } else if ((isLong ? ltp >= tgts.t2 : ltp <= tgts.t2) && !t.achievedMilestones?.t2) {
-        t.achievedMilestones.t1 = true; t.achievedMilestones.t2 = true;
-        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, tgts.t1) : Math.min(st.currentSpotSL, tgts.t1);
-        t.currentSL = Math.max(t.currentSL, t.targets.t1);
-        changed = true;
-        alertEvent = { type: 'SL_TO_T1', title: `T2 Hit: ${t.instrument}`, body: `SL trailed to T1` };
-      } else if ((isLong ? ltp >= tgts.t1 : ltp <= tgts.t1) && !t.achievedMilestones?.t1) {
-        t.achievedMilestones.t1 = true;
-        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
-        t.currentSL = Math.max(t.currentSL, t.originalEntry);
-        changed = true;
-        alertEvent = { type: 'SL_TO_COST', title: `T1 Hit: ${t.instrument}`, body: `SL trailed to Cost` };
-      }
-
-      if (changed) {
-        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
-        await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
-          .bind(t.status, JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
-        if (alertEvent) {
-          await dispatchNotifications(env, { eventId: `CRON_${t.tradeId}_${alertEvent.type}`, ...alertEvent, telegram: { chatId: env.TELEGRAM_CHAT_ID } });
-        }
-      }
-    } catch (err) {
-      await logAudit(env, 'CRON_MONITOR', `${t.tradeId}: ${err.message}`);
-    }
-  }
 }
 
 export default {
@@ -475,26 +953,27 @@ export default {
     // Health check
     if (u.pathname === '/api/health') {
       const jwt = await getAngelJwt(env);
+      const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.6.0',
+        version: '2.8.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
         emailConfigured: Boolean(env?.RESEND_API_KEY),
+        webPushConfigured: Boolean(env?.VAPID_PUBLIC_KEY && env?.VAPID_PRIVATE_KEY),
         brokerConfigured: Boolean(getSahiToken(env)),
         angelConfigured: Boolean(env?.ANGEL_API_KEY && jwt),
-        angelApiKeyBound: Boolean(env?.ANGEL_API_KEY),
         sahiConfigured: Boolean(getSahiToken(env)),
         sahiStaticIpGatewayConfigured: Boolean(env?.SAHI_EXECUTION_GATEWAY_URL),
         sahiStaticIpVerified: env?.SAHI_STATIC_IP_VERIFIED === 'true',
-        batchQuotesSupported: true,
-        optionChainSupported: true,
+        cloudLastRunAt: cloudStatus?.ranAt || null,
+        cloudEngineReady: Boolean(env?.DB),
         timestamp: Date.now()
       }), { status: 200, headers: cors });
     }
 
-    // Fast Batch Live Quotes
+    // Public read-only fast batch quotes
     if (u.pathname === '/api/quotes' && request.method === 'GET') {
       const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^NSEBANK,NIFTY_FIN_SERVICE.NS,^BSESN,^INDIAVIX')
         .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
@@ -511,68 +990,89 @@ export default {
       return new Response(JSON.stringify(payload), { status: 200, headers: cors });
     }
 
+    // Public latest alert read for Service Worker push wake-up
+    if (u.pathname === '/api/cloud/latest-alert' && request.method === 'GET') {
+      const latest = await kvGet(env, 'latest_push_alert', { title: 'Supertrend Pro Alert', body: 'Open app to view latest trading update.' });
+      return new Response(JSON.stringify({ ok: true, alert: latest }), { status: 200, headers: cors });
+    }
+
+    // VAPID Public Key for PWA Push Subscription
+    if (u.pathname === '/api/push/vapid-public' && request.method === 'GET') {
+      return new Response(JSON.stringify({ ok: Boolean(env?.VAPID_PUBLIC_KEY), publicKey: env?.VAPID_PUBLIC_KEY || null }), { status: 200, headers: cors });
+    }
+
     if (u.pathname.startsWith('/api/')) {
       if (!checkAuth(request, env)) {
         return new Response(JSON.stringify({ ok: false, error: 'Unauthorized (invalid X-API-Key)' }), { status: 401, headers: cors });
       }
     }
 
-    // Angel One Daily TOTP Login (stores daily JWT in Worker memory + D1 app_kv — API key remains a Worker secret!)
+    // Save Browser Push Subscription for Closed-App VAPID Push
+    if (u.pathname === '/api/push/subscribe' && request.method === 'POST') {
+      const sub = await request.json().catch(() => null);
+      if (!sub?.endpoint) return new Response(JSON.stringify({ ok: false, error: 'Invalid push subscription' }), { status: 400, headers: cors });
+      await kvSet(env, 'web_push_subscription', sub);
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
+    }
+
+    // Cloud 24x7 Background Engine Config, Status & Manual Run-Now
+    if (u.pathname === '/api/cloud/config' && request.method === 'POST') {
+      const cfg = await request.json().catch(() => ({}));
+      const saved = await kvSet(env, 'cloud_auto_config', { ...cfg, updatedAt: Date.now() });
+      return new Response(JSON.stringify({ ok: saved, d1Bound: Boolean(env?.DB) }), { status: saved ? 200 : 503, headers: cors });
+    }
+
+    if (u.pathname === '/api/cloud/status' && request.method === 'GET') {
+      const status = await kvGet(env, 'cloud_auto_status', null);
+      const config = await kvGet(env, 'cloud_auto_config', null);
+      return new Response(JSON.stringify({ ok: true, d1Bound: Boolean(env?.DB), status, config }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/cloud/run-now' && request.method === 'POST') {
+      const report = await runCloudBackgroundEngine(env, { manualTrigger: true });
+      return new Response(JSON.stringify({ ok: true, report }), { status: 200, headers: cors });
+    }
+
+    // Angel One TOTP Login, Option Chain, Quotes, Status, Candles
     if (u.pathname === '/api/angel/login' && request.method === 'POST') {
-      if (!env?.ANGEL_API_KEY) {
-        return new Response(JSON.stringify({ ok: false, error: 'ANGEL_API_KEY secret is not configured in Cloudflare Worker.' }), { status: 503, headers: cors });
-      }
+      if (!env?.ANGEL_API_KEY) return new Response(JSON.stringify({ ok: false, error: 'ANGEL_API_KEY secret not configured.' }), { status: 503, headers: cors });
       const { clientcode, password, totp } = await request.json().catch(() => ({}));
-      if (!clientcode || !password || !totp) {
-        return new Response(JSON.stringify({ ok: false, error: 'Provide clientcode, MPIN (password), and 6-digit TOTP.' }), { status: 400, headers: cors });
-      }
+      if (!clientcode || !password || !totp) return new Response(JSON.stringify({ ok: false, error: 'Provide clientcode, MPIN, and TOTP.' }), { status: 400, headers: cors });
       try {
         const res = await fetch(`${ANGEL_BASE}/rest/auth/angelbroking/user/v1/loginByPassword`, {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'X-UserType': 'USER',
-            'X-SourceID': 'WEB',
-            'X-ClientLocalIP': '127.0.0.1',
-            'X-ClientPublicIP': '127.0.0.1',
-            'X-MACAddress': '00:00:00:00:00:00',
+            'Content-Type': 'application/json', 'Accept': 'application/json',
+            'X-UserType': 'USER', 'X-SourceID': 'WEB',
+            'X-ClientLocalIP': '127.0.0.1', 'X-ClientPublicIP': '127.0.0.1', 'X-MACAddress': '00:00:00:00:00:00',
             'X-PrivateKey': env.ANGEL_API_KEY
           },
           body: JSON.stringify({ clientcode, password, totp })
         });
         const d = await res.json().catch(() => ({}));
-        if (!res.ok || !d.status || !d.data?.jwtToken) {
-          return new Response(JSON.stringify({ ok: false, error: d.message || `Angel One login failed (HTTP ${res.status})` }), { status: 401, headers: cors });
-        }
-        // Sessions expire at midnight IST
+        if (!res.ok || !d.status || !d.data?.jwtToken) return new Response(JSON.stringify({ ok: false, error: d.message || `HTTP ${res.status}` }), { status: 401, headers: cors });
         const ist = new Date(Date.now() + 19800000);
-        const midnightIstUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + 1, 0, 0, 0) - 19800000;
-        const sess = { jwtToken: d.data.jwtToken, feedToken: d.data.feedToken || '', clientcode, expiresAt: midnightIstUtc };
+        const midnightUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + 1, 0, 0, 0) - 19800000;
+        const sess = { jwtToken: d.data.jwtToken, feedToken: d.data.feedToken || '', clientcode, expiresAt: midnightUtc };
         runtimeAngelSession = sess;
-        if (env?.DB) {
-          await env.DB.prepare("INSERT OR REPLACE INTO app_kv (k, v, updated_at) VALUES ('angel_session', ?, ?)")
-            .bind(JSON.stringify(sess), Date.now()).run().catch(() => {});
-        }
-        return new Response(JSON.stringify({ ok: true, state: 'CONNECTED', message: 'Angel One SmartAPI authenticated until midnight IST.' }), { status: 200, headers: cors });
+        await kvSet(env, 'angel_session', sess);
+        return new Response(JSON.stringify({ ok: true, state: 'CONNECTED', message: 'Angel One authenticated until midnight IST.' }), { status: 200, headers: cors });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
       }
     }
 
-    // Angel One Real Option Chain + Greeks
     if (u.pathname === '/api/angel/option-chain' && request.method === 'GET') {
       const symbol = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
       const expiry = (u.searchParams.get('expiry') || '').toUpperCase();
       const spotHint = Number(u.searchParams.get('spot') || 0);
       const strikeStep = Number(u.searchParams.get('step') || 50);
       const strikesEachSide = Number(u.searchParams.get('strikes') || 8);
-      if (!expiry) return new Response(JSON.stringify({ ok: false, error: 'Missing expiry (DDMMMYYYY).' }), { status: 400, headers: cors });
+      if (!expiry) return new Response(JSON.stringify({ ok: false, error: 'Missing expiry.' }), { status: 400, headers: cors });
       const out = await buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep, strikesEachSide });
       return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
 
-    // Angel One Batch Live Quote
     if (u.pathname === '/api/angel/quotes' && request.method === 'POST') {
       const body = await request.json().catch(() => ({}));
       const fetched = await fetchAngelBatchQuotes(env, body.exchangeTokens || {});
@@ -580,24 +1080,16 @@ export default {
       return new Response(JSON.stringify({ ok: true, source: 'LIVE (Angel One)', fetched, timestamp: Date.now() }), { status: 200, headers: cors });
     }
 
-    // Angel One Status & Candles
     if (u.pathname === '/api/angel/status') {
       const jwt = await getAngelJwt(env);
-      if (!env?.ANGEL_API_KEY || !jwt) {
-        return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One SmartAPI not authenticated.' }), { status: 200, headers: cors });
-      }
+      if (!env?.ANGEL_API_KEY || !jwt) return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One not authenticated.' }), { status: 200, headers: cors });
       try {
         const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/user/v1/getProfile`, { headers: angelHeaders(env, jwt) });
         const d = await r.json().catch(() => ({}));
         if (r.status === 401 || d.errorcode === 'AG8001' || d.errorcode === 'AG8002') {
           return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d.message || 'Angel One JWT expired.' }), { status: 200, headers: cors });
         }
-        return new Response(JSON.stringify({
-          ok: Boolean(r.ok && d.status),
-          state: (r.ok && d.status) ? 'CONNECTED' : 'ERROR',
-          clientName: d.data?.name || null,
-          error: (r.ok && d.status) ? null : (d.message || `HTTP ${r.status}`)
-        }), { status: 200, headers: cors });
+        return new Response(JSON.stringify({ ok: Boolean(r.ok && d.status), state: (r.ok && d.status) ? 'CONNECTED' : 'ERROR', clientName: d.data?.name || null, error: (r.ok && d.status) ? null : (d.message || `HTTP ${r.status}`) }), { status: 200, headers: cors });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, state: 'ERROR', error: err.message }), { status: 200, headers: cors });
       }
@@ -605,37 +1097,23 @@ export default {
 
     if (u.pathname === '/api/angel/candles') {
       const jwt = await getAngelJwt(env);
-      if (!env?.ANGEL_API_KEY || !jwt) {
-        return new Response(JSON.stringify({ ok: false, error: 'Angel One SmartAPI not authenticated.' }), { status: 503, headers: cors });
-      }
+      if (!env?.ANGEL_API_KEY || !jwt) return new Response(JSON.stringify({ ok: false, error: 'Angel One not authenticated.' }), { status: 503, headers: cors });
       const exchange = u.searchParams.get('exchange') || 'NSE';
       const symboltoken = u.searchParams.get('symboltoken') || '';
       const interval = u.searchParams.get('interval') || 'FIVE_MINUTE';
       if (!symboltoken) return new Response(JSON.stringify({ ok: false, error: 'Missing symboltoken.' }), { status: 400, headers: cors });
-      const now = new Date();
-      const from = new Date(now.getTime() - 5 * 86400000);
-      const fmt = (d) => {
-        const ist = new Date(d.getTime() + 19800000);
-        return `${ist.toISOString().slice(0, 10)} ${ist.toISOString().slice(11, 16)}`;
-      };
+      const now = new Date(), from = new Date(now.getTime() - 5 * 86400000);
+      const fmt = (d) => { const ist = new Date(d.getTime() + 19800000); return `${ist.toISOString().slice(0, 10)} ${ist.toISOString().slice(11, 16)}`; };
       try {
         const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
-          method: 'POST',
-          headers: angelHeaders(env, jwt),
+          method: 'POST', headers: angelHeaders(env, jwt),
           body: JSON.stringify({ exchange, symboltoken, interval, fromdate: fmt(from), todate: fmt(now) })
         });
         const d = await r.json().catch(() => ({}));
-        if (!r.ok || !d.status || !Array.isArray(d.data)) {
-          return new Response(JSON.stringify({ ok: false, error: d.message || `Angel One HTTP ${r.status}` }), { status: r.status || 502, headers: cors });
-        }
+        if (!r.ok || !d.status || !Array.isArray(d.data)) return new Response(JSON.stringify({ ok: false, error: d.message || `HTTP ${r.status}` }), { status: r.status || 502, headers: cors });
         const bars = d.data.map((row, idx, arr) => {
           const ts = Date.parse(row[0]);
-          return {
-            time: ts,
-            date: new Date(ts + 19800000).toISOString().slice(0, 10),
-            open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]),
-            volume: Number(row[5]) || 0, confirmed: idx < arr.length - 1
-          };
+          return { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, confirmed: idx < arr.length - 1 };
         });
         return new Response(JSON.stringify({ ok: true, bars, ltp: bars[bars.length - 1]?.close ?? null }), { status: 200, headers: cors });
       } catch (err) {
@@ -658,7 +1136,7 @@ export default {
       }), { status: 200, headers: cors });
     }
 
-    // Mode-separated D1 Trades endpoints (PAPER vs LIVE never clash!)
+    // Mode-separated, Timestamp-Guarded D1 Trades endpoints (Browser NEVER overwrites newer Cloud Cron exits!)
     if (u.pathname === '/api/trades' && request.method === 'GET') {
       if (!env?.DB) return new Response(JSON.stringify({ trades: [], d1Bound: false, warning: 'D1 DB not bound' }), { status: 200, headers: cors });
       const modeFilter = (u.searchParams.get('mode') || '').toUpperCase();
@@ -675,7 +1153,8 @@ export default {
       const { trades = [], mode = null } = await request.json();
       const stmt = env.DB.prepare(
         'INSERT INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(trade_id) DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at'
+        'ON CONFLICT(trade_id) DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at ' +
+        'WHERE excluded.updated_at >= trades.updated_at'
       );
       const batch = trades.map((t) => {
         const enriched = mode && !t.executionMode ? { ...t, executionMode: mode } : t;
@@ -689,9 +1168,7 @@ export default {
       if (!env?.DB) return new Response(JSON.stringify({ ok: true, d1Bound: false, cleared: 0 }), { status: 200, headers: cors });
       const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};
       const mode = String(body.mode || u.searchParams.get('mode') || '').toUpperCase();
-      if (mode !== 'PAPER' && mode !== 'LIVE') {
-        return new Response(JSON.stringify({ ok: false, error: 'Specify mode=PAPER or mode=LIVE.' }), { status: 400, headers: cors });
-      }
+      if (mode !== 'PAPER' && mode !== 'LIVE') return new Response(JSON.stringify({ ok: false, error: 'Specify mode=PAPER or mode=LIVE.' }), { status: 400, headers: cors });
       const rows = await env.DB.prepare('SELECT trade_id, payload_json FROM trades').all();
       const toDelete = (rows.results || []).filter((r) => {
         try { return (JSON.parse(r.payload_json).executionMode || 'PAPER').toUpperCase() === mode; } catch (_) { return false; }
@@ -710,13 +1187,8 @@ export default {
       const ipVerified = env?.SAHI_STATIC_IP_VERIFIED === 'true';
       if (!hasToken) return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', staticIpVerified: ipVerified, gatewayConfigured: gwConfigured, error: 'SAHI_ACCESS_TOKEN not configured.' }), { status: 200, headers: cors });
       const probe = await callSahiRead(env, '/profile');
-      return new Response(JSON.stringify({
-        ok: probe.ok, state: probe.ok ? 'CONNECTED' : (probe.authExpired ? 'AUTH_EXPIRED' : 'ERROR'),
-        staticIpVerified: ipVerified, gatewayConfigured: gwConfigured,
-        profile: probe.ok ? probe.data : null, error: probe.ok ? null : probe.error
-      }), { status: 200, headers: cors });
+      return new Response(JSON.stringify({ ok: probe.ok, state: probe.ok ? 'CONNECTED' : (probe.authExpired ? 'AUTH_EXPIRED' : 'ERROR'), staticIpVerified: ipVerified, gatewayConfigured: gwConfigured, profile: probe.ok ? probe.data : null, error: probe.ok ? null : probe.error }), { status: 200, headers: cors });
     }
-
     if (u.pathname === '/api/broker/positions' && request.method === 'GET') {
       const r = await callSahiRead(env, '/positions');
       return new Response(JSON.stringify(r.ok ? { ok: true, positions: r.data?.positions || r.data || [] } : { ok: false, error: r.error }), { status: r.status || 200, headers: cors });
@@ -741,15 +1213,10 @@ export default {
     if (u.pathname === '/api/broker/order' && request.method === 'POST') {
       const body = await request.json();
       const sahiPayload = {
-        exchange_segment: body.exchange || 'NFO',
-        symbol: body.symbol,
-        transaction_type: body.side,
-        quantity: Math.floor(Number(body.quantity) || 0),
-        order_type: body.orderType || 'LIMIT',
-        product: body.product || 'INTRADAY',
-        validity: 'DAY',
-        price: Math.round((Number(body.referencePrice) || 0) * 100),
-        tag: body.orderTag || 'ST_PRO'
+        exchange_segment: body.exchange || 'NFO', symbol: body.symbol, transaction_type: body.side,
+        quantity: Math.floor(Number(body.quantity) || 0), order_type: body.orderType || 'LIMIT',
+        product: body.product || 'INTRADAY', validity: 'DAY',
+        price: Math.round((Number(body.referencePrice) || 0) * 100), tag: body.orderTag || 'ST_PRO'
       };
       const r = await callSahiStaticIpGateway(env, '/sahi/v1/orders', sahiPayload);
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
@@ -767,17 +1234,14 @@ export default {
       return new Response(JSON.stringify(r), { status: r.status || 200, headers: cors });
     }
 
-    // Yahoo OHLC proxy (supports range=5d/1mo AND period1/period2 for 55d backtesting)
+    // Yahoo OHLC proxy
     const symbol = u.searchParams.get('symbol') || '^NSEI';
     const fast = u.searchParams.get('fast') === '1';
     const range = fast ? '1d' : (u.searchParams.get('range') || '5d');
     const interval = fast ? '1m' : (u.searchParams.get('interval') || '5m');
-    const p1 = u.searchParams.get('period1');
-    const p2 = u.searchParams.get('period2');
+    const p1 = u.searchParams.get('period1'), p2 = u.searchParams.get('period2');
     try {
-      const timeQs = (p1 && p2)
-        ? `period1=${encodeURIComponent(p1)}&period2=${encodeURIComponent(p2)}`
-        : `range=${encodeURIComponent(range)}`;
+      const timeQs = (p1 && p2) ? `period1=${encodeURIComponent(p1)}&period2=${encodeURIComponent(p2)}` : `range=${encodeURIComponent(range)}`;
       const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?${timeQs}&interval=${encodeURIComponent(interval)}`;
       const res = await fetch(upstream, { headers: { 'User-Agent': 'Mozilla/5.0' } });
       return new Response(await res.text(), { status: res.status, headers: cors });
@@ -787,6 +1251,6 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runScheduledReconciliation(env));
+    ctx.waitUntil(runCloudBackgroundEngine(env, { manualTrigger: false }));
   }
 };
