@@ -16,6 +16,7 @@ export class WorkstationChart {
     this.bars = [];
     this.series = null;
     this.cleanLevels = [];
+    this.orbRange = null;
     this.signals = [];
     this.trades = [];
     this.precision = 2;
@@ -34,6 +35,7 @@ export class WorkstationChart {
       bb: false,
       rsi: false,
       cleanLevels: true,
+      orb: true,
       signals: true,
       trades: true,
       volume: true,
@@ -87,13 +89,14 @@ export class WorkstationChart {
     this._recomputeIndicators = typeof fn === 'function' ? fn : null;
   }
 
-  setData({ symbol, timeframe, bars, series, cleanLevels, signals, trades, precision = 2, resetView = false }) {
+  setData({ symbol, timeframe, bars, series, cleanLevels, orbRange = null, signals, trades, precision = 2, resetView = false }) {
     const symbolChanged = symbol !== this.symbol || timeframe !== this.timeframe;
     this.symbol = symbol || '';
     this.timeframe = timeframe || '5m';
     this.bars = Array.isArray(bars) ? bars.map((b) => ({ ...b })) : [];
     this.series = series || (this._recomputeIndicators && this.bars.length ? this._recomputeIndicators(this.bars) : null);
     this.cleanLevels = Array.isArray(cleanLevels) ? cleanLevels : [];
+    this.orbRange = orbRange || null;
     this.signals = Array.isArray(signals) ? signals : [];
     this.trades = Array.isArray(trades) ? trades : [];
     this.precision = precision;
@@ -713,6 +716,33 @@ export class WorkstationChart {
       }
     }
 
+
+    // 09:30–09:35 ORB High / Mid / Low session range lines
+    if (this.overlays.orb && this.orbRange && this.timeframe !== '1d') {
+      const orbLines = [
+        { lbl: 'ORB H', val: this.orbRange.high, color: th.bull, dash: [6, 3] },
+        { lbl: 'ORB M', val: this.orbRange.mid,  color: th.warn, dash: [2, 3] },
+        { lbl: 'ORB L', val: this.orbRange.low,  color: th.bear, dash: [6, 3] }
+      ];
+      const orbStartK = slice.findIndex((b) => b.time >= this.orbRange.barTime);
+      const xStart = orbStartK >= 0 ? Math.max(padLeft, xOf(orbStartK)) : padLeft;
+      orbLines.forEach((ln) => {
+        if (!Number.isFinite(ln.val) || ln.val < minP || ln.val > maxP) return;
+        const y = Math.round(yOf(ln.val)) + 0.5;
+        ctx.save();
+        ctx.strokeStyle = ln.color;
+        ctx.lineWidth = ln.lbl === 'ORB M' ? 1 : 1.35;
+        ctx.setLineDash(ln.dash);
+        ctx.beginPath(); ctx.moveTo(xStart, y); ctx.lineTo(padLeft + plotW, y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = ln.color;
+        ctx.font = '700 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText(`${ln.lbl} ${this._fmtPrice(ln.val)}`, padLeft + plotW - 4, y - 3);
+        ctx.restore();
+      });
+    }
+
     // Active Trade Entry / SL / T1-T3 lines (Spot-Anchored for Index Options & Spreads!)
     if (this.overlays.trades && this.trades.length) {
       const matchingTrades = this.trades.filter((t) => t.status !== 'CLOSED' && (t.instrument === this.symbol || t.underlying === this.symbol));
@@ -923,7 +953,8 @@ export class WorkstationChart {
         ctx.fill();
         ctx.font = '700 9px Inter, system-ui, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(s.tier === 'STRONG' ? '★' + s.optionBias : s.optionBias, x, isLong ? y + 14 : y - 9);
+        const tagPfx = s.strategyTag && s.strategyTag !== 'ST' ? `${s.strategyTag} ` : (s.tier === 'STRONG' ? '★' : '');
+        ctx.fillText(`${tagPfx}${s.optionBias}`, x, isLong ? y + 14 : y - 9);
       }
     }
 

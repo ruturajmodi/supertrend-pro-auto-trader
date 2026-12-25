@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.3.0)
+// js/app.js — Institutional Workstation Controller (v3.4.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -6,7 +6,7 @@
 import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
-import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateSignalsPredictionVsActual, computeChartIndicators } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateSignalsPredictionVsActual, computeChartIndicators } from './strategy-supertrend.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_SPREAD_CONFIG,
@@ -54,6 +54,8 @@ import {
   fetchUpstoxOHLC,
   fetchBatchQuotes,
   fetchHistorical5mRange,
+  fetchExtended5mHistory,
+  fetchUpstoxExpiries,
   parseTradingViewCSV,
   resampleToHTF,
   resampleToDaily
@@ -104,7 +106,7 @@ const uiPrefs = {
 uiPrefs.chartOverlays = {
   supertrend: true, ema8: true, ema13: false, ema21: true, ema50: false,
   ema200: true, vwap: true, bb: false, rsi: false,
-  cleanLevels: true, signals: true, trades: true, volume: true,
+  cleanLevels: true, orb: true, signals: true, trades: true, volume: true,
   ...(uiPrefs.chartOverlays || {})
 };
 
@@ -146,7 +148,7 @@ const state = {
   watchlist: loadJSON('st_watchlist', ['NIFTY', 'SENSEX']),
   activeSymbol: 'NIFTY',
   activeTimeframe: '5m',
-  engines: loadJSON('st_engines', { supertrend: true, cleanLevelsIntraday: true, cleanLevelsSwing: true }),
+  engines: { supertrend: true, orb930: true, vwapPA: true, cleanLevelsIntraday: true, cleanLevelsSwing: true, spreadEngine: true, ...loadJSON('st_engines', {}) },
 
   marketQuotes: new Map(), // symbol -> { ltp, prevClose, change, changePct, volume, updatedAt, source, tickDir }
   scannerRows: new Map(),  // symbol -> evaluated snapshot
@@ -177,6 +179,11 @@ const state = {
   optionChainSymbol: 'NIFTY',
   optionChainExpiry: '',
   optionChainsBySymbol: new Map(),
+  liveExpiriesBySymbol: new Map(),
+  ocStrikesEachSide: 10,
+  ocActivePreset: 'LTP_OI',
+  scAutoFetchInFlight: false,
+  orbRange: null,
   ocBasketMode: false,
   ocBasketLegs: [],
   ocScrollOffset: 0,
@@ -742,6 +749,7 @@ async function selectActiveSymbol(symbol, { autoFetch = true } = {}) {
     state.ohlcDate = snap.ohlcDate || null;
     state.dailyATR = snap.dailyATR || null;
     state.cleanLevels = snap.cleanLevels || null;
+    state.orbRange = snap.orbRange || null;
     state.playbook = snap.playbook || null;
     state.swings = snap.swings || [];
     state.lastResult = snap.stRes || null;
@@ -753,6 +761,7 @@ async function selectActiveSymbol(symbol, { autoFetch = true } = {}) {
     state.ohlcDate = null;
     state.dailyATR = null;
     state.cleanLevels = null;
+    state.orbRange = null;
     state.playbook = null;
     state.swings = [];
     state.lastResult = null;
@@ -1087,10 +1096,24 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
     swings = buildSwingSetups(cleanLevels.levels, refCmp, dailyATR, inst.precision ?? 2);
   }
 
-  const stRes = evaluateSupertrendStrategy(inst, ltfBars, htfBars, getActiveStrategyConfig());
+  const activeCfg = getActiveStrategyConfig();
+  const stRes = evaluateSupertrendStrategy(inst, ltfBars, htfBars, activeCfg);
+  const orbRes = evaluateORB930Strategy(inst, ltfBars, activeCfg);
+  const vwapRes = evaluateVwapPriceActionStrategy(inst, ltfBars, activeCfg);
+
+  const combinedSignals = [
+    ...(state.engines.supertrend !== false ? stRes.signals : []),
+    ...(state.engines.orb930 !== false ? orbRes.signals : []),
+    ...(state.engines.vwapPA !== false ? vwapRes.signals : [])
+  ].sort((a, b) => a.timestamp - b.timestamp);
+
   if (cleanLevels) {
-    stRes.signals.forEach((s) => { s.levelConfluence = evaluateLevelConfluence(s, cleanLevels.levels, dailyATR); });
+    combinedSignals.forEach((s) => { s.levelConfluence = evaluateLevelConfluence(s, cleanLevels.levels, dailyATR); });
   }
+  stRes.allSignals = combinedSignals;
+  stRes.signals = combinedSignals;
+  stRes.orbRange = orbRes.latestOrb || null;
+  stRes.orbRanges = orbRes.orbRanges || [];
 
   const prevQuote = state.marketQuotes.get(inst.symbol);
   const tickDir = (Number.isFinite(cmp) && Number.isFinite(prevQuote?.ltp))
@@ -1109,7 +1132,7 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
   state.scannerRows.set(inst.symbol, {
     symbol: inst.symbol, ltp: cmp, changePct: chgPct, volume: lastVol,
     latest: stRes.latest, signals: stRes.signals, stRes,
-    cleanLevels, playbook, swings, dailyATR, ohlcDate,
+    cleanLevels, orbRange: stRes.orbRange || null, playbook, swings, dailyATR, ohlcDate,
     updatedAt: Date.now(), source: sourceLabel
   });
 
@@ -1121,6 +1144,7 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
     state.playbook = playbook;
     state.swings = swings;
     state.lastResult = stRes;
+    state.orbRange = stRes.orbRange || null;
     state.dataSource = sourceLabel;
     state.lastEvalTime = Date.now();
   }
@@ -1156,7 +1180,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
         expiry: exp,
         spot,
         strikeStep: inst.strikeStep || 50,
-        strikesEachSide: 10
+        strikesEachSide: Number(state.ocStrikesEachSide) || 10
       });
       state.optionChainsBySymbol.set(symbol, liveChain);
       state.ocLastLivePollAt = Date.now();
@@ -1174,7 +1198,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
         expiry: exp,
         spot,
         strikeStep: inst.strikeStep || 50,
-        strikesEachSide: 10
+        strikesEachSide: Number(state.ocStrikesEachSide) || 10
       });
       state.optionChainsBySymbol.set(symbol, nseChain);
       state.ocLastLivePollAt = Date.now();
@@ -1186,7 +1210,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
   if (!Number.isFinite(spot) || spot <= 0) return cached || null;
   const vix = state.marketQuotes.get('INDIAVIX')?.ltp || 14.5;
   const estChain = buildEstimatedOptionChain({
-    symbol, spot, strikeStep: inst.strikeStep || 50, expiry: exp, vix, strikesEachSide: 10, isDemo: isDemoActive(), spotChange: state.marketQuotes.get(symbol)?.change || 0
+    symbol, spot, strikeStep: inst.strikeStep || 50, expiry: exp, vix, strikesEachSide: Number(state.ocStrikesEachSide) || 10, isDemo: isDemoActive(), spotChange: state.marketQuotes.get(symbol)?.change || 0
   });
   if (estChain) state.optionChainsBySymbol.set(symbol, estChain);
   return estChain;
@@ -1435,6 +1459,7 @@ function syncMainChart(resetView = false) {
       ? (state.lastResult?.series || computeChartIndicators(bars, cfg))
       : computeChartIndicators(bars, cfg);
     cleanLevels = state.cleanLevels?.levels || [];
+    var orbRange = state.orbRange || state.lastResult?.orbRange || null;
     signals = state.lastResult?.signals || [];
   }
 
@@ -1445,6 +1470,7 @@ function syncMainChart(resetView = false) {
     bars,
     series,
     cleanLevels,
+    orbRange: isDemoActive() ? (demoEngine.lastResult?.orbRange || null) : (typeof orbRange !== 'undefined' ? orbRange : state.orbRange),
     signals,
     trades,
     precision: inst?.precision ?? 2,
@@ -2236,155 +2262,6 @@ function renderDashboard() {
   }
 
 
-  // Subtab 1B: Signal Prediction vs. Actual Outcome & Greeks Effectiveness Scorecard
-  const scKpis = document.getElementById('sig-scorecard-kpis');
-  const scTbody = document.getElementById('sig-scorecard-tbody');
-  const scBanner = document.getElementById('sc-period-banner');
-  const scVerdict = document.getElementById('sc-verdict-banner');
-  const scBreak = document.getElementById('sc-breakdown-grid');
-
-  if (scKpis && scTbody) {
-    const evalBars = isDemoActive() ? demoEngine.getVisibleBars() : (state.barsBySymbol.get(state.activeSymbol)?.bars5m || []);
-    const allRawSigs = state.engines.supertrend ? (stRes?.signals || []) : [];
-    const instObj = getInstrumentBySymbol(state.activeSymbol) || getInstrumentBySymbol('NIFTY');
-
-    const periodFilter = document.getElementById('sc-period-filter')?.value || 'ALL';
-    const executionLens = document.getElementById('sc-exec-lens')?.value || 'SINGLE_OPT';
-    const targetDelta = Number(document.getElementById('sc-target-delta')?.value) || 0.55;
-    const ivInp = document.getElementById('sc-iv-input');
-    const liveVix = state.marketQuotes.get('INDIAVIX')?.ltp;
-    if (ivInp && !ivInp.dataset.userEdited && Number.isFinite(liveVix) && liveVix >= 8 && liveVix <= 50) {
-      ivInp.value = liveVix.toFixed(1);
-    }
-    const ivPct = Math.max(7, Math.min(60, Number(ivInp?.value) || 14.5));
-    const lots = Math.max(1, Number(document.getElementById('sc-lots-input')?.value) || 1);
-
-    const scRes = evaluateSignalsPredictionVsActual(allRawSigs, evalBars, {
-      eodSquareOff: true,
-      periodFilter,
-      executionLens,
-      symbol: state.activeSymbol,
-      lotSize: instObj?.lotSize || 65,
-      strikeStep: instObj?.strikeStep || 50,
-      lots,
-      ivPct,
-      targetDelta,
-      brokeragePerOrder: activeExec().riskCfg?.brokeragePerOrder ?? 20,
-      sttAndTaxesPct: activeExec().riskCfg?.sttAndTaxesPct ?? 0.0015
-    });
-
-    const pi = scRes.periodInfo;
-    const sm = scRes.summary;
-    const vd = scRes.verdict;
-    const lensName = executionLens === 'CREDIT_SPREAD' ? 'Credit Spread (+Theta)' : executionLens === 'DEBIT_SPREAD' ? 'Debit Spread (Hedged)' : `Single Option Buyer (${targetDelta.toFixed(2)}Δ)`;
-
-    if (scBanner) {
-      scBanner.innerHTML = pi.fromTime
-        ? `<span style="color:var(--accent);">${pi.symbol}</span> · ${fmtISTDateTime(pi.fromTime)} → ${fmtISTDateTime(pi.toTime)} IST · <strong>${pi.tradingDays} Trading Day(s)</strong> (${pi.barsCount.toLocaleString('en-IN')} 5m bars) · ${lots} Lot (${pi.qty} qty) · IV ${ivPct}%`
-        : `${pi.symbol} · No 5m bars loaded yet — click <strong>Load 30D</strong> or <strong>Fetch &amp; Evaluate</strong>.`;
-    }
-
-    if (scVerdict) {
-      const gradeStyle = vd.badgeCls === 'b-bull' ? 'background:var(--bull-soft);color:var(--bull-text);border:1.5px solid var(--bull-border);'
-        : vd.badgeCls === 'b-accent' ? 'background:var(--accent-soft);color:var(--accent);border:1.5px solid var(--accent-border);'
-        : vd.badgeCls === 'b-bear' ? 'background:var(--bear-soft);color:var(--bear-text);border:1.5px solid var(--bear-border);'
-        : 'background:var(--warn-soft);color:var(--warn-text);border:1.5px solid var(--warn-border);';
-      scVerdict.innerHTML = `
-        <div class="flex" style="gap:12px;align-items:center;min-width:0;flex:1;">
-          <div class="sc-grade-badge num" style="${gradeStyle}">${vd.grade}</div>
-          <div style="min-width:0;">
-            <div style="font-size:13px;font-weight:800;">${escapeHtml(vd.title)}</div>
-            <div class="muted" style="font-size:11.5px;margin-top:2px;">${escapeHtml(vd.detail)}</div>
-          </div>
-        </div>
-        <span class="badge ${vd.badgeCls}">${lensName}</span>`;
-    }
-
-    scKpis.innerHTML = [
-      { lbl: 'True Option Net P&L', val: fmtINR(sm.totalOptionNetINR, true), cls: sm.totalOptionNetINR >= 0 ? 'bull' : 'bear', sub: `Gross ${fmtINR(sm.totalOptionGrossINR, true)} · ${lots}L (${pi.qty} qty)` },
-      { lbl: 'Spot Win vs Option Win', val: `${sm.accuracyPct}% → ${sm.optionNetWinPct}%`, cls: sm.optionNetWinPct >= 50 ? 'bull' : 'warn', sub: `${sm.optionWins}W / ${sm.optionLosses}L net after Greeks` },
-      { lbl: 'Option Profit Factor', val: String(sm.optionProfitFactor), cls: sm.optionProfitFactor >= 1.5 ? 'bull' : sm.optionProfitFactor < 1 ? 'bear' : 'warn', sub: `Avg Option ROI ${sm.avgOptionRoiPct >= 0 ? '+' : ''}${sm.avgOptionRoiPct}%` },
-      { lbl: 'Theta Decay Impact', val: fmtINR(sm.totalThetaBurnINR, true), cls: sm.totalThetaBurnINR >= 0 ? 'bull' : 'bear', sub: executionLens === 'CREDIT_SPREAD' ? 'Positive Theta tailwind' : 'Time + IV decay burn' },
-      { lbl: 'Theta Traps (Spot W / Opt L)', val: String(sm.thetaTrapCount), cls: sm.thetaTrapCount > 0 ? 'warn' : 'bull', sub: 'Spot won, Greeks/costs lost' },
-      { lbl: '2026 STT (0.15%) + Brok', val: fmtINR(-sm.totalCostsINR), cls: 'muted', sub: `${sm.total} signals (${sm.resolved} done · ${sm.active} open)` },
-      { lbl: 'Spot Milestones (T1/T2/T3/SL)', val: `${sm.t1PlusHits}/${sm.t2PlusHits}/${sm.t3Hits}/${sm.slHits}`, sub: `Spot Net ${sm.netActualPts >= 0 ? '+' : ''}${sm.netActualPts} pts` },
-      { lbl: 'Avg Spot MFE / MAE', val: `+${sm.avgMfePts} / -${sm.avgMaePts}`, cls: sm.avgMfePts > sm.avgMaePts ? 'bull' : 'bear', sub: `Dir Accuracy ${sm.dirWinPct}%` }
-    ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
-
-    if (scBreak) {
-      const renderMiniTable = (title, items) => `
-        <div class="panel" style="padding:8px 10px;">
-          <div style="font-size:11.5px;font-weight:800;margin-bottom:6px;">${title}</div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Bucket</th><th>Sigs</th><th>Spot T1+</th><th>Opt Net Win</th><th>Option Net ₹</th></tr></thead>
-              <tbody>
-                ${items.length ? items.map((x) => `
-                  <tr>
-                    <td><strong>${escapeHtml(x.key)}</strong></td>
-                    <td class="num">${x.count}</td>
-                    <td class="num">${x.t1Pct}%</td>
-                    <td class="num ${x.optWinPct >= 50 ? 'bull' : 'bear'}" style="font-weight:700;">${x.optWinPct}%</td>
-                    <td class="num ${x.optNetINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(x.optNetINR, true)}</td>
-                  </tr>`).join('') : '<tr><td colspan="5" class="muted">No signals in period.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </div>`;
-      scBreak.innerHTML = renderMiniTable('Effectiveness by Signal Setup (After Greeks)', scRes.bySetup) + renderMiniTable('Effectiveness by Market Session Hour (IST)', scRes.bySession);
-    }
-
-    if (!scRes.rows.length) {
-      scTbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals in the selected period. Try switching Period to <strong>All Loaded</strong> or click <strong>Load 30D</strong>.</td></tr>';
-    } else {
-      scTbody.innerHTML = scRes.rows.map((r) => `
-        <tr>
-          <td class="num"><strong>${fmtISTDateTime(r.timestamp)}</strong></td>
-          <td>
-            <div class="flex" style="gap:4px;">
-              <span class="badge ${r.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${r.tier} ${r.setup}</span>
-              ${r.isThetaTrap ? '<span class="badge b-warn" title="Spot moved favorably, but Theta decay & costs turned Option net negative">THETA TRAP</span>' : ''}
-            </div>
-            <div class="num" style="font-size:11px;font-weight:700;margin-top:2px;">${escapeHtml(r.optContract)}</div>
-            <div class="muted num" style="font-size:10px;">DTE ${r.dteEntry}d · Δ${r.optDelta} · Θ ${r.optThetaDay >= 0 ? '+' : ''}${r.optThetaDay}/d</div>
-          </td>
-          <td class="num">
-            E <strong>${r.predictedEntry}</strong> · SL <span class="bear">${r.predictedSL}</span>
-            <div class="bull" style="font-size:10px;">T1 ${r.predictedT1} / T2 ${r.predictedT2} / T3 ${r.predictedT3}</div>
-          </td>
-          <td>
-            <span class="badge ${r.badgeCls}">${r.outcome}</span>
-            <div class="num ${r.actualPts >= 0 ? 'bull' : 'bear'}" style="font-size:10.5px;font-weight:700;margin-top:2px;">${r.actualPts >= 0 ? '+' : ''}${r.actualPts} pts (${r.actualR >= 0 ? '+' : ''}${r.actualR}R)</div>
-          </td>
-          <td class="num">
-            <strong>₹${r.optEntryPx.toFixed(1)} → ₹${r.optExitPx.toFixed(1)}</strong>
-            <div class="${r.optGrossPts >= 0 ? 'bull' : 'bear'}" style="font-size:10px;">${r.optGrossPts >= 0 ? '+' : ''}${r.optGrossPts.toFixed(1)} opt pts</div>
-          </td>
-          <td class="num">
-            <span class="${r.thetaBurnINR >= 0 ? 'bull' : 'bear'}">Θ ${fmtINR(r.thetaBurnINR, true)}</span>
-            <div class="muted" style="font-size:10px;">Chg -₹${Math.round(r.optCostsINR)}</div>
-          </td>
-          <td class="num ${r.optNetINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">
-            ${fmtINR(r.optNetINR, true)}
-            <div style="font-size:10px;">${r.optRoiPct >= 0 ? '+' : ''}${r.optRoiPct}% ROI</div>
-          </td>
-          <td class="num">
-            <span class="bull">+${r.mfePts}</span> / <span class="bear">-${r.maePts}</span>
-          </td>
-          <td class="num muted">${r.durationMin}m${r.timeToT1Min != null ? `<div class="bull" style="font-size:10px;">T1 in ${r.timeToT1Min}m</div>` : ''}</td>
-          <td><button class="btn btn-sm btn-ghost" data-sc-chart="${r.timestamp}" data-sc-sym="${r.instrument}">Chart</button></td>
-        </tr>`).join('');
-
-      scTbody.querySelectorAll('[data-sc-chart]').forEach((b) => {
-        b.onclick = async () => {
-          navigateTo('dashboard');
-          await selectActiveSymbol(b.dataset.scSym, { autoFetch: false });
-          mainChart.focusTimestamp(Number(b.dataset.scChart));
-        };
-      });
-    }
-  }
-
   const pb = isDemoActive() ? demoEngine.playbook : state.playbook;
   const sw = isDemoActive() ? demoEngine.swings : state.swings;
   const clData = isDemoActive() ? demoEngine.cleanLevels : state.cleanLevels;
@@ -2862,8 +2739,8 @@ function patchOptionChainLiveTicks(symbol, newSpot) {
 
   for (const u of updates) {
     for (const colId of activeLiveCols) {
-      const cell = document.querySelector(`[data-oc-cell="${u.optType}_${u.strike}_${colId}"]`);
-      if (!cell) continue;
+      const cells = document.querySelectorAll(`[data-oc-cell="${u.optType}_${u.strike}_${colId}"]`);
+      for (const cell of cells) {
       const f = formatOcCell(colId, u.leg, inst.lotSize, cust);
       const mainEl = cell.querySelector('.oc-cell-main');
       const subEl = cell.querySelector('.oc-cell-sub');
@@ -2874,6 +2751,7 @@ function patchOptionChainLiveTicks(symbol, newSpot) {
         void cell.offsetWidth;
         cell.classList.add(u.tickDir === 'up' ? 'oc-tick-up' : 'oc-tick-dn');
       }
+      }
     }
   }
 }
@@ -2881,7 +2759,14 @@ function patchOptionChainLiveTicks(symbol, newSpot) {
 function populateOptionExpirySelect(symbol) {
   const sel = document.getElementById('oc-expiry');
   if (!sel) return;
-  const exps = getUpcomingExpiries(symbol, 5);
+  const liveExps = state.liveExpiriesBySymbol.get(symbol);
+  const exps = (Array.isArray(liveExps) && liveExps.length)
+    ? liveExps.map((e) => {
+        const d = new Date(`${e.isoDate}T00:00:00Z`);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        return { expiryCode: e.expiryCode, displayLabel: `${String(d.getUTCDate()).padStart(2, '0')} ${months[d.getUTCMonth()]} (Live)` };
+      })
+    : getUpcomingExpiries(symbol, 5);
   const current = state.optionChainExpiry;
   sel.innerHTML = exps.map((e, idx) => `<option value="${e.expiryCode}" ${(current === e.expiryCode || (!current && idx === 0)) ? 'selected' : ''}>${e.displayLabel}</option>`).join('');
   if (!exps.some((e) => e.expiryCode === state.optionChainExpiry)) {
@@ -2889,9 +2774,22 @@ function populateOptionExpirySelect(symbol) {
   }
 }
 
+async function ensureLiveExpiriesForSymbol(symbol) {
+  if (isDemoActive() || !state.workerUrl || state.conn.upstox.state !== 'connected') return;
+  if (state.liveExpiriesBySymbol.has(symbol)) return;
+  try {
+    const exps = await fetchUpstoxExpiries(state.workerUrl, symbol, state.workerApiKey);
+    if (Array.isArray(exps) && exps.length) {
+      state.liveExpiriesBySymbol.set(symbol, exps);
+      populateOptionExpirySelect(symbol);
+    }
+  } catch (_) {}
+}
+
 async function fetchOptionChainForUI(forceRefresh = true) {
   const sym = document.getElementById('oc-symbol')?.value || state.optionChainSymbol || 'NIFTY';
   state.optionChainSymbol = sym;
+  await ensureLiveExpiriesForSymbol(sym);
   populateOptionExpirySelect(sym);
   const exp = document.getElementById('oc-expiry')?.value || state.optionChainExpiry;
   state.optionChainExpiry = exp;
@@ -3363,16 +3261,21 @@ function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false }
   }
   if (updEl) updEl.textContent = `${fmtISTTime(chain.fetchedAt)} IST`;
 
+  document.querySelectorAll('[data-oc-idx]').forEach((b) => b.classList.toggle('active', b.dataset.ocIdx === sym));
+  const rngSel = document.getElementById('oc-strike-range');
+  if (rngSel) rngSel.value = String(state.ocStrikesEachSide || 10);
+
   const an = chain.analytics || {};
   if (kpiBox) {
-    kpiBox.innerHTML = [
-      { lbl: 'PCR (OI)', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '', sub: an.pcr != null ? (an.pcr > 1 ? 'Bullish Support' : 'Call Resistance') : 'Connect Upstox' },
-      { lbl: 'Max Pain', val: an.maxPain ? an.maxPain.toLocaleString('en-IN') : '--', cls: 'warn', sub: 'Expiry equilibrium' },
-      { lbl: 'ATM Straddle', val: an.atmStraddle ? `₹${an.atmStraddle}` : '--', sub: an.expectedMovePct ? `±${an.expectedMovePct}% exp` : '--' },
-      { lbl: 'ATM IV', val: an.atmIV ? `${an.atmIV}%` : '--', sub: `${chain.dteDays}d DTE` },
-      { lbl: 'OI Resistance', val: an.maxCallWall ? an.maxCallWall.toLocaleString('en-IN') : '--', cls: 'bear', sub: an.totalCallOI ? `CE ${(an.totalCallOI / 1e5).toFixed(1)}L` : '--' },
-      { lbl: 'OI Support', val: an.maxPutWall ? an.maxPutWall.toLocaleString('en-IN') : '--', cls: 'bull', sub: an.totalPutOI ? `PE ${(an.totalPutOI / 1e5).toFixed(1)}L` : '--' }
-    ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+    const items = [
+      { lbl: 'PCR', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '' },
+      { lbl: 'Max Pain', val: an.maxPain ? an.maxPain.toLocaleString('en-IN') : '--', cls: 'warn' },
+      { lbl: 'ATM Straddle', val: an.atmStraddle ? `₹${an.atmStraddle} (±${an.expectedMovePct || '--'}%)` : '--', cls: '' },
+      { lbl: 'ATM IV', val: an.atmIV ? `${an.atmIV}% · ${chain.dteDays}d DTE` : `${chain.dteDays}d DTE`, cls: '' },
+      { lbl: 'OI Res', val: an.maxCallWall ? `${an.maxCallWall.toLocaleString('en-IN')} (${(an.totalCallOI / 1e5).toFixed(1)}L)` : '--', cls: 'bear' },
+      { lbl: 'OI Sup', val: an.maxPutWall ? `${an.maxPutWall.toLocaleString('en-IN')} (${(an.totalPutOI / 1e5).toFixed(1)}L)` : '--', cls: 'bull' }
+    ];
+    kpiBox.innerHTML = items.map((k) => `<div class="oc-sum-item"><span class="lbl">${k.lbl}</span><span class="val num ${k.cls}">${k.val}</span></div>`).join('');
   }
 
   const pickCE = selectStrikeByGreeks(chain, 'LONG', uiPrefs.greeksCfg);
@@ -3518,6 +3421,75 @@ function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false }
       };
     });
   };
+
+  // Redesigned Unified Full-Width Desktop Option Chain Table (PC > 960px)
+  const deskThead = document.getElementById('oc-desk-thead');
+  const deskTbody = document.getElementById('oc-desk-tbody');
+  if (deskThead && deskTbody) {
+    const showCe = cust.sideMode !== 'PUT';
+    const showPe = cust.sideMode !== 'CALL';
+    const ceHdrCells = showCe ? colsCall.map((d) => `<th>${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</th>`).join('') + '<th>Act</th>' : '';
+    const peHdrCells = showPe ? '<th>Act</th>' + colsPut.map((d) => `<th class="oc-th-put">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</th>`).join('') : '';
+    deskThead.innerHTML = `<tr>${ceHdrCells}<th class="oc-th-strike" id="oc-desk-strike-th" title="Click to center on live Spot">STRIKE</th>${peHdrCells}</tr>`;
+
+    const totalCols = (showCe ? colsCall.length + 1 : 0) + 1 + (showPe ? colsPut.length + 1 : 0);
+    const deskRows = [];
+    const spotTr = `<tr class="oc-spot-tr" id="oc-desk-spot-tr"><td colspan="${totalCols}"><span class="num" style="font-weight:800;">${sym} SPOT ${Number.isFinite(refSpot) ? refSpot.toFixed(2) : '--'}</span> ${chgTxt ? `<span class="num ${chgCls}" style="font-weight:700;margin-left:6px;">${chgTxt}</span>` : ''}</td></tr>`;
+
+    chain.rows.forEach((r, idx) => {
+      if (idx === spotInsertIdx) deskRows.push(spotTr);
+      const ce = r.ce || {}, pe = r.pe || {};
+      const ceItmCls = (cust.highlightItm && r.strike < refSpot) ? 'oc-itm-ce-cell' : '';
+      const peItmCls = (cust.highlightItm && r.strike > refSpot) ? 'oc-itm-pe-cell' : '';
+      const ceOiPct = (cust.showOiBars && Number(ce.oi) > 0) ? Math.min(100, Math.max(4, (ce.oi / maxRowOI) * 100)) : 0;
+      const peOiPct = (cust.showOiBars && Number(pe.oi) > 0) ? Math.min(100, Math.max(4, (pe.oi / maxRowOI) * 100)) : 0;
+
+      const ceTds = showCe ? colsCall.map((d) => {
+        const f = formatOcCell(d.id, ce, inst.lotSize, cust);
+        const oiBar = (d.id === 'oi' && ceOiPct > 0) ? `<span class="oc-oi-inline-bar oc-oi-inline-ce" style="width:${ceOiPct.toFixed(0)}%;"></span>` : '';
+        return `<td class="oc-td-ce num ${ceItmCls}" data-oc-cell="CE_${r.strike}_${d.id}" data-oc-tap="CE" data-oc-strike="${r.strike}"><div class="oc-cell-main ${f.mainCls}">${f.main}</div>${f.sub ? `<div class="oc-cell-sub ${f.subCls}">${f.sub}</div>` : ''}${oiBar}</td>`;
+      }).join('') + `<td class="oc-td-ce ${ceItmCls}"><span class="oc-bs-cell"><button class="oc-bs-btn oc-bs-buy" data-oc-quick="CE:${r.strike}:BUY" title="Buy ${r.strike} CE">B</button><button class="oc-bs-btn oc-bs-sell" data-oc-quick="CE:${r.strike}:SELL" title="Sell ${r.strike} CE">S</button></span></td>` : '';
+
+      const peTds = showPe ? `<td class="oc-td-pe oc-td-put ${peItmCls}"><span class="oc-bs-cell"><button class="oc-bs-btn oc-bs-buy" data-oc-quick="PE:${r.strike}:BUY" title="Buy ${r.strike} PE">B</button><button class="oc-bs-btn oc-bs-sell" data-oc-quick="PE:${r.strike}:SELL" title="Sell ${r.strike} PE">S</button></span></td>` + colsPut.map((d) => {
+        const f = formatOcCell(d.id, pe, inst.lotSize, cust);
+        const oiBar = (d.id === 'oi' && peOiPct > 0) ? `<span class="oc-oi-inline-bar oc-oi-inline-pe" style="width:${peOiPct.toFixed(0)}%;"></span>` : '';
+        return `<td class="oc-td-pe oc-td-put num ${peItmCls}" data-oc-cell="PE_${r.strike}_${d.id}" data-oc-tap="PE" data-oc-strike="${r.strike}"><div class="oc-cell-main ${f.mainCls}">${f.main}</div>${f.sub ? `<div class="oc-cell-sub ${f.subCls}">${f.sub}</div>` : ''}${oiBar}</td>`;
+      }).join('') : '';
+
+      const tags = [];
+      const posTags = openPosByStrike.get(r.strike);
+      if (posTags?.length) tags.push(`<span class="oc-strike-tag oc-tag-pos">${escapeHtml(posTags.join(', '))}</span>`);
+      if (cust.showMaxPain && an.maxPain === r.strike) tags.push('<span class="oc-strike-tag oc-tag-maxpain">Max Pain</span>');
+      if (cust.showOiSupportRes && an.maxCallWall === r.strike) tags.push('<span class="oc-strike-tag oc-tag-res">OI Res</span>');
+      if (cust.showOiSupportRes && an.maxPutWall === r.strike) tags.push('<span class="oc-strike-tag oc-tag-sup">OI Sup</span>');
+
+      deskRows.push(`<tr>${ceTds}<td class="oc-td-strike num"><div>${r.strike.toLocaleString('en-IN')}</div>${tags.slice(0, 2).join(' ')}</td>${peTds}</tr>`);
+    });
+    if (spotInsertIdx >= chain.rows.length) deskRows.push(spotTr);
+    deskTbody.innerHTML = deskRows.join('');
+
+    deskTbody.querySelectorAll('[data-oc-quick]').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const [ot, stStr, side] = b.dataset.ocQuick.split(':');
+        const rObj = chain.rows.find((x) => x.strike === Number(stStr));
+        const leg = ot === 'PE' ? rObj?.pe : rObj?.ce;
+        if (!leg || !inst) return;
+        openBrokerOptionOrderTicket({ inst, leg, chain, direction: ot === 'PE' ? 'SHORT' : 'LONG', initialSide: side });
+      };
+    });
+    bindRowTaps(deskTbody);
+
+    const deskScr = document.getElementById('oc-desk-scroll');
+    const deskSpotTr = document.getElementById('oc-desk-spot-tr');
+    if (centerOnSpot && deskScr && deskSpotTr) {
+      requestAnimationFrame(() => { deskScr.scrollTop = Math.max(0, deskSpotTr.offsetTop - Math.round(deskScr.clientHeight / 2) + 18); });
+    }
+    document.getElementById('oc-desk-strike-th')?.addEventListener('click', () => {
+      if (deskScr && deskSpotTr) deskScr.scrollTo({ top: Math.max(0, deskSpotTr.offsetTop - Math.round(deskScr.clientHeight / 2) + 18), behavior: 'smooth' });
+    });
+  }
+
   bindRowTaps(callInner);
   bindRowTaps(putInner);
 }
@@ -3608,7 +3580,7 @@ async function executeSignalPrompt(sig) {
   renderAll();
 }
 
-function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, direction = null }) {
+function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, direction = null, initialSide = 'BUY' }) {
   const dir = direction || (leg.optionType === 'PE' ? 'SHORT' : 'LONG');
   const isSpotLong = dir === 'LONG';
   const spotEntry = Number(signal?.entry || chain.spot || state.marketQuotes.get(inst.symbol)?.ltp || leg.strike);
@@ -3619,7 +3591,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
   const defSpotT3 = Number((signal?.t3 ?? (isSpotLong ? spotEntry + atrEst * 3 : spotEntry - atrEst * 3)).toFixed(2));
   const ex = activeExec();
   const modeLabel = state.workspaceMode;
-  let orderSide = 'BUY';
+  let orderSide = initialSide === 'SELL' ? 'SELL' : 'BUY';
   let pickedLots = 0;
 
   const bidTxt = Number.isFinite(leg.bid) ? `₹${leg.bid.toFixed(2)}` : '--';
@@ -3763,7 +3735,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
   ['tk-opt-px', 'tk-spot-entry', 'tk-spot-sl', 'tk-spot-t1', 'tk-spot-t2', 'tk-spot-t3'].forEach((id) => {
     document.getElementById(id)?.addEventListener('input', computePreview);
   });
-  computePreview();
+  syncSideUI();
 
   document.getElementById('btn-tk-submit').onclick = async () => {
     const proj = computePreview();
@@ -3817,8 +3789,47 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
   };
 }
 
+
+function buildSignalRealOptionGreeksPreview(sig) {
+  const inst = getInstrumentBySymbol(sig.instrument);
+  if (!inst || inst.category !== 'INDEX' || sig.instrument === 'INDIAVIX') return null;
+  const chain = state.optionChainsBySymbol.get(sig.instrument);
+  if (!chain || !Array.isArray(chain.rows) || !chain.rows.length) return null;
+
+  const pick = selectStrikeByGreeks(chain, sig.direction, uiPrefs.greeksCfg);
+  if (!pick?.ok || !pick.leg) return null;
+  const leg = pick.leg;
+  const ltp = Number(leg.ltp) || 0;
+  const delta = Number(leg.delta) || (sig.direction === 'LONG' ? 0.52 : -0.52);
+  const gamma = Number(leg.gamma) || 0;
+  const theta = Number(leg.theta) || 0;
+  const iv = Number(leg.iv) || 0;
+  const refSpot = Number(chain.spot || sig.entry);
+  const isLong = sig.direction === 'LONG';
+
+  const projAt = (dS, holdMin = 15) => {
+    const dOpt = (delta * dS) + (0.5 * gamma * dS * dS) + (theta * (holdMin / 375));
+    const px = Math.max(0.5, Number((ltp + dOpt).toFixed(2)));
+    return { dOpt: Number((px - ltp).toFixed(2)), px };
+  };
+
+  const dS50 = isLong ? 50 : -50;
+  return {
+    chain, leg, inst, ltp, delta, gamma, theta, iv, refSpot,
+    sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
+    isLive: Boolean(chain.isLiveBrokerData),
+    move50: projAt(dS50, 10),
+    moveT1: projAt(sig.t1 - sig.entry, 20),
+    moveT2: projAt(sig.t2 - sig.entry, 40),
+    moveT3: projAt(sig.t3 - sig.entry, 65),
+    moveSL: projAt(sig.sl - sig.entry, 15),
+    projAt
+  };
+}
+
 function renderSignals() {
   const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
+  const stratF = document.getElementById('sig-filter-strat')?.value || 'ALL';
   const dirF = document.getElementById('sig-filter-dir')?.value || 'ALL';
   const tierF = document.getElementById('sig-filter-tier')?.value || 'ALL';
   const curLtp = isDemoActive() ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(state.activeSymbol)?.ltp ?? state.ltp);
@@ -3833,8 +3844,9 @@ function renderSignals() {
     document.querySelector(`[data-sigtab="${tab}"]`)?.classList.toggle('on', state.activeSignalSubtab === tab);
   });
 
-  let sigs = state.engines.supertrend ? [...(stRes?.signals || [])].reverse() : [];
+  let sigs = [...(stRes?.signals || [])].reverse();
   sigs = sigs.filter((s) => {
+    if (stratF !== 'ALL' && (s.strategyId || 'SUPERTREND_PRO_V2') !== stratF) return false;
     if (dirF !== 'ALL' && s.direction !== dirF) return false;
     if (tierF !== 'ALL' && s.tier !== tierF) return false;
     if (!isDemoActive() && uiPrefs.sigTradeListOnly && !isSymbolInTradeList(s.instrument)) return false;
@@ -3858,37 +3870,53 @@ function renderSignals() {
 
   const tbody = document.getElementById('signals-tbody');
   if (!sigs.length) {
-    tbody.innerHTML = '<tr><td colspan="12" class="muted">No confirmed Supertrend signals match the active filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals match the active filters.</td></tr>';
     cWrap.innerHTML = '<div class="muted" style="font-size:12px;">No confirmed signals to display.</div>';
   } else {
     tbody.innerHTML = sigs.map((s) => {
       const st = statusOf(s);
       const sc = evaluateSignalScenario(s);
-      const qtyP = computeSuggestedQtyPreview(s);
       const symLtp = (isDemoActive() && s.instrument === demoEngine.symbol) ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(s.instrument)?.ltp ?? curLtp);
+      const closeTimeMs = s.signalCloseTime || (s.timestamp + 300000);
+      const entryTimeMs = s.entryTime || (closeTimeMs + 1000);
+      const gk = buildSignalRealOptionGreeksPreview(s);
+      const stratBadgeCls = s.strategyId === 'ORB_930_935' ? 'b-spread' : s.strategyId === 'VWAP_PRICE_ACTION' ? 'b-warn' : 'b-accent';
+      const stratLbl = s.strategyTag || 'ST';
+
+      const optColHtml = gk
+        ? `<div class="num"><strong>${gk.leg.strike} ${gk.leg.optionType}</strong> · ₹${gk.ltp.toFixed(1)} <span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}" style="font-size:9px;">${gk.sourceTag}</span></div>
+           <div class="muted num" style="font-size:10px;">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>`
+        : `<div class="num muted">${s.refStrike} ${s.optionBias}</div><div class="muted" style="font-size:10px;">Loading chain…</div>`;
+
+      const expMoveHtml = gk
+        ? `<div class="num bull" style="font-weight:700;">50pt → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt} (₹${gk.move50.px})</div>
+           <div class="num muted" style="font-size:10px;">T1 ₹${gk.moveT1.px} · T2 ₹${gk.moveT2.px} · SL <span class="bear">₹${gk.moveSL.px}</span></div>`
+        : `<span class="num muted">${s.riskReward}</span>`;
+
       return `
         <tr>
           <td>
-            <div class="num" style="font-weight:700;">${fmtISTDateTime(s.timestamp)}</div>
-            <div class="muted" style="font-size:10px;">${fmtRelativeAge(s.timestamp, refNow)}</div>
+            <div class="num" style="font-weight:700;">Close ${fmtISTTime(closeTimeMs).slice(0, 5)} → <span style="color:var(--accent);">Entry ${fmtISTTime(entryTimeMs)}</span></div>
+            <div class="muted" style="font-size:10px;">${fmtISTDateTime(s.timestamp).slice(0, 6)} · ${fmtRelativeAge(closeTimeMs, refNow)}</div>
           </td>
-          <td><strong>${s.instrument}</strong><div class="muted" style="font-size:10px;">${s.setup}</div></td>
+          <td>
+            <span class="badge ${stratBadgeCls}">${stratLbl}</span> <strong>${s.instrument}</strong>
+            <div class="muted" style="font-size:10px;">${escapeHtml(s.setup)} · Q ${s.quality.label}</div>
+          </td>
           <td><span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.tier} ${s.direction} (${s.optionBias})</span></td>
           <td>
             <span class="badge ${sc.cls}">${sc.label}</span>
-            <div class="muted" style="font-size:10px;max-width:170px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(sc.detail)}">${escapeHtml(sc.detail)}</div>
+            <div class="muted" style="font-size:10px;max-width:145px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(sc.detail)}">${escapeHtml(sc.detail)}</div>
           </td>
-          <td class="num" title="Confluence score — NOT probability of profit">${s.quality.label}</td>
+          <td>${optColHtml}</td>
           <td class="num"><strong>${s.entry}</strong><div class="muted" style="font-size:10px;">LTP ${Number.isFinite(symLtp) ? symLtp.toFixed(2) : '--'}</div></td>
-          <td class="num bear">${s.sl}</td>
-          <td class="num bull">${s.t1} / ${s.t2} / ${s.t3}</td>
-          <td class="num">${s.riskReward}</td>
-          <td class="num ${qtyP.ok ? '' : 'bear'}" style="max-width:155px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(qtyP.text)}">${escapeHtml(qtyP.text)}</td>
+          <td class="num"><span class="bear">SL ${s.sl}</span><div class="bull" style="font-size:10px;">${s.t1} / ${s.t2} / ${s.t3}</div></td>
+          <td>${expMoveHtml}</td>
           <td><span class="badge ${st.cls}">${st.label}</span></td>
           <td>
             <div class="flex">
-              <button class="btn btn-sm" data-sig-exec="${s.id}">Execute</button>
-              <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Info</button>
+              <button class="btn btn-sm" data-sig-exec="${s.id}">Exec</button>
+              <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Greeks</button>
               <button class="btn btn-sm btn-ghost" data-sig-chart="${s.id}">Chart</button>
               <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Skip</button>
             </div>
@@ -3899,28 +3927,33 @@ function renderSignals() {
     cWrap.innerHTML = sigs.map((s) => {
       const st = statusOf(s);
       const sc = evaluateSignalScenario(s);
-      const qtyP = computeSuggestedQtyPreview(s);
+      const closeTimeMs = s.signalCloseTime || (s.timestamp + 300000);
+      const entryTimeMs = s.entryTime || (closeTimeMs + 1000);
+      const gk = buildSignalRealOptionGreeksPreview(s);
       return `
         <div class="panel">
           <div class="row" style="margin-bottom:5px;">
             <div>
+              <span class="badge b-accent">${s.strategyTag || 'ST'}</span>
               <strong>${s.instrument}</strong>
               <span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}" style="margin-left:4px;">${s.tier} ${s.direction}</span>
             </div>
             <span class="badge ${sc.cls}">${sc.label}</span>
           </div>
           <div class="muted" style="font-size:11px;margin-bottom:5px;">
-            Given: <strong class="num">${fmtISTDateTime(s.timestamp)} IST</strong> (${fmtRelativeAge(s.timestamp, refNow)}) · ${escapeHtml(sc.detail)}
+            Close <strong class="num">${fmtISTTime(closeTimeMs).slice(0, 5)}</strong> → Entry <strong class="num" style="color:var(--accent);">${fmtISTTime(entryTimeMs)} IST</strong> · ${escapeHtml(s.setup)}
           </div>
-          <div class="num" style="font-size:11.5px;margin-bottom:6px;">
-            Entry <strong>${s.entry}</strong> · SL <strong class="bear">${s.sl}</strong> · T1/T2/T3 <strong class="bull">${s.t1}/${s.t2}/${s.t3}</strong>
+          <div class="num" style="font-size:11.5px;margin-bottom:5px;">
+            Spot Open <strong>${s.entry}</strong> · SL <strong class="bear">${s.sl}</strong> · T1/T2/T3 <strong class="bull">${s.t1}/${s.t2}/${s.t3}</strong>
           </div>
-          <div class="muted" style="font-size:11px;margin-bottom:8px;">
-            Setup: ${s.setup} · Confluence: ${s.quality.label} · Status: <strong>${st.label}</strong> · Qty: ${escapeHtml(qtyP.text)}
-          </div>
+          ${gk ? `<div class="panel" style="background:var(--bg-subtle);padding:6px 8px;margin-bottom:7px;font-size:11px;">
+            <div class="row"><strong>${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.ltp.toFixed(1)}</strong><span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}">${gk.sourceTag}</span></div>
+            <div class="num muted">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>
+            <div class="num bull" style="font-weight:700;">50pt Spot → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt} (₹${gk.move50.px}) · T1 ₹${gk.moveT1.px} · SL ₹${gk.moveSL.px}</div>
+          </div>` : ''}
           <div class="flex">
             <button class="btn btn-sm" data-sig-exec="${s.id}">Execute (${state.workspaceMode})</button>
-            <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Analysis</button>
+            <button class="btn btn-sm btn-ghost" data-sig-info="${s.id}">Greeks What-If</button>
             <button class="btn btn-sm btn-ghost" data-sig-chart="${s.id}">Chart</button>
             <button class="btn btn-sm btn-ghost" data-sig-rej="${s.id}">Skip</button>
           </div>
@@ -3929,9 +3962,7 @@ function renderSignals() {
 
     const bindSigActions = (root) => {
       root.querySelectorAll('[data-sig-exec]').forEach((b) => { b.onclick = () => executeSignalPrompt(sigs.find((x) => x.id === b.dataset.sigExec)); });
-      root.querySelectorAll('[data-sig-rej]').forEach((b) => {
-        b.onclick = () => { state.rejectedSignalIds.add(b.dataset.sigRej); renderSignals(); };
-      });
+      root.querySelectorAll('[data-sig-rej]').forEach((b) => { b.onclick = () => { state.rejectedSignalIds.add(b.dataset.sigRej); renderSignals(); }; });
       root.querySelectorAll('[data-sig-chart]').forEach((b) => {
         b.onclick = async () => {
           const sig = sigs.find((x) => x.id === b.dataset.sigChart);
@@ -3946,29 +3977,217 @@ function renderSignals() {
           const s = sigs.find((x) => x.id === b.dataset.sigInfo);
           if (!s) return;
           const sc = evaluateSignalScenario(s);
-          openModal(`Signal Analysis — ${s.instrument} (${s.direction})`, `
+          const gk = buildSignalRealOptionGreeksPreview(s);
+          const closeMs = s.signalCloseTime || (s.timestamp + 300000);
+          const entMs = s.entryTime || (closeMs + 1000);
+          const whatIfHtml = gk ? `
+            <div class="whatif-box">
+              <div class="row" style="margin-bottom:6px;">
+                <strong style="font-size:12px;">Real Greeks Spot-Move Predictor (${gk.leg.strike} ${gk.leg.optionType} · ₹${gk.ltp.toFixed(2)})</strong>
+                <span class="badge ${gk.isLive ? 'b-bull' : 'b-warn'}">${gk.sourceTag}</span>
+              </div>
+              <div class="grid-2" style="margin-bottom:6px;">
+                <div>
+                  <label class="field-lbl">Spot Move (ΔS): <strong id="wi-ds-lbl" class="num">${s.direction === 'LONG' ? '+50' : '-50'} pts</strong></label>
+                  <input id="wi-ds-slider" type="range" min="-250" max="250" step="5" value="${s.direction === 'LONG' ? 50 : -50}" style="width:100%;" />
+                </div>
+                <div>
+                  <label class="field-lbl">Hold Time (Theta): <strong id="wi-tm-lbl" class="num">15 min</strong></label>
+                  <input id="wi-tm-slider" type="range" min="0" max="180" step="5" value="15" style="width:100%;" />
+                </div>
+              </div>
+              <div id="wi-output" class="num" style="font-size:12px;font-weight:700;"></div>
+            </div>` : '';
+
+          openModal(`Signal & Greeks Analysis — ${s.instrument} (${s.direction})`, `
             <div class="panel" style="background:var(--bg-subtle);font-size:12px;">
-              <strong>Current Scenario Verdict:</strong> <span class="badge ${sc.cls}">${sc.label}</span> — ${escapeHtml(sc.detail)}
+              <strong>Scenario:</strong> <span class="badge ${sc.cls}">${sc.label}</span> — ${escapeHtml(sc.detail)}
             </div>
             <div class="grid-2" style="font-size:12px;">
-              <div><span class="muted">Signal Given (IST):</span> <strong class="num">${fmtISTDateTime(s.timestamp)}</strong></div>
+              <div><span class="muted">Signal Close → Entry:</span> <strong class="num">${fmtISTTime(closeMs).slice(0, 5)} → ${fmtISTTime(entMs)} IST</strong></div>
               <div><span class="muted">Strategy / Setup:</span> <strong>${s.strategyId} · ${s.setup}</strong></div>
-              <div><span class="muted">Confirmed Candle:</span> <strong>${s.confirmed ? 'YES (Non-Repainting)' : 'NO'}</strong></div>
-              <div><span class="muted">Confluence Quality:</span> <strong class="num">${s.quality.label}</strong></div>
-              <div><span class="muted">Entry / SL:</span> <strong class="num">${s.entry} / ${s.sl}</strong></div>
-              <div><span class="muted">Targets:</span> <strong class="num">${s.t1} / ${s.t2} / ${s.t3}</strong></div>
+              <div><span class="muted">Spot Open Entry / SL:</span> <strong class="num">${s.entry} / ${s.sl}</strong></div>
+              <div><span class="muted">Spot Targets (T1/T2/T3):</span> <strong class="num bull">${s.t1} / ${s.t2} / ${s.t3}</strong></div>
               <div><span class="muted">ADX / ATR / RSI:</span> <strong class="num">${s.quality.adx} / ${s.quality.atr} / ${s.quality.rsi ?? '--'}</strong></div>
-              <div><span class="muted">EMA 8/13 Bias:</span> <strong>${s.quality.ema8Bias || 'N/A'}</strong></div>
-              <div><span class="muted">HTF / Trend EMA:</span> <strong>${s.quality.htfOk ? 'Aligned' : 'Counter'} / ${s.quality.trendOk ? 'Aligned' : 'Counter'}</strong></div>
-              <div><span class="muted">Clean Levels Context:</span> <strong>${s.levelConfluence ? s.levelConfluence.alignment : 'N/A'}</strong></div>
+              <div><span class="muted">Clean Levels / VWAP:</span> <strong>${s.levelConfluence?.alignment || 'N/A'} · ${s.quality.vwapState || '--'}</strong></div>
             </div>
-            <div class="muted" style="font-size:11px;">Note: Confluence Quality measures rule alignment; it is never a guaranteed probability of profit.</div>
+            ${whatIfHtml}
           `);
+
+          if (gk) {
+            const updateWhatIf = () => {
+              const dS = Number(document.getElementById('wi-ds-slider')?.value) || 0;
+              const holdM = Number(document.getElementById('wi-tm-slider')?.value) || 0;
+              const dsL = document.getElementById('wi-ds-lbl');
+              const tmL = document.getElementById('wi-tm-lbl');
+              const out = document.getElementById('wi-output');
+              if (dsL) dsL.textContent = `${dS >= 0 ? '+' : ''}${dS} pts (Spot ${(gk.refSpot + dS).toFixed(0)})`;
+              if (tmL) tmL.textContent = `${holdM} min`;
+              const p = gk.projAt(dS, holdM);
+              const lotPnl = Number((p.dOpt * gk.inst.lotSize).toFixed(0));
+              if (out) {
+                out.innerHTML = `Expected Option LTP: <span class="${p.dOpt >= 0 ? 'bull' : 'bear'}">₹${p.px.toFixed(2)} (${p.dOpt >= 0 ? '+' : ''}₹${p.dOpt.toFixed(2)})</span> · 1 Lot (${gk.inst.lotSize} qty) Est. P&amp;L: <span class="${lotPnl >= 0 ? 'bull' : 'bear'}">${fmtINR(lotPnl, true)}</span><div class="muted" style="font-size:10.5px;font-weight:500;">Formula: Δ(${gk.delta.toFixed(2)})×(${dS}) + ½Γ(${gk.gamma.toFixed(4)})×(${dS})² + Θ(${gk.theta.toFixed(1)})×(${holdM}/375)</div>`;
+              }
+            };
+            document.getElementById('wi-ds-slider')?.addEventListener('input', updateWhatIf);
+            document.getElementById('wi-tm-slider')?.addEventListener('input', updateWhatIf);
+            updateWhatIf();
+          }
         };
       });
     };
     bindSigActions(tbody);
     bindSigActions(cWrap);
+  }
+
+  // Subtab 1B: Signal Prediction vs. Actual Outcome & Greeks Effectiveness Scorecard (Lives inside renderSignals -> Instant Refresh!)
+  const scKpis = document.getElementById('sig-scorecard-kpis');
+  const scTbody = document.getElementById('sig-scorecard-tbody');
+  const scBanner = document.getElementById('sc-period-banner');
+  const scVerdict = document.getElementById('sc-verdict-banner');
+  const scBreak = document.getElementById('sc-breakdown-grid');
+
+  if (scKpis && scTbody) {
+    const evalBars = isDemoActive() ? demoEngine.getVisibleBars() : (state.barsBySymbol.get(state.activeSymbol)?.bars5m || []);
+    const allRawSigs = stRes?.signals || [];
+    const instObj = getInstrumentBySymbol(state.activeSymbol) || getInstrumentBySymbol('NIFTY');
+
+    const strategyFilter = document.getElementById('sc-strat-filter')?.value || 'ALL';
+    const periodFilter = document.getElementById('sc-period-filter')?.value || 'ALL';
+    const executionLens = document.getElementById('sc-exec-lens')?.value || 'SINGLE_OPT';
+    const targetDelta = Number(document.getElementById('sc-target-delta')?.value) || 0.55;
+    const ivInp = document.getElementById('sc-iv-input');
+    const liveVix = state.marketQuotes.get('INDIAVIX')?.ltp;
+    if (ivInp && !ivInp.dataset.userEdited && Number.isFinite(liveVix) && liveVix >= 8 && liveVix <= 50) {
+      ivInp.value = liveVix.toFixed(1);
+    }
+    const ivPct = Math.max(7, Math.min(60, Number(ivInp?.value) || 14.5));
+    const lots = Math.max(1, Number(document.getElementById('sc-lots-input')?.value) || 1);
+
+    const scRes = evaluateSignalsPredictionVsActual(allRawSigs, evalBars, {
+      eodSquareOff: true,
+      strategyFilter,
+      periodFilter,
+      executionLens,
+      symbol: state.activeSymbol,
+      lotSize: instObj?.lotSize || 65,
+      strikeStep: instObj?.strikeStep || 50,
+      lots,
+      ivPct,
+      targetDelta,
+      brokeragePerOrder: activeExec().riskCfg?.brokeragePerOrder ?? 20,
+      sttAndTaxesPct: activeExec().riskCfg?.sttAndTaxesPct ?? 0.0015
+    });
+
+    const pi = scRes.periodInfo;
+    const sm = scRes.summary;
+    const vd = scRes.verdict;
+    const lensName = executionLens === 'CREDIT_SPREAD' ? 'Credit Spread (+Theta)' : executionLens === 'DEBIT_SPREAD' ? 'Debit Spread (Hedged)' : `Single Option Buyer (${targetDelta.toFixed(2)}Δ)`;
+
+    if (scBanner) {
+      scBanner.innerHTML = pi.fromTime
+        ? `<span style="color:var(--accent);">${pi.symbol}</span> · ${fmtISTDateTime(pi.fromTime)} → ${fmtISTDateTime(pi.toTime)} IST · <strong>${pi.tradingDays} Trading Day(s)</strong> (${pi.barsCount.toLocaleString('en-IN')} 5m bars) · ${lots} Lot (${pi.qty} qty) · IV ${ivPct}%`
+        : `${pi.symbol} · No 5m bars loaded yet — switch Period or tap <strong>Fetch &amp; Evaluate</strong>.`;
+    }
+
+    if (scVerdict) {
+      const gradeStyle = vd.badgeCls === 'b-bull' ? 'background:var(--bull-soft);color:var(--bull-text);border:1.5px solid var(--bull-border);'
+        : vd.badgeCls === 'b-accent' ? 'background:var(--accent-soft);color:var(--accent);border:1.5px solid var(--accent-border);'
+        : vd.badgeCls === 'b-bear' ? 'background:var(--bear-soft);color:var(--bear-text);border:1.5px solid var(--bear-border);'
+        : 'background:var(--warn-soft);color:var(--warn-text);border:1.5px solid var(--warn-border);';
+      scVerdict.innerHTML = `
+        <div class="flex" style="gap:12px;align-items:center;min-width:0;flex:1;">
+          <div class="sc-grade-badge num" style="${gradeStyle}">${vd.grade}</div>
+          <div style="min-width:0;">
+            <div style="font-size:13px;font-weight:800;">${escapeHtml(vd.title)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:2px;">${escapeHtml(vd.detail)}</div>
+          </div>
+        </div>
+        <span class="badge ${vd.badgeCls}">${lensName}</span>`;
+    }
+
+    scKpis.innerHTML = [
+      { lbl: 'True Option Net P&L', val: fmtINR(sm.totalOptionNetINR, true), cls: sm.totalOptionNetINR >= 0 ? 'bull' : 'bear', sub: `Gross ${fmtINR(sm.totalOptionGrossINR, true)} · ${lots}L (${pi.qty} qty)` },
+      { lbl: 'Spot Win vs Option Win', val: `${sm.accuracyPct}% → ${sm.optionNetWinPct}%`, cls: sm.optionNetWinPct >= 50 ? 'bull' : 'warn', sub: `${sm.optionWins}W / ${sm.optionLosses}L net after Greeks` },
+      { lbl: 'Option Profit Factor', val: String(sm.optionProfitFactor), cls: sm.optionProfitFactor >= 1.5 ? 'bull' : sm.optionProfitFactor < 1 ? 'bear' : 'warn', sub: `Avg Option ROI ${sm.avgOptionRoiPct >= 0 ? '+' : ''}${sm.avgOptionRoiPct}%` },
+      { lbl: 'Theta Decay Impact', val: fmtINR(sm.totalThetaBurnINR, true), cls: sm.totalThetaBurnINR >= 0 ? 'bull' : 'bear', sub: executionLens === 'CREDIT_SPREAD' ? 'Positive Theta tailwind' : 'Time + IV decay burn' },
+      { lbl: 'Theta Traps (Spot W / Opt L)', val: String(sm.thetaTrapCount), cls: sm.thetaTrapCount > 0 ? 'warn' : 'bull', sub: 'Spot won, Greeks/costs lost' },
+      { lbl: '2026 STT (0.15%) + Brok', val: fmtINR(-sm.totalCostsINR), cls: 'muted', sub: `${sm.total} signals (${sm.resolved} done · ${sm.active} open)` },
+      { lbl: 'Spot Milestones (T1/T2/T3/SL)', val: `${sm.t1PlusHits}/${sm.t2PlusHits}/${sm.t3Hits}/${sm.slHits}`, sub: `Spot Net ${sm.netActualPts >= 0 ? '+' : ''}${sm.netActualPts} pts` },
+      { lbl: 'Avg Spot MFE / MAE', val: `+${sm.avgMfePts} / -${sm.avgMaePts}`, cls: sm.avgMfePts > sm.avgMaePts ? 'bull' : 'bear', sub: `Dir Accuracy ${sm.dirWinPct}%` }
+    ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+
+    if (scBreak) {
+      const renderMiniTable = (title, items) => `
+        <div class="panel" style="padding:8px 10px;">
+          <div style="font-size:11.5px;font-weight:800;margin-bottom:6px;">${title}</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Bucket</th><th>Sigs</th><th>Spot T1+</th><th>Opt Net Win</th><th>Option Net ₹</th></tr></thead>
+              <tbody>
+                ${items.length ? items.map((x) => `
+                  <tr>
+                    <td><strong>${escapeHtml(x.key)}</strong></td>
+                    <td class="num">${x.count}</td>
+                    <td class="num">${x.t1Pct}%</td>
+                    <td class="num ${x.optWinPct >= 50 ? 'bull' : 'bear'}" style="font-weight:700;">${x.optWinPct}%</td>
+                    <td class="num ${x.optNetINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(x.optNetINR, true)}</td>
+                  </tr>`).join('') : '<tr><td colspan="5" class="muted">No signals in period.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
+      scBreak.innerHTML = renderMiniTable('Effectiveness by Strategy (ST vs ORB vs VWAP)', scRes.byStrategy || []) + renderMiniTable('Effectiveness by Signal Setup (After Greeks)', scRes.bySetup) + renderMiniTable('Effectiveness by Market Session Hour (IST)', scRes.bySession);
+    }
+
+    if (!scRes.rows.length) {
+      scTbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals in the selected period &amp; strategy. Select a longer Period (30D / 90D / 1Y) to auto-fetch Upstox history.</td></tr>';
+    } else {
+      scTbody.innerHTML = scRes.rows.map((r) => `
+        <tr>
+          <td class="num"><strong>${fmtISTDateTime(r.entryTime || r.timestamp)}</strong><div class="muted" style="font-size:10px;">Entry (Next Open)</div></td>
+          <td>
+            <div class="flex" style="gap:4px;">
+              <span class="badge b-accent">${r.strategyTag || 'ST'}</span>
+              <span class="badge ${r.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${r.tier} ${r.setup}</span>
+              ${r.isThetaTrap ? '<span class="badge b-warn" title="Spot moved favorably, but Theta decay & costs turned Option net negative">THETA TRAP</span>' : ''}
+            </div>
+            <div class="num" style="font-size:11px;font-weight:700;margin-top:2px;">${escapeHtml(r.optContract)}</div>
+            <div class="muted num" style="font-size:10px;">DTE ${r.dteEntry}d · Δ${r.optDelta} · Θ ${r.optThetaDay >= 0 ? '+' : ''}${r.optThetaDay}/d</div>
+          </td>
+          <td class="num">
+            E <strong>${r.predictedEntry}</strong> · SL <span class="bear">${r.predictedSL}</span>
+            <div class="bull" style="font-size:10px;">T1 ${r.predictedT1} / T2 ${r.predictedT2} / T3 ${r.predictedT3}</div>
+          </td>
+          <td>
+            <span class="badge ${r.badgeCls}">${r.outcome}</span>
+            <div class="num ${r.actualPts >= 0 ? 'bull' : 'bear'}" style="font-size:10.5px;font-weight:700;margin-top:2px;">${r.actualPts >= 0 ? '+' : ''}${r.actualPts} pts (${r.actualR >= 0 ? '+' : ''}${r.actualR}R)</div>
+          </td>
+          <td class="num">
+            <strong>₹${r.optEntryPx.toFixed(1)} → ₹${r.optExitPx.toFixed(1)}</strong>
+            <div class="${r.optGrossPts >= 0 ? 'bull' : 'bear'}" style="font-size:10px;">${r.optGrossPts >= 0 ? '+' : ''}${r.optGrossPts.toFixed(1)} opt pts</div>
+          </td>
+          <td class="num">
+            <span class="${r.thetaBurnINR >= 0 ? 'bull' : 'bear'}">Θ ${fmtINR(r.thetaBurnINR, true)}</span>
+            <div class="muted" style="font-size:10px;">Chg -₹${Math.round(r.optCostsINR)}</div>
+          </td>
+          <td class="num ${r.optNetINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">
+            ${fmtINR(r.optNetINR, true)}
+            <div style="font-size:10px;">${r.optRoiPct >= 0 ? '+' : ''}${r.optRoiPct}% ROI</div>
+          </td>
+          <td class="num"><span class="bull">+${r.mfePts}</span> / <span class="bear">-${r.maePts}</span></td>
+          <td class="num muted">${r.durationMin}m${r.timeToT1Min != null ? `<div class="bull" style="font-size:10px;">T1 in ${r.timeToT1Min}m</div>` : ''}</td>
+          <td><button class="btn btn-sm btn-ghost" data-sc-chart="${r.timestamp}" data-sc-sym="${r.instrument}">Chart</button></td>
+        </tr>`).join('');
+
+      scTbody.querySelectorAll('[data-sc-chart]').forEach((b) => {
+        b.onclick = async () => {
+          navigateTo('dashboard');
+          await selectActiveSymbol(b.dataset.scSym, { autoFetch: false });
+          mainChart.focusTimestamp(Number(b.dataset.scChart));
+        };
+      });
+    }
   }
 
   const pb = isDemoActive() ? demoEngine.playbook : state.playbook;
@@ -4419,7 +4638,15 @@ async function executeMultiModelBacktest() {
       }
     } else {
       const days = Number(rangeMode) || 30;
-      const fetched = await fetchHistorical5mRange(state.workerUrl, inst.yahoo, days);
+      const fetched = await fetchExtended5mHistory({
+        workerUrl: state.workerUrl,
+        instrument: inst,
+        days,
+        useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+        upstoxConnected: state.conn.upstox.state === 'connected',
+        apiSecret: state.workerApiKey,
+        onProgress: (msg) => { if (metaEl) metaEl.textContent = msg; }
+      });
       bars5m = fetched.bars;
       sourceLabel = fetched.source;
       // Also cache into barsBySymbol so "View on Chart" works immediately!
@@ -4437,6 +4664,7 @@ async function executeMultiModelBacktest() {
     }
 
     const options = {
+      strategyFilter: document.getElementById('bt-strategy')?.value || 'SUPERTREND_PRO_V2',
       targetMode: document.getElementById('bt-target-mode')?.value || 'R_MULTIPLE',
       exitStyle: document.getElementById('bt-exit-style')?.value || 'TRAIL_T1_T2_T3',
       invalidPolicy: document.getElementById('bt-invalid-pol')?.value || 'FALLBACK',
@@ -4695,6 +4923,26 @@ function renderStrategyCentre() {
       instruments: 'Indices & NSE Cash/F&O Stocks',
       timeframes: 'Daily Completed OHLC (Multi-Day Hold)',
       params: '42% Daily ATR14 SL Buffer · Daily Close SL Confirmation',
+      configurable: false
+    },
+    {
+      key: 'orb930',
+      id: 'ORB_930_935',
+      name: '09:30–09:35 5m ORB (Breakout + Rejections)',
+      desc: 'Locks High/Mid/Low of the 09:30–09:35 IST candle and trades 3 setups: Clean Breakout, Post-Breakout Retest Rejection at ORB line, and Pre-Momentum / Fakeout Line Rejection with next-candle open entry.',
+      instruments: 'NIFTY, SENSEX, BANKNIFTY, FINNIFTY, MIDCPNIFTY & NSE Stocks',
+      timeframes: '5m Primary (09:35–14:45 IST · Wide-Range ATR Guard)',
+      params: 'Max 1 Trade/Side/Day · Next-Candle Open (HH:MM:01) · 1R/2R/3R',
+      configurable: false
+    },
+    {
+      key: 'vwapPA',
+      id: 'VWAP_PRICE_ACTION',
+      name: 'VWAP Price Action (Pullback, Reclaim & Confluence)',
+      desc: 'Trades 5m VWAP Pullback Rejections, Momentum VWAP Reclaims/Breakdowns, and VWAP + EMA 8/13 Confluence Bounces (Session TWAP fallback clearly labelled on zero-volume Spot Indices).',
+      instruments: 'Indices & NSE Cash/F&O Stocks',
+      timeframes: '5m Primary (09:30–15:00 IST)',
+      params: 'Rejection Wick SL ±0.15×ATR · Next-Candle Open (HH:MM:01) · 1R/2R/3R',
       configurable: false
     },
     {
@@ -4970,7 +5218,7 @@ function syncSettingsInputs() {
   setVal('cfg-chart-grid', String(uiPrefs.chartGrid !== false));
   setVal('cfg-animations', String(uiPrefs.animations !== false));
 
-  ['supertrend', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => setChk(`eng-${k}`, state.engines[k]));
+  ['supertrend', 'orb930', 'vwapPA', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => setChk(`eng-${k}`, state.engines[k] !== false));
   setVal('cfg-sig-fresh-min', uiPrefs.signalFreshnessMin || 25);
   setChk('notif-inapp', notifMgr.prefs.inAppEnabled);
   setChk('notif-sound', notifMgr.prefs.soundEnabled !== false);
@@ -5106,7 +5354,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.3.0)',
+    'Complete Operations & User Manual (v3.4.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5116,7 +5364,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.3.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.4.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -5491,27 +5739,35 @@ document.getElementById('sig-filter-dir')?.addEventListener('change', renderSign
 document.getElementById('sig-filter-tier')?.addEventListener('change', renderSignals);
 document.getElementById('btn-sig-view-table')?.addEventListener('click', () => { state.signalView = 'table'; renderSignals(); });
 document.getElementById('btn-sig-view-cards')?.addEventListener('click', () => { state.signalView = 'cards'; renderSignals(); });
-['sc-period-filter', 'sc-exec-lens', 'sc-target-delta', 'sc-lots-input'].forEach((id) => {
-  document.getElementById(id)?.addEventListener('change', renderSignals);
-});
-document.getElementById('sc-iv-input')?.addEventListener('input', (e) => {
-  e.target.dataset.userEdited = '1';
+async function handleScorecardPeriodOrFilterChange(checkFetch = false) {
+  const pf = document.getElementById('sc-period-filter')?.value || 'ALL';
   renderSignals();
-});
-document.getElementById('btn-sc-load-30d')?.addEventListener('click', async () => {
-  if (isDemoActive()) { showToast({ type: 'NEW_SIGNAL', title: 'Demo Mode Active', body: 'Switch to Paper mode to load real 30-day 5m history.' }); return; }
-  const btn = document.getElementById('btn-sc-load-30d');
+
+  if (!checkFetch || isDemoActive() || state.scAutoFetchInFlight) return;
+  const reqDaysMap = { '5D': 7, '15D': 22, '30D': 45, '90D': 95, '180D': 185, '365D': 365, '730D': 730 };
+  const targetDays = reqDaysMap[pf] || 0;
+  if (!targetDays) return;
+
   const inst = getInstrumentBySymbol(state.activeSymbol);
   if (!inst || (!inst.yahoo && !inst.upstoxKey)) return;
-  if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; }
+  const cachedBars = state.barsBySymbol.get(inst.symbol)?.bars5m || [];
+  const loadedUniqueDays = new Set(cachedBars.map((b) => new Date(b.time + 19800000).toISOString().slice(0, 10))).size;
+  const minTradingDaysNeeded = pf === '5D' ? 5 : pf === '15D' ? 14 : pf === '30D' ? 24 : pf === '90D' ? 58 : pf === '180D' ? 115 : pf === '365D' ? 220 : 420;
+  if (loadedUniqueDays >= minTradingDaysNeeded) return;
+
+  const stBadge = document.getElementById('sc-autoload-status');
+  state.scAutoFetchInFlight = true;
+  if (stBadge) { stBadge.classList.remove('hidden'); stBadge.textContent = `Fetching ${pf}…`; }
   try {
-    let fetched = null;
-    if (uiPrefs.dataAdapter === 'UPSTOX_WORKER' && state.conn.upstox.state === 'connected' && inst.upstoxKey) {
-      fetched = await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, 30).catch(() => null);
-    }
-    if (!fetched && inst.yahoo) {
-      fetched = await fetchHistorical5mRange(state.workerUrl, inst.yahoo, 30);
-    }
+    const fetched = await fetchExtended5mHistory({
+      workerUrl: state.workerUrl,
+      instrument: inst,
+      days: targetDays,
+      useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+      upstoxConnected: state.conn.upstox.state === 'connected',
+      apiSecret: state.workerApiKey,
+      onProgress: (msg) => { if (stBadge) stBadge.textContent = msg; }
+    });
     if (fetched?.bars?.length >= 30) {
       const bars5m = fetched.bars;
       const htf = resampleToHTF(bars5m, 60);
@@ -5521,21 +5777,60 @@ document.getElementById('btn-sc-load-30d')?.addEventListener('click', async () =
         ltp: fetched.ltp, fetchedAt: Date.now(), source: fetched.source
       });
       runUnifiedEvaluation(inst, bars5m, htf, daily, fetched.ltp, fetched.source);
-      const pf = document.getElementById('sc-period-filter');
-      if (pf) pf.value = '30D';
-      renderAll();
-      showToast({ type: 'ENTRY', title: '30-Day History Loaded', body: `${inst.symbol}: ${bars5m.length} 5m bars evaluated with Greeks Option Reality.` });
+      renderSignals();
+      syncMainChart(false);
     }
   } catch (err) {
-    alert(`30D Load Error: ${err.message}`);
+    showToast({ type: 'NEW_SIGNAL', title: 'Extended History Notice', body: err.message });
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Load 30D'; }
+    state.scAutoFetchInFlight = false;
+    if (stBadge) stBadge.classList.add('hidden');
   }
+}
+
+document.getElementById('sig-filter-strat')?.addEventListener('change', renderSignals);
+document.getElementById('sc-period-filter')?.addEventListener('change', () => handleScorecardPeriodOrFilterChange(true));
+['sc-strat-filter', 'sc-exec-lens', 'sc-target-delta', 'sc-lots-input'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', () => handleScorecardPeriodOrFilterChange(false));
+});
+document.getElementById('sc-iv-input')?.addEventListener('input', (e) => {
+  e.target.dataset.userEdited = '1';
+  renderSignals();
 });
 
 
 // Backtester Listeners
 document.getElementById('btn-bt-run')?.addEventListener('click', executeMultiModelBacktest);
+
+['bt-strategy', 'bt-target-mode', 'bt-exit-style', 'bt-invalid-pol', 'bt-eod', 'bt-opp', 'bt-delta', 'bt-lots'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', () => {
+    if (!state.backtestBars || !state.backtestReport) return;
+    const sym = document.getElementById('bt-symbol')?.value || state.backtestReport.instrument || 'NIFTY';
+    const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
+    const options = {
+      strategyFilter: document.getElementById('bt-strategy')?.value || 'SUPERTREND_PRO_V2',
+      targetMode: document.getElementById('bt-target-mode')?.value || 'R_MULTIPLE',
+      exitStyle: document.getElementById('bt-exit-style')?.value || 'TRAIL_T1_T2_T3',
+      invalidPolicy: document.getElementById('bt-invalid-pol')?.value || 'FALLBACK',
+      eodSquareOff: Boolean(document.getElementById('bt-eod')?.checked),
+      exitOnOpposite: Boolean(document.getElementById('bt-opp')?.checked),
+      optionDelta: Math.max(0.1, Math.min(1, Number(document.getElementById('bt-delta')?.value) || 0.5)),
+      lots: Math.max(1, Number(document.getElementById('bt-lots')?.value) || 1)
+    };
+    const rep = runMultiModelBacktest({ instrument: inst, bars5m: state.backtestBars, strategyCfg: getActiveStrategyConfig(), options });
+    if (rep.ok) {
+      rep.sourceLabel = state.backtestReport.sourceLabel;
+      state.backtestReport = rep;
+      state.backtestSelectedModel = rep.winner?.modelId || 'ATR_BASELINE';
+      state.backtestStructureReport = runStructureComparisonBacktest({ instrument: inst, bars5m: state.backtestBars, strategyCfg: getActiveStrategyConfig(), slModelId: state.backtestSelectedModel, options });
+      renderBacktestPage();
+    }
+  });
+});
+document.getElementById('bt-range')?.addEventListener('change', () => {
+  if (state.backtestReport) executeMultiModelBacktest();
+});
+
 document.getElementById('btn-bt-export-csv')?.addEventListener('click', () => {
   const report = state.backtestReport;
   if (!report) { alert('Run a backtest first.'); return; }
@@ -5614,6 +5909,35 @@ document.getElementById('btn-clear-live-all')?.addEventListener('click', () => c
 document.getElementById('btn-hist-clear-mode')?.addEventListener('click', () => {
   const m = document.getElementById('hist-mode')?.value || 'ACTIVE';
   clearModeDataPrompt(m === 'ACTIVE' ? state.workspaceMode : m);
+});
+
+
+document.querySelectorAll('[data-oc-idx]').forEach((b) => {
+  b.addEventListener('click', () => {
+    const sym = b.dataset.ocIdx;
+    state.optionChainSymbol = sym;
+    state.optionChainExpiry = '';
+    state.ocBasketLegs = [];
+    const sel = document.getElementById('oc-symbol');
+    if (sel) sel.value = sym;
+    fetchOptionChainForUI(true);
+  });
+});
+document.getElementById('oc-strike-range')?.addEventListener('change', (e) => {
+  state.ocStrikesEachSide = Math.max(5, Math.min(20, Number(e.target.value) || 10));
+  fetchOptionChainForUI(true);
+});
+document.querySelectorAll('[data-oc-preset]').forEach((b) => {
+  b.addEventListener('click', () => {
+    const p = b.dataset.ocPreset;
+    state.ocActivePreset = p;
+    document.querySelectorAll('[data-oc-preset]').forEach((x) => x.classList.toggle('active', x.dataset.ocPreset === p));
+    if (p === 'LTP_OI') uiPrefs.ocCustomise.columns = ['ltp', 'oi', 'oiChg', 'oiChgPct', 'iv', 'delta'];
+    else if (p === 'ALL_GREEKS') uiPrefs.ocCustomise.columns = ['ltp', 'iv', 'delta', 'gamma', 'theta', 'vega'];
+    else uiPrefs.ocCustomise.columns = ['ltp', 'bid', 'ask', 'volume', 'oi', 'buildup15m', 'buildup1d'];
+    saveUIPrefs();
+    renderOptionChainPage({ centerOnSpot: false, preserveVScroll: true });
+  });
 });
 
 document.getElementById('oc-symbol')?.addEventListener('change', (e) => {
@@ -5795,10 +6119,11 @@ document.getElementById('btn-save-market')?.addEventListener('click', () => {
   showToast({ type: 'NEW_SIGNAL', title: 'Market Data Saved', body: `Adapter: ${uiPrefs.dataAdapter}, Interval: ${uiPrefs.pollSeconds}s` });
 });
 
-['supertrend', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => {
+['supertrend', 'orb930', 'vwapPA', 'cleanLevelsIntraday', 'cleanLevelsSwing'].forEach((k) => {
   document.getElementById(`eng-${k}`)?.addEventListener('change', (e) => {
     state.engines[k] = e.target.checked;
     localStorage.setItem('st_engines', JSON.stringify(state.engines));
+    reEvaluateAllCachedSymbols();
     renderAll();
   });
 });
@@ -5977,7 +6302,7 @@ function renderCurrentPage() {
     case 'dashboard': renderDashboard(); break;
     case 'scanner': renderScanner(); break;
     case 'options': if (!state.optionChainsBySymbol.has(state.optionChainSymbol)) fetchOptionChainForUI(false); else renderOptionChainPage({ centerOnSpot: true }); break;
-    case 'signals': renderSignals(); break;
+    case 'signals': renderSignals(); if (!isDemoActive() && !state.optionChainsBySymbol.has(state.activeSymbol)) { getOrFetchOptionChain(state.activeSymbol, { forceRefresh: false }).then(() => { if (state.activePage === 'signals') renderSignals(); }).catch(() => {}); } break;
     case 'trades': renderOpenTrades(); break;
     case 'history': renderHistory(); break;
     case 'analytics': renderAnalytics(); break;

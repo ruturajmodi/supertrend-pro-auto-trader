@@ -2573,3 +2573,42 @@ tbody tr:last-child td { border-bottom: none; }
   .sc-kpi-grid-8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sc-breakdown-grid { grid-template-columns: 1fr; }
 }
+
+/* ========== v3.4.0 Redesigned Broker Option Chain (Unified Desktop + Mirrored Mobile) & Greeks Predictor ========== */
+.oc-idx-pills, .oc-exp-pills, .oc-preset-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.oc-pill-tab { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-subtle); color: var(--text-secondary); font-family: var(--font-ui); font-size: 11px; font-weight: 800; cursor: pointer; white-space: nowrap; touch-action: manipulation; transition: background 0.12s, border-color 0.12s, color 0.12s; }
+.oc-pill-tab:hover { border-color: var(--accent); color: var(--text-primary); }
+.oc-pill-tab.active { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
+.oc-summary-ribbon { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 12px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); margin-bottom: 8px; font-size: 11.5px; }
+.oc-sum-item { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
+.oc-sum-item .lbl { color: var(--text-muted); font-size: 10.5px; font-weight: 700; text-transform: uppercase; }
+.oc-sum-item .val { font-weight: 800; }
+.oc-desktop-wrap { display: block; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); overflow: hidden; }
+.oc-mobile-wrap { display: none; }
+.oc-desk-scroll { max-height: calc(100vh - 285px); min-height: 380px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.oc-desk-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.oc-desk-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+.oc-desk-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+.oc-desk-table thead th { position: sticky; top: 0; z-index: 8; background: var(--bg-subtle); border-bottom: 1.5px solid var(--border-strong); padding: 7px 6px; font-size: 10.5px; font-weight: 800; color: var(--text-muted); text-align: right; white-space: nowrap; }
+.oc-desk-table thead th.oc-th-put { text-align: left; }
+.oc-desk-table thead th.oc-th-strike { text-align: center; background: var(--bg-elevated); color: var(--text-primary); border-left: 1px solid var(--border-strong); border-right: 1px solid var(--border-strong); min-width: 106px; cursor: pointer; }
+.oc-desk-table tbody td { padding: 6px 6px; border-bottom: 1px solid var(--border-subtle); text-align: right; vertical-align: middle; position: relative; white-space: nowrap; }
+.oc-desk-table tbody td.oc-td-put { text-align: left; }
+.oc-desk-table tbody td.oc-td-ce, .oc-desk-table tbody td.oc-td-pe { cursor: pointer; }
+.oc-desk-table tbody tr:hover td.oc-td-ce, .oc-desk-table tbody tr:hover td.oc-td-pe { background: var(--bg-hover); }
+.oc-desk-table tbody td.oc-itm-ce-cell { background: rgba(16, 185, 129, 0.065); }
+.oc-desk-table tbody td.oc-itm-pe-cell { background: rgba(239, 68, 68, 0.065); }
+.oc-desk-table tbody td.oc-td-strike { text-align: center; background: var(--bg-surface); border-left: 1px solid var(--border-subtle); border-right: 1px solid var(--border-subtle); font-weight: 800; }
+.oc-desk-table tbody tr.oc-spot-tr td { padding: 5px 8px; background: var(--bg-subtle); border-top: 1.5px solid var(--accent-border); border-bottom: 1.5px solid var(--accent-border); text-align: center; }
+.oc-bs-cell { display: inline-flex; align-items: center; gap: 3px; opacity: 0.72; transition: opacity 0.12s; }
+.oc-desk-table tbody tr:hover .oc-bs-cell { opacity: 1; }
+.oc-bs-btn { width: 22px; height: 22px; border-radius: 4px; border: 1px solid transparent; font-size: 10px; font-weight: 900; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+.oc-bs-buy { background: var(--bull-soft); color: var(--bull-text); border-color: var(--bull-border); }
+.oc-bs-buy:hover { background: var(--bull); color: #FFFFFF; }
+.oc-bs-sell { background: var(--bear-soft); color: var(--bear-text); border-color: var(--bear-border); }
+.oc-bs-sell:hover { background: var(--bear); color: #FFFFFF; }
+.oc-oi-inline-bar { display: block; height: 3px; border-radius: 99px; margin-top: 3px; opacity: 0.78; }
+.oc-oi-inline-ce { background: var(--bear); margin-left: auto; }
+.oc-oi-inline-pe { background: var(--bull); margin-right: auto; }
+.whatif-box { background: var(--bg-subtle); border: 1px solid var(--accent-border); border-radius: var(--radius-md); padding: 10px 12px; margin-top: 8px; }
+@media (max-width: 960px) { .oc-desktop-wrap { display: none; } .oc-mobile-wrap { display: block; } }

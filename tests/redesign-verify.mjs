@@ -302,7 +302,38 @@ if (scGreeksSingle.rows.length) {
 const scGreeksCredit = evaluateSignalsPredictionVsActual(stDemo.signals, gen.bars, { periodFilter: 'ALL', executionLens: 'CREDIT_SPREAD', symbol: 'NIFTY', lotSize: 65, strikeStep: 50, ivPct: 14.5 });
 assert.equal(scGreeksCredit.periodInfo.executionLens, 'CREDIT_SPREAD');
 
-console.log('ALL v3.3.0 REDESIGN TESTS PASSED');
+// 20. Verify v3.4.0 Next-Candle Open Entry (09:35:01), 09:30-09:35 ORB (Breakout + Post/Pre Rejections) & VWAP Price Action
+if (stDemo.signals.length) {
+  const s0 = stDemo.signals[0];
+  assert.equal(s0.entryTime, s0.timestamp + 301000, 'Signal on candle close must set exact HH:MM:01 entryTime');
+  if (s0.barIndex + 1 < gen.bars.length) assert.equal(s0.entryBarIndex, s0.barIndex + 1);
+}
+
+const baseDayUtc = Date.UTC(2026, 11, 29, 3, 45, 0);
+const orbBars = [];
+for (let k = 0; k < 25; k++) {
+  const ts = baseDayUtc + k * 300000;
+  let o = 25800, h = 25820, l = 25780, c = 25805;
+  if (k === 3) { o = 25800; h = 25840; l = 25790; c = 25825; }
+  if (k === 4) { o = 25825; h = 25846; l = 25800; c = 25808; }
+  if (k === 5) { o = 25806; h = 25812; l = 25795; c = 25802; }
+  if (k === 7) { o = 25825; h = 25870; l = 25822; c = 25866; }
+  if (k === 8) { o = 25868; h = 25875; l = 25855; c = 25860; }
+  if (k === 10) { o = 25852; h = 25868; l = 25838; c = 25862; }
+  orbBars.push({ time: ts, date: '2026-12-29', open: o, high: h, low: l, close: c, volume: 1000, confirmed: true });
+}
+const orbOut = evaluateORB930Strategy(niftyInst, orbBars, { maxOrbTradesPerSide: 2 });
+assert.ok(orbOut.latestOrb && orbOut.latestOrb.high === 25840 && orbOut.latestOrb.low === 25790);
+const orbSetups = new Set(orbOut.signals.map((s) => s.setup));
+assert.ok(orbSetups.has('ORB_LINE_REJECTION'));
+assert.ok(orbSetups.has('ORB_BREAKOUT'));
+assert.ok(orbSetups.has('ORB_RETEST_REJECTION'));
+
+const vwapOut = evaluateVwapPriceActionStrategy(niftyInst, gen.bars);
+assert.ok(Array.isArray(vwapOut.signals));
+
+console.log('ALL v3.4.0 REDESIGN TESTS PASSED');
+
 
 
 

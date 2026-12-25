@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.3</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.4</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.3.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.3.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.4.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.4.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.3.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.4.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.3.0</div>
+        <div class="splash-sub">AUTO TRADER · v3.4.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -183,7 +183,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.3.0</span>
+          <span class="num">v3.4.0</span>
         </div>
       </div>
     </aside>
@@ -312,6 +312,7 @@
               <button class="chip-toggle" data-ov="bb">BB(20,2)</button>
               <button class="chip-toggle" data-ov="rsi">RSI(14)</button>
               <button class="chip-toggle on" data-ov="cleanLevels">R/S Levels</button>
+            <button class="chip-toggle on" data-ov="orb" title="09:30–09:35 ORB High / Mid / Low">ORB 9:30</button>
               <button class="chip-toggle on" data-ov="signals">Signals</button>
               <button class="chip-toggle on" data-ov="trades">Trades</button>
               <button class="chip-toggle on" data-ov="volume">Vol</button>
@@ -446,32 +447,29 @@
       </section>
 
 
-      <!-- ==================== PAGE 12: REAL OPTION CHAIN & GREEKS TERMINAL (MIRRORED BROKER UI) ==================== -->
+      <!-- ==================== PAGE 12: REDESIGNED BROKER OPTION CHAIN & GREEKS TERMINAL ==================== -->
       <section id="page-options" class="page-view hidden">
-        <!-- Broker Top Header: Symbol Selector + Live Spot + Basket Toggle + Customise -->
         <div class="oc-header-card">
-          <div class="oc-top-row">
-            <div class="oc-sym-block">
-              <div class="oc-sym-select-wrap">
-                <select id="oc-symbol" class="oc-sym-sel" aria-label="Select Index Underlying">
-                  <option value="NIFTY">NIFTY 50</option>
-                  <option value="BANKNIFTY">BANKNIFTY</option>
-                  <option value="FINNIFTY">FINNIFTY</option>
-                  <option value="SENSEX">SENSEX</option>
-                  <option value="MIDCPNIFTY">MIDCPNIFTY</option>
-                </select>
-                <span id="oc-source-badge" class="badge b-neutral">AWAITING</span>
-              </div>
-              <div class="oc-spot-line">
-                <strong id="oc-hdr-spot" class="num" style="font-size:14.5px;">--</strong>
-                <span id="oc-hdr-chg" class="num muted">--</span>
-                <span id="oc-hdr-exch" class="muted" style="font-size:11px;font-weight:700;">NSE</span>
-              </div>
+          <div class="oc-top-row" style="margin-bottom:8px;">
+            <div class="oc-idx-pills" id="oc-idx-pills">
+              <button class="oc-pill-tab active" data-oc-idx="NIFTY">NIFTY</button>
+              <button class="oc-pill-tab" data-oc-idx="BANKNIFTY">BANKNIFTY</button>
+              <button class="oc-pill-tab" data-oc-idx="SENSEX">SENSEX</button>
+              <button class="oc-pill-tab" data-oc-idx="FINNIFTY">FINNIFTY</button>
+              <button class="oc-pill-tab" data-oc-idx="MIDCPNIFTY">MIDCPNIFTY</button>
             </div>
+            <select id="oc-symbol" class="hidden" aria-label="Select Index Underlying">
+              <option value="NIFTY">NIFTY 50</option>
+              <option value="BANKNIFTY">BANKNIFTY</option>
+              <option value="FINNIFTY">FINNIFTY</option>
+              <option value="SENSEX">SENSEX</option>
+              <option value="MIDCPNIFTY">MIDCPNIFTY</option>
+            </select>
 
-            <div class="flex" style="gap:8px;">
-              <div class="flex" style="gap:6px;">
-                <span style="font-size:12px;font-weight:700;">Basket</span>
+            <div class="flex" style="gap:7px;">
+              <span id="oc-source-badge" class="badge b-neutral">AWAITING</span>
+              <div class="flex" style="gap:5px;">
+                <span style="font-size:11.5px;font-weight:700;">Basket</span>
                 <label class="pill-switch" title="Toggle multi-leg Option Basket mode">
                   <input type="checkbox" id="chk-oc-basket" />
                   <span class="pill-slider"></span>
@@ -486,70 +484,83 @@
             </div>
           </div>
 
-          <!-- Broker Quick Chips: Options analytics · Scalper · Strategy -->
-          <div class="oc-action-chips">
-            <button id="btn-oc-analytics-toggle" class="oc-chip-btn active">Options analytics</button>
-            <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper &amp; Greeks</button>
+          <div class="oc-action-chips" style="margin-top:0;padding-top:8px;">
+            <div class="oc-spot-line" style="margin-right:6px;">
+              <strong id="oc-hdr-spot" class="num" style="font-size:15px;">--</strong>
+              <span id="oc-hdr-chg" class="num muted">--</span>
+              <span id="oc-hdr-exch" class="muted" style="font-size:10.5px;font-weight:700;">NSE</span>
+            </div>
+            <select id="oc-expiry" class="oc-exp-sel" aria-label="Select Expiry Date"></select>
+            <select id="oc-strike-range" class="oc-exp-sel" title="Number of strikes above &amp; below ATM">
+              <option value="6">ATM ±6</option>
+              <option value="10" selected>ATM ±10</option>
+              <option value="15">ATM ±15</option>
+              <option value="20">ATM ±20</option>
+            </select>
+            <div class="oc-preset-pills" id="oc-preset-pills">
+              <button class="oc-pill-tab active" data-oc-preset="LTP_OI">LTP &amp; OI</button>
+              <button class="oc-pill-tab" data-oc-preset="ALL_GREEKS">All Greeks</button>
+              <button class="oc-pill-tab" data-oc-preset="DEPTH_BUILDUP">Depth &amp; Buildup</button>
+            </div>
+            <button id="btn-oc-analytics-toggle" class="oc-chip-btn active">Analytics</button>
+            <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper</button>
             <button id="btn-oc-strategy" class="oc-chip-btn">◈ Spread Builder (<span id="oc-basket-count">0</span>)</button>
             <button id="btn-oc-spread-toggle" class="oc-chip-btn active" title="Toggle Auto-Spread Engine ON/OFF">Auto-Spread: ON</button>
             <span id="oc-updated-meta" class="num muted" style="font-size:10.5px;margin-left:auto;white-space:nowrap;">--</span>
           </div>
         </div>
 
-        <!-- Collapsible Options Analytics Strip (Controlled by "Show Options analytics" toggle) -->
         <div id="oc-analytics-wrap" style="margin-bottom:8px;">
-          <div class="oc-kpi-strip" id="oc-kpi-strip"></div>
-          <div id="oc-greeks-reco" class="panel row" style="padding:7px 10px;font-size:11.5px;"></div>
+          <div class="oc-summary-ribbon" id="oc-kpi-strip"></div>
+          <div id="oc-greeks-reco" class="panel row" style="padding:6px 10px;font-size:11.5px;"></div>
         </div>
 
-        <!-- Sub-Header Bar: < CALL | Expiry ⌄ · ⊙ ATM | PUT > -->
-        <div class="oc-subbar">
-          <div class="flex" style="gap:4px;">
-            <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">&lt; More</button>
-            <button id="btn-oc-scroll-in-call" class="oc-side-pill" title="Scroll Inward back toward LTP">LTP &gt;</button>
-          </div>
-          <div class="flex" style="gap:6px;">
-            <select id="oc-expiry" class="oc-exp-sel" aria-label="Select Expiry Date"></select>
-            <button id="btn-oc-jump-atm" class="oc-side-pill" title="Center vertically on Spot &amp; snap columns to LTP/OI">⊙ ATM</button>
-          </div>
-          <div class="flex" style="gap:4px;">
-            <button id="btn-oc-scroll-in-put" class="oc-side-pill" title="Scroll Inward back toward LTP">&lt; LTP</button>
-            <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">More &gt;</button>
+        <!-- DESKTOP (PC) UNIFIED FULL-WIDTH OPTION CHAIN TABLE -->
+        <div class="oc-desktop-wrap" id="oc-desktop-wrap">
+          <div class="oc-desk-scroll" id="oc-desk-scroll">
+            <table class="oc-desk-table">
+              <thead id="oc-desk-thead"></thead>
+              <tbody id="oc-desk-tbody"></tbody>
+            </table>
           </div>
         </div>
 
-        <!-- 3-Pane Synchronized Mirrored Option Chain with Permanently Fixed Column Header -->
-        <div class="oc-mirror-shell">
-          <div class="oc-pinned-hdr" id="oc-pinned-hdr">
-            <div class="oc-hdr-pane-call" id="oc-hdr-call">
-              <div class="oc-hdr-inner" id="oc-hdr-call-inner"></div>
+        <!-- MOBILE (<=960px) MIRRORED 3-PANE TOUCH OPTION CHAIN WITH PINNED FIXED HEADER -->
+        <div class="oc-mobile-wrap" id="oc-mobile-wrap">
+          <div class="oc-subbar">
+            <div class="flex" style="gap:4px;">
+              <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">&lt; More</button>
+              <button id="btn-oc-scroll-in-call" class="oc-side-pill" title="Scroll Inward back toward LTP">LTP &gt;</button>
             </div>
-            <div class="oc-hdr-pane-strike" id="oc-hdr-strike" title="Tap to snap back to LTP &amp; OI and center on Spot">Strike ⇄</div>
-            <div class="oc-hdr-pane-put" id="oc-hdr-put">
-              <div class="oc-hdr-inner" id="oc-hdr-put-inner"></div>
+            <div class="flex" style="gap:6px;">
+              <button id="btn-oc-jump-atm" class="oc-side-pill" title="Center vertically on Spot &amp; snap columns to LTP/OI">⊙ ATM</button>
             </div>
-          </div>
-          <div class="oc-vscroll" id="oc-vscroll">
-            <div class="oc-panes-grid" id="oc-panes-grid">
-              <div class="oc-pane-call" id="oc-pane-call">
-                <div class="oc-pane-inner" id="oc-call-inner"></div>
-              </div>
-              <div class="oc-pane-strike" id="oc-pane-strike">
-                <div class="oc-pane-inner" id="oc-strike-inner" style="width:100%;"></div>
-              </div>
-              <div class="oc-pane-put" id="oc-pane-put">
-                <div class="oc-pane-inner" id="oc-put-inner"></div>
-              </div>
+            <div class="flex" style="gap:4px;">
+              <button id="btn-oc-scroll-in-put" class="oc-side-pill" title="Scroll Inward back toward LTP">&lt; LTP</button>
+              <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">More &gt;</button>
             </div>
           </div>
+          <div class="oc-mirror-shell">
+            <div class="oc-pinned-hdr" id="oc-pinned-hdr">
+              <div class="oc-hdr-pane-call" id="oc-hdr-call"><div class="oc-hdr-inner" id="oc-hdr-call-inner"></div></div>
+              <div class="oc-hdr-pane-strike" id="oc-hdr-strike" title="Tap to snap back to LTP &amp; OI and center on Spot">Strike ⇄</div>
+              <div class="oc-hdr-pane-put" id="oc-hdr-put"><div class="oc-hdr-inner" id="oc-hdr-put-inner"></div></div>
+            </div>
+            <div class="oc-vscroll" id="oc-vscroll">
+              <div class="oc-panes-grid" id="oc-panes-grid">
+                <div class="oc-pane-call" id="oc-pane-call"><div class="oc-pane-inner" id="oc-call-inner"></div></div>
+                <div class="oc-pane-strike" id="oc-pane-strike"><div class="oc-pane-inner" id="oc-strike-inner" style="width:100%;"></div></div>
+                <div class="oc-pane-put" id="oc-pane-put"><div class="oc-pane-inner" id="oc-put-inner"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
 
-          <!-- Floating Basket Execution Bar (Shown when Basket Mode has legs) -->
-          <div id="oc-basket-bar" class="oc-basket-bar hidden">
-            <div id="oc-basket-summary" class="num" style="font-size:11.5px;font-weight:700;">0 legs selected</div>
-            <div class="flex">
-              <button id="btn-oc-basket-clear" class="btn btn-sm btn-ghost">Clear</button>
-              <button id="btn-oc-basket-exec" class="btn btn-sm btn-bull">Execute Basket</button>
-            </div>
+        <div id="oc-basket-bar" class="oc-basket-bar hidden" style="border:1px solid var(--accent-border);border-radius:var(--radius-md);margin-top:6px;">
+          <div id="oc-basket-summary" class="num" style="font-size:11.5px;font-weight:700;">0 legs selected</div>
+          <div class="flex">
+            <button id="btn-oc-basket-clear" class="btn btn-sm btn-ghost">Clear</button>
+            <button id="btn-oc-basket-exec" class="btn btn-sm btn-bull">Execute Basket</button>
           </div>
         </div>
       </section>
@@ -562,6 +573,12 @@
             <div class="page-sub">Fit-to-screen scrollable signal terminal · Exact IST Given Time + Real-Time Take / Skip Scenario Verdict</div>
           </div>
           <div class="flex">
+            <select id="sig-filter-strat" class="sel sel-sm">
+              <option value="ALL">All Strategies</option>
+              <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+              <option value="ORB_930_935">09:30–09:35 ORB</option>
+              <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+            </select>
             <select id="sig-filter-dir" class="sel sel-sm">
               <option value="ALL">All Directions</option>
               <option value="LONG">LONG Only</option>
@@ -602,10 +619,10 @@
               <table>
                 <thead>
                   <tr>
-                    <th>Given Time (IST)</th><th>Instrument</th><th>Dir / Tier</th>
-                    <th>Current Scenario (Take/Skip)</th><th>Quality</th>
-                    <th>Entry / LTP</th><th>SL</th><th>T1 / T2 / T3</th>
-                    <th>R:R</th><th>Suggested Qty</th><th>Status</th><th>Actions</th>
+                    <th>Close → Entry (IST)</th><th>Strategy / Setup</th><th>Dir / Tier</th>
+                    <th>Scenario</th><th>Real Option &amp; Greeks</th>
+                    <th>Spot Open / LTP</th><th>Spot SL &amp; T1–T3</th><th>Expected Opt Move (+50pt / T1)</th>
+                    <th>Status</th><th>Actions</th>
                   </tr>
                 </thead>
                 <tbody id="signals-tbody"></tbody>
@@ -623,12 +640,22 @@
                 <div id="sc-period-banner" class="num" style="font-size:12.5px;font-weight:800;margin-top:2px;">Awaiting 5m historical data…</div>
               </div>
               <div class="sc-controls-row">
-                <select id="sc-period-filter" class="sel sel-sm" title="Select evaluation time window">
+                <select id="sc-strat-filter" class="sel sel-sm" title="Filter scorecard by Strategy">
+                  <option value="ALL" selected>Strategy: All Active</option>
+                  <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+                  <option value="ORB_930_935">09:30–09:35 ORB</option>
+                  <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+                </select>
+                <select id="sc-period-filter" class="sel sel-sm" title="Select evaluation time window (auto-fetches if needed)">
                   <option value="ALL" selected>Period: All Loaded</option>
                   <option value="TODAY">Period: Today / Last Day</option>
-                  <option value="5D">Period: Last 5 Trading Days</option>
-                  <option value="15D">Period: Last 15 Trading Days</option>
-                  <option value="30D">Period: Last 30 Trading Days</option>
+                  <option value="5D">Period: Last 5 Days</option>
+                  <option value="15D">Period: Last 15 Days</option>
+                  <option value="30D">Period: Last 30 Days</option>
+                  <option value="90D">Period: Last 90 Days (Upstox)</option>
+                  <option value="180D">Period: Last 6 Months (Upstox)</option>
+                  <option value="365D">Period: Last 1 Year (Upstox)</option>
+                  <option value="730D">Period: Last 2 Years (Upstox)</option>
                 </select>
                 <select id="sc-exec-lens" class="sel sel-sm" title="Choose Option Strategy Lens (Greeks Adjusted)">
                   <option value="SINGLE_OPT" selected>Lens: Single Option Buyer</option>
@@ -648,7 +675,7 @@
                   <option value="3">3 Lots</option>
                   <option value="5">5 Lots</option>
                 </select>
-                <button id="btn-sc-load-30d" class="btn btn-sm btn-ghost" title="Fetch full 30-day 5m history for deeper effectiveness audit">Load 30D</button>
+                <span id="sc-autoload-status" class="badge b-neutral hidden" style="font-size:10.5px;">Loading…</span>
               </div>
             </div>
 
@@ -889,10 +916,21 @@
               </select>
             </div>
             <div>
+              <label class="field-lbl">Signal Strategy to Test</label>
+              <select id="bt-strategy" class="sel" style="margin-bottom:6px;">
+                <option value="SUPERTREND_PRO_V2" selected>Supertrend Pro V2</option>
+                <option value="ORB_930_935">09:30–09:35 ORB (Breakout + Rejections)</option>
+                <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+                <option value="ALL">All 3 Strategies Combined</option>
+              </select>
               <label class="field-lbl">Historical 5m Data Window</label>
               <select id="bt-range" class="sel">
-                <option value="30" selected>Last 30 Days (1mo 5m)</option>
-                <option value="55">Last 55 Days (Max 5m)</option>
+                <option value="30" selected>Last 30 Days (1M 5m)</option>
+                <option value="55">Last 55 Days (Max Yahoo / Upstox)</option>
+                <option value="90">Last 90 Days (3M · Upstox V3)</option>
+                <option value="180">Last 180 Days (6M · Upstox V3)</option>
+                <option value="365">Last 1 Year (365D · Upstox V3)</option>
+                <option value="730">Last 2 Years (730D · Upstox V3)</option>
                 <option value="15">Last 15 Days</option>
                 <option value="5">Last 5 Days</option>
                 <option value="LOADED">Use Currently Loaded Bars</option>
@@ -1290,6 +1328,8 @@
               <label class="row" style="padding:6px 0;"><span>Supertrend Pro Primary Engine (1:1 Pine V2)</span><input type="checkbox" id="eng-supertrend" /></label>
               <label class="row" style="padding:6px 0;"><span>Clean Levels — 5m Intraday Playbook</span><input type="checkbox" id="eng-cleanLevelsIntraday" /></label>
               <label class="row" style="padding:6px 0;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
+              <label class="row" style="padding:6px 0;"><span>09:30–09:35 5m ORB Strategy (Breakout + Post-Breakout &amp; Pre-Momentum Rejections)</span><input type="checkbox" id="eng-orb930" checked /></label>
+              <label class="row" style="padding:6px 0;"><span>VWAP Price Action Strategy (Pullback, Reclaim &amp; EMA 8/13 Confluence)</span><input type="checkbox" id="eng-vwapPA" checked /></label>
             </div>
 
             <!-- 7. Risk Management -->
@@ -1721,6 +1761,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.3.0"></script>
+  <script type="module" src="./js/app.js?v=3.4.0"></script>
 </body>
 </html>

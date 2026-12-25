@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.3.0):
+// Cloudflare Worker (Production v3.4.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -64,7 +64,8 @@ const QUOTE_CACHE_TTL_MS = 350;
 const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
 const OI_BASE_CACHE = new Map();
-const NSE_OC_CACHE = new Map(); // key -> { ts, payload }
+const NSE_OC_CACHE = new Map();
+const UPSTOX_EXPIRY_CACHE = new Map(); // key -> { ts, payload }
 const NSE_OC_CACHE_TTL_MS = 8000;
 let runtimeUpstoxToken = null;
 
@@ -417,49 +418,94 @@ async function fetchUpstoxBatchLtp(env, instrumentKeys = []) {
   return byKey;
 }
 
-async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days = null }) {
+async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days = null, fromDateOverride = '', toDateOverride = '' }) {
   const token = await getUpstoxToken(env);
   if (!token) return { ok: false, status: 503, error: 'Upstox token not configured. Add your free Analytics Token in Settings -> 2. Upstox Free API.' };
   if (!instrumentKey) return { ok: false, status: 400, error: 'Missing instrument_key.' };
 
   const iv = String(interval || '5m').toLowerCase();
-  let unit = 'minutes', step = 5, defDays = 25, includeIntraday = true;
-  if (iv === '1m') { unit = 'minutes'; step = 1; defDays = 7; }
-  else if (iv === '5m') { unit = 'minutes'; step = 5; defDays = 25; }
-  else if (iv === '15m') { unit = 'minutes'; step = 15; defDays = 60; }
-  else if (iv === '60m' || iv === '1h') { unit = 'hours'; step = 1; defDays = 180; }
-  else if (iv === '1d' || iv === 'day') { unit = 'days'; step = 1; defDays = 500; includeIntraday = false; }
+  let unit = 'minutes', step = 5, defDays = 25, chunkDays = 27, includeIntraday = true;
+  if (iv === '1m') { unit = 'minutes'; step = 1; defDays = 7; chunkDays = 25; }
+  else if (iv === '5m') { unit = 'minutes'; step = 5; defDays = 25; chunkDays = 27; }
+  else if (iv === '15m') { unit = 'minutes'; step = 15; defDays = 60; chunkDays = 27; }
+  else if (iv === '60m' || iv === '1h') { unit = 'hours'; step = 1; defDays = 180; chunkDays = 84; }
+  else if (iv === '1d' || iv === 'day') { unit = 'days'; step = 1; defDays = 500; chunkDays = 360; includeIntraday = false; }
 
-  const reqDays = Math.max(3, Math.min(730, Number(days) || defDays));
   const istNow = new Date(Date.now() + 19800000);
-  const toDate = istNow.toISOString().slice(0, 10);
-  const fromDate = new Date(istNow.getTime() - reqDays * 86400000).toISOString().slice(0, 10);
-  const encKey = encodeURIComponent(instrumentKey);
-  const hdrs = upstoxHeaders(token);
+  const toUtc = toDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(toDateOverride)
+    ? new Date(`${toDateOverride}T00:00:00Z`)
+    : new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
+  const reqDays = Math.max(3, Math.min(730, Number(days) || defDays));
+  const fromUtc = fromDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(fromDateOverride)
+    ? new Date(`${fromDateOverride}T00:00:00Z`)
+    : new Date(toUtc.getTime() - reqDays * 86400000);
 
-  const histUrl = `${UPSTOX_BASE}/v3/historical-candle/${encKey}/${unit}/${step}/${toDate}/${fromDate}`;
-  const intraUrl = `${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`;
-  const [histRes, intraRes] = await Promise.all([
-    fetch(histUrl, { headers: hdrs }).then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d }))).catch((e) => ({ ok: false, status: 502, d: { errors: [{ message: e.message }] } })),
-    includeIntraday
-      ? fetch(intraUrl, { headers: hdrs }).then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d }))).catch(() => ({ ok: false, status: 0, d: null }))
-      : Promise.resolve({ ok: false, status: 0, d: null })
-  ]);
-
-  const rawHist = (histRes.ok && histRes.d?.status === 'success' && Array.isArray(histRes.d?.data?.candles)) ? histRes.d.data.candles : [];
-  const rawIntra = (intraRes.ok && intraRes.d?.status === 'success' && Array.isArray(intraRes.d?.data?.candles)) ? intraRes.d.data.candles : [];
-  if (!rawHist.length && !rawIntra.length) {
-    return { ok: false, status: histRes.status || 502, error: histRes.d?.errors?.[0]?.message || histRes.d?.message || `Upstox Candles HTTP ${histRes.status}` };
+  const chunks = [];
+  let cursorEnd = toUtc.getTime();
+  const minStart = fromUtc.getTime();
+  while (cursorEnd >= minStart && chunks.length < 30) {
+    const cursorStart = Math.max(minStart, cursorEnd - chunkDays * 86400000);
+    chunks.push({ from: new Date(cursorStart).toISOString().slice(0, 10), to: new Date(cursorEnd).toISOString().slice(0, 10) });
+    cursorEnd = cursorStart - 86400000;
   }
 
+  const encKey = encodeURIComponent(instrumentKey);
+  const hdrs = upstoxHeaders(token);
+  const allRaw = [];
+  let lastErr = '';
+
+  for (let b = 0; b < chunks.length; b += 5) {
+    const batch = chunks.slice(b, b + 5);
+    const settled = await Promise.all(batch.map(async (ch) => {
+      try {
+        const r = await fetch(`${UPSTOX_BASE}/v3/historical-candle/${encKey}/${unit}/${step}/${ch.to}/${ch.from}`, { headers: hdrs });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d?.status === 'success' && Array.isArray(d?.data?.candles)) return { ok: true, candles: d.data.candles };
+        return { ok: false, error: d?.errors?.[0]?.message || d?.message || `HTTP ${r.status}` };
+      } catch (e) { return { ok: false, error: e.message }; }
+    }));
+    for (const item of settled) {
+      if (item.ok) allRaw.push(...item.candles);
+      else if (item.error) lastErr = item.error;
+    }
+  }
+
+  if (includeIntraday && !toDateOverride) {
+    try {
+      const ir = await fetch(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`, { headers: hdrs });
+      const id = await ir.json().catch(() => ({}));
+      if (ir.ok && id?.status === 'success' && Array.isArray(id?.data?.candles)) allRaw.push(...id.data.candles);
+    } catch (_) {}
+  }
+
+  if (!allRaw.length) return { ok: false, status: 502, error: lastErr || 'No Upstox V3 candles returned.' };
+
   const byTs = new Map();
-  for (const row of [...rawHist, ...rawIntra]) {
+  for (const row of allRaw) {
     const ts = Date.parse(row[0]);
     if (!Number.isFinite(ts)) continue;
     byTs.set(ts, { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, oi: Number(row[6]) || 0 });
   }
   const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({ ...b, confirmed: idx < arr.length - 1 }));
-  return { ok: true, status: 200, source: 'LIVE (Upstox Free API)', bars, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
+  return { ok: true, status: 200, source: 'LIVE (Upstox Free API V3)', bars, chunksFetched: chunks.length, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
+}
+
+async function fetchUpstoxLiveExpiries(env, symbol) {
+  const token = await getUpstoxToken(env);
+  if (!token) return { ok: false, status: 503, error: 'Upstox token not configured.' };
+  const sym = String(symbol || 'NIFTY').toUpperCase();
+  const instKey = SYMBOL_TO_UPSTOX_INDEX[sym];
+  if (!instKey) return { ok: false, status: 400, error: `Unsupported symbol: ${sym}` };
+  const cached = UPSTOX_EXPIRY_CACHE.get(sym);
+  if (cached && (Date.now() - cached.ts) < 6 * 3600 * 1000) return { ...cached.payload, cached: true };
+  const r = await fetch(`${UPSTOX_BASE}/v2/option/contract?instrument_key=${encodeURIComponent(instKey)}`, { headers: upstoxHeaders(token) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d?.status !== 'success' || !Array.isArray(d?.data)) return { ok: false, status: r.status || 502, error: d?.errors?.[0]?.message || `Upstox expiries HTTP ${r.status}` };
+  const isoSet = new Set();
+  for (const item of d.data) { if (item?.expiry && /^\d{4}-\d{2}-\d{2}$/.test(item.expiry)) isoSet.add(item.expiry); }
+  const payload = { ok: true, status: 200, symbol: sym, expiries: Array.from(isoSet).sort().slice(0, 8).map((iso) => ({ isoDate: iso, expiryCode: isoToExpiryCode(iso) })), timestamp: Date.now() };
+  UPSTOX_EXPIRY_CACHE.set(sym, { ts: Date.now(), payload });
+  return payload;
 }
 
 /* ---------- Server-Side Supertrend Pro V2 Engine (Exact Pine V2 Rules for Closed-App Cron Trading) ---------- */
@@ -1273,7 +1319,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.3.0',
+        version: '3.4.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1444,7 +1490,18 @@ export default {
     }
 
     if (u.pathname === '/api/upstox/candles' && request.method === 'GET') {
-      const out = await fetchUpstoxCandlesV3(env, { instrumentKey: u.searchParams.get('instrument_key') || '', interval: u.searchParams.get('interval') || '5m', days: u.searchParams.get('days') ? Number(u.searchParams.get('days')) : null });
+      const out = await fetchUpstoxCandlesV3(env, {
+        instrumentKey: u.searchParams.get('instrument_key') || '',
+        interval: u.searchParams.get('interval') || '5m',
+        days: u.searchParams.get('days') ? Number(u.searchParams.get('days')) : null,
+        fromDateOverride: u.searchParams.get('from') || '',
+        toDateOverride: u.searchParams.get('to') || ''
+      });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/upstox/expiries' && request.method === 'GET') {
+      const out = await fetchUpstoxLiveExpiries(env, (u.searchParams.get('symbol') || 'NIFTY').toUpperCase());
       return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
 

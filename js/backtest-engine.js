@@ -94,26 +94,29 @@ export function simulateSLModel({
     }
     if (slCalc.fallbackUsed) fallbackCount++;
 
-    const entry = r(bars[i].close);
-    const initialSL = r(slCalc.sl);
-    const riskPts = r(slCalc.dist);
-    const targetUnit = targetMode === 'FIXED_ATR' ? slCalc.baselineDist : slCalc.dist;
+    const nextBar = bars[i + 1];
+    const sameDayNext = nextBar && (getISTParts(nextBar.time).dateKey === getISTParts(bars[i].time).dateKey);
+    const entryIdx = sameDayNext ? (i + 1) : i;
+    const entry = r(sameDayNext ? nextBar.open : bars[i].close);
+    let initialSL = r(slCalc.sl);
+    let riskPts = r(isLong ? (entry - initialSL) : (initialSL - entry));
+    if (!Number.isFinite(riskPts) || riskPts < Math.max(0.5, (atrVal || 1) * 0.2)) {
+      riskPts = r(Math.max(slCalc.dist, (atrVal || 1) * 0.5));
+      initialSL = r(isLong ? (entry - riskPts) : (entry + riskPts));
+    }
+    const targetUnit = targetMode === 'FIXED_ATR' ? slCalc.baselineDist : riskPts;
 
     const t1 = r(isLong ? entry + targetUnit * cfg.t1R : entry - targetUnit * cfg.t1R);
     const t2 = r(isLong ? entry + targetUnit * cfg.t2R : entry - targetUnit * cfg.t2R);
     const t3 = r(isLong ? entry + targetUnit * cfg.t3R : entry - targetUnit * cfg.t3R);
 
     let currentSL = initialSL;
-    let hitT1 = false;
-    let hitT2 = false;
-    let hitT3 = false;
-    let exitPrice = null;
-    let exitReason = null;
-    let exitBarIdx = bars.length - 1;
-    const entryDay = getISTParts(bars[i].time).dateKey;
+    let hitT1 = false, hitT2 = false, hitT3 = false;
+    let exitPrice = null, exitReason = null, exitBarIdx = bars.length - 1;
+    const entryDay = getISTParts(bars[entryIdx].time).dateKey;
+    const scanStart = sameDayNext ? entryIdx : (i + 1);
 
-    // Step forward bar by bar strictly AFTER signal candle i (zero lookahead!)
-    for (let j = i + 1; j < bars.length; j++) {
+    for (let j = scanStart; j < bars.length; j++) {
       const b = bars[j];
       const { dateKey, minutes } = getISTParts(b.time);
 
@@ -326,6 +329,17 @@ export function simulateSLModel({
 /**
  * Run ALL selected SL models on the exact same historical 5m bars & confirmed signals.
  */
+
+function collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, strategyFilter = 'SUPERTREND_PRO_V2') {
+  const stRes = collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, options.strategyFilter || 'SUPERTREND_PRO_V2');
+  const sf = String(strategyFilter || 'SUPERTREND_PRO_V2').toUpperCase();
+  if (sf === 'SUPERTREND_PRO_V2') return { signals: stRes.signals, series: stRes.series };
+  if (sf === 'ORB_930_935') return { signals: evaluateORB930Strategy(instrument, bars5m, evalCfg).signals, series: stRes.series };
+  if (sf === 'VWAP_PRICE_ACTION') return { signals: evaluateVwapPriceActionStrategy(instrument, bars5m, evalCfg).signals, series: stRes.series };
+  const merged = [...stRes.signals, ...evaluateORB930Strategy(instrument, bars5m, evalCfg).signals, ...evaluateVwapPriceActionStrategy(instrument, bars5m, evalCfg).signals].sort((a, b) => a.timestamp - b.timestamp);
+  return { signals: merged, series: stRes.series };
+}
+
 export function runMultiModelBacktest({
   instrument,
   bars5m,
@@ -340,7 +354,7 @@ export function runMultiModelBacktest({
   const htf = Array.isArray(bars60m) && bars60m.length ? bars60m : resampleToHTF(bars5m, 60);
   // Always evaluate baseline signals once (exact same signal timestamps for every SL model)
   const evalCfg = { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfg, slModel: 'ATR_BASELINE' };
-  const stRes = evaluateSupertrendStrategy(instrument, bars5m, htf, evalCfg);
+  const stRes = collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, options.strategyFilter || 'SUPERTREND_PRO_V2');
 
   const selectedIds = Array.isArray(modelIds) && modelIds.length
     ? modelIds
@@ -519,7 +533,7 @@ export function runStructureComparisonBacktest({ instrument, bars5m, bars60m = n
   if (!Array.isArray(bars5m) || bars5m.length < 30) return { ok: false, reason: 'Need at least 30 historical 5m bars.' };
   const htf = Array.isArray(bars60m) && bars60m.length ? bars60m : resampleToHTF(bars5m, 60);
   const evalCfg = { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfg, slModel: 'ATR_BASELINE' };
-  const stRes = evaluateSupertrendStrategy(instrument, bars5m, htf, evalCfg);
+  const stRes = collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, options.strategyFilter || 'SUPERTREND_PRO_V2');
   const baseSim = simulateSLModel({ slModelId, instrument, bars: bars5m, signals: stRes.signals, series: stRes.series, strategyCfg: evalCfg, options: { ...options, optionDelta: 0.55 } });
 
   const lots = Math.max(1, Number(options.lots) || 1);

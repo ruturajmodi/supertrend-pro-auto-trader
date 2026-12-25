@@ -688,13 +688,29 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
       const precision = instrument.precision ?? 2;
       const r = (v) => Number(v.toFixed(precision));
 
-      const entry = r(b.close);
-      const sl = r(slCalc.sl);
-      const t1 = r(isL ? b.close + targetUnit * cfg.t1R : b.close - targetUnit * cfg.t1R);
-      const t2 = r(isL ? b.close + targetUnit * cfg.t2R : b.close - targetUnit * cfg.t2R);
-      const t3 = r(isL ? b.close + targetUnit * cfg.t3R : b.close - targetUnit * cfg.t3R);
+      // Next-Candle Open Entry Rule: signal on 09:30–09:35 candle close enters at 09:35:01 (next bar Open)
+      const nextBar = (i + 1 < n) ? bars[i + 1] : null;
+      const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === getISTInfo(b.time).dateKey);
+      const rawEntryPx = sameDayNext ? nextBar.open : b.close;
+      const entryBarIndex = sameDayNext ? (i + 1) : i;
+      const signalCloseTime = b.time + 5 * 60 * 1000;
+      const entryTime = signalCloseTime + 1000;
 
-      const baseStrike = Math.round((b.close - cfg.basisAdj) / cfg.strikeStp) * cfg.strikeStp;
+      let finalSlVal = slCalc.sl;
+      let finalDist = isL ? (rawEntryPx - finalSlVal) : (finalSlVal - rawEntryPx);
+      if (!Number.isFinite(finalDist) || finalDist < Math.max(0.5, (atrV[i] || 1) * 0.2)) {
+        finalDist = Math.max(sigDist, (atrV[i] || 1) * 0.5);
+        finalSlVal = isL ? (rawEntryPx - finalDist) : (rawEntryPx + finalDist);
+      }
+      const effTargetUnit = cfg.targetMode === 'FIXED_ATR' ? baselineDist : finalDist;
+
+      const entry = r(rawEntryPx);
+      const sl = r(finalSlVal);
+      const t1 = r(isL ? rawEntryPx + effTargetUnit * cfg.t1R : rawEntryPx - effTargetUnit * cfg.t1R);
+      const t2 = r(isL ? rawEntryPx + effTargetUnit * cfg.t2R : rawEntryPx - effTargetUnit * cfg.t2R);
+      const t3 = r(isL ? rawEntryPx + effTargetUnit * cfg.t3R : rawEntryPx - effTargetUnit * cfg.t3R);
+
+      const baseStrike = Math.round((rawEntryPx - cfg.basisAdj) / cfg.strikeStp) * cfg.strikeStp;
       const shift = cfg.strikeMode === '1-step ITM' ? -1 : cfg.strikeMode === '1-step OTM' ? 1 : 0;
       const refStrike = isL ? baseStrike + shift * cfg.strikeStp : baseStrike - shift * cfg.strikeStp;
 
@@ -704,6 +720,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
         signals.push({
           id: signalId,
           strategyId: 'SUPERTREND_PRO_V2',
+          strategyTag: 'ST',
           instrument: instrument.symbol,
           category: instrument.category,
           direction: isL ? 'LONG' : 'SHORT',
@@ -711,8 +728,12 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
           tier: isRv ? 'REVERSAL' : (isStrong ? 'STRONG' : 'NORMAL'),
           setup: SETUP_NAMES[setupIdx],
           timestamp: b.time,
+          signalCloseTime,
+          entryTime,
           barIndex: i,
+          entryBarIndex,
           confirmed: isConfirmed,
+          signalClosePrice: r(b.close),
           entry,
           sl,
           t1,
@@ -782,6 +803,277 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
       bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV, atr: atrV
     }
   };
+}
+
+
+/**
+ * STRATEGY 2: 09:30–09:35 5-Min ORB Strategy (`ORB_930_935`)
+ * 3 Setups:
+ *  1) ORB_BREAKOUT         — Clean momentum candle closing above ORB_HIGH (LONG) / below ORB_LOW (SHORT)
+ *  2) ORB_RETEST_REJECTION — Rejection at the ORB line AFTER breakout (pullback retest & bounce off ORB_HIGH/ORB_LOW)
+ *  3) ORB_LINE_REJECTION   — Rejection at the ORB line BEFORE momentum holds (liquidity sweep / fakeout reversal)
+ * Entry executes strictly on next candle open (HH:MM:01).
+ */
+export function evaluateORB930Strategy(instrument, bars, userCfg = {}) {
+  const cfg = { ...DEFAULT_STRATEGY_CONFIG, strikeStp: instrument?.strikeStep || 50, maxOrbTradesPerSide: 1, wideRangeAtrMult: 1.8, ...userCfg };
+  const n = Array.isArray(bars) ? bars.length : 0;
+  if (n < 5) return { signals: [], orbRanges: [], latestOrb: null };
+
+  const closes = bars.map((b) => b.close);
+  const ema8 = calcEMA(closes, 8);
+  const ema13 = calcEMA(closes, 13);
+  const atrV = calcATR(bars, cfg.atrLen || 14);
+  const { adx } = calcDMI(bars, cfg.adxLen || 14);
+  const rsiV = calcRSI(closes, 14);
+  const chartVwap = calcChartSessionVWAP(bars);
+  const precision = instrument?.precision ?? 2;
+  const r = (v) => Number(v.toFixed(precision));
+
+  const orbByDay = new Map();
+  for (let i = 0; i < n; i++) {
+    const b = bars[i];
+    const info = getISTInfo(b.time);
+    if (info.minutes === 570) {
+      const mid = (b.high + b.low) / 2;
+      orbByDay.set(info.dateKey, { date: info.dateKey, barIndex: i, barTime: b.time, high: r(b.high), low: r(b.low), mid: r(mid), range: r(b.high - b.low) });
+    }
+  }
+
+  const signals = [];
+  const seenIds = new Set();
+  const dayState = new Map();
+
+  for (let i = 1; i < n; i++) {
+    const b = bars[i];
+    if (b.confirmed === false) continue;
+    const info = getISTInfo(b.time);
+    const orb = orbByDay.get(info.dateKey);
+    if (!orb || i <= orb.barIndex || info.minutes < 575 || info.minutes > 885) continue;
+
+    let ds = dayState.get(info.dateKey);
+    if (!ds) {
+      ds = { longCount: 0, shortCount: 0, brokeUp: false, brokeDn: false, brokeUpBar: -1, brokeDnBar: -1, lastSigBar: -999 };
+      dayState.set(info.dateKey, ds);
+    }
+
+    const atr = Number.isFinite(atrV[i]) && atrV[i] > 0 ? atrV[i] : Math.max(10, orb.range * 0.5);
+    const barRng = Math.max(0.05, b.high - b.low);
+    const bodyPct = (Math.abs(b.close - b.open) / barRng) * 100;
+    const upperWickPct = ((b.high - Math.max(b.open, b.close)) / barRng) * 100;
+    const lowerWickPct = ((Math.min(b.open, b.close) - b.low) / barRng) * 100;
+    const closeLoc = ((b.close - b.low) / barRng) * 100;
+    const bullBar = b.close > b.open;
+    const bearBar = b.close < b.open;
+    const lineTol = atr * 0.22;
+    const prevB = bars[i - 1];
+    const wideOrb = orb.range > atr * cfg.wideRangeAtrMult;
+
+    let chosen = null;
+
+    // 1. ORB_BREAKOUT
+    if (!ds.brokeUp && b.close > orb.high && bullBar && bodyPct >= 45 && closeLoc >= 60 && ds.longCount < cfg.maxOrbTradesPerSide) {
+      ds.brokeUp = true; ds.brokeUpBar = i;
+      const rawSL = wideOrb ? (orb.mid - atr * 0.15) : Math.max(orb.low - atr * 0.1, b.close - atr * 1.5);
+      chosen = { isLong: true, setup: 'ORB_BREAKOUT', tier: (bodyPct >= 62 && (adx[i] || 0) >= 18) ? 'STRONG' : 'NORMAL', rawSL, qualityScore: 5, note: 'Clean 09:30–09:35 ORB Upside Breakout' };
+    } else if (!ds.brokeDn && b.close < orb.low && bearBar && bodyPct >= 45 && closeLoc <= 40 && ds.shortCount < cfg.maxOrbTradesPerSide) {
+      ds.brokeDn = true; ds.brokeDnBar = i;
+      const rawSL = wideOrb ? (orb.mid + atr * 0.15) : Math.min(orb.high + atr * 0.1, b.close + atr * 1.5);
+      chosen = { isLong: false, setup: 'ORB_BREAKOUT', tier: (bodyPct >= 62 && (adx[i] || 0) >= 18) ? 'STRONG' : 'NORMAL', rawSL, qualityScore: 5, note: 'Clean 09:30–09:35 ORB Downside Breakout' };
+    }
+
+    if (!ds.brokeUp && b.close > orb.high) { ds.brokeUp = true; ds.brokeUpBar = i; }
+    if (!ds.brokeDn && b.close < orb.low)  { ds.brokeDn = true; ds.brokeDnBar = i; }
+
+    // 2. ORB_RETEST_REJECTION (Post-Breakout rejection at ORB line)
+    if (!chosen && (i - ds.lastSigBar) >= 2) {
+      if (ds.brokeUp && i > ds.brokeUpBar && b.low <= (orb.high + lineTol) && b.close > orb.high && (bullBar || lowerWickPct >= 35) && ds.longCount < cfg.maxOrbTradesPerSide) {
+        chosen = { isLong: true, setup: 'ORB_RETEST_REJECTION', tier: lowerWickPct >= 40 ? 'STRONG' : 'NORMAL', rawSL: Math.min(b.low, orb.high) - atr * 0.18, qualityScore: 6, note: 'Post-Breakout Retest Rejection at ORB High' };
+      } else if (ds.brokeDn && i > ds.brokeDnBar && b.high >= (orb.low - lineTol) && b.close < orb.low && (bearBar || upperWickPct >= 35) && ds.shortCount < cfg.maxOrbTradesPerSide) {
+        chosen = { isLong: false, setup: 'ORB_RETEST_REJECTION', tier: upperWickPct >= 40 ? 'STRONG' : 'NORMAL', rawSL: Math.max(b.high, orb.low) + atr * 0.18, qualityScore: 6, note: 'Post-Breakout Retest Rejection at ORB Low' };
+      }
+    }
+
+    // 3. ORB_LINE_REJECTION (Pre-Momentum / Fakeout rejection at ORB line)
+    if (!chosen && (i - ds.lastSigBar) >= 2) {
+      const sweptHighReject = (b.high >= orb.high - lineTol * 0.35) && b.close < orb.high && (
+        (upperWickPct >= 38 && (bearBar || closeLoc <= 42)) ||
+        (prevB.close > orb.high && b.close < orb.high && bearBar && bodyPct >= 45)
+      );
+      const sweptLowReject = (b.low <= orb.low + lineTol * 0.35) && b.close > orb.low && (
+        (lowerWickPct >= 38 && (bullBar || closeLoc >= 58)) ||
+        (prevB.close < orb.low && b.close > orb.low && bullBar && bodyPct >= 45)
+      );
+      if (sweptHighReject && ds.shortCount < cfg.maxOrbTradesPerSide) {
+        chosen = { isLong: false, setup: 'ORB_LINE_REJECTION', tier: upperWickPct >= 48 ? 'STRONG' : 'REVERSAL', rawSL: Math.max(b.high, orb.high) + atr * 0.18, qualityScore: 5, note: 'Pre-Momentum / Fakeout Rejection at ORB High' };
+      } else if (sweptLowReject && ds.longCount < cfg.maxOrbTradesPerSide) {
+        chosen = { isLong: true, setup: 'ORB_LINE_REJECTION', tier: lowerWickPct >= 48 ? 'STRONG' : 'REVERSAL', rawSL: Math.min(b.low, orb.low) - atr * 0.18, qualityScore: 5, note: 'Pre-Momentum / Fakeout Rejection at ORB Low' };
+      }
+    }
+
+    if (!chosen) continue;
+
+    const nextBar = (i + 1 < n) ? bars[i + 1] : null;
+    const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === info.dateKey);
+    const rawEntry = sameDayNext ? nextBar.open : b.close;
+    const entryBarIndex = sameDayNext ? (i + 1) : i;
+    const signalCloseTime = b.time + 5 * 60 * 1000;
+    const entryTime = signalCloseTime + 1000;
+
+    let dist = chosen.isLong ? (rawEntry - chosen.rawSL) : (chosen.rawSL - rawEntry);
+    const minSlDist = Math.max(1, atr * 0.45), maxSlDist = Math.max(minSlDist + 1, atr * 1.65);
+    if (!Number.isFinite(dist) || dist < minSlDist) dist = Math.max(minSlDist, atr * 0.85);
+    if (dist > maxSlDist) dist = maxSlDist;
+
+    const finalSL = chosen.isLong ? (rawEntry - dist) : (rawEntry + dist);
+    const t1 = chosen.isLong ? (rawEntry + dist * cfg.t1R) : (rawEntry - dist * cfg.t1R);
+    const t2 = chosen.isLong ? (rawEntry + dist * cfg.t2R) : (rawEntry - dist * cfg.t2R);
+    const t3 = chosen.isLong ? (rawEntry + dist * cfg.t3R) : (rawEntry - dist * cfg.t3R);
+    const baseStrike = Math.round(rawEntry / cfg.strikeStp) * cfg.strikeStp;
+    const sigId = `${instrument.symbol}_${b.time}_ORB_${chosen.isLong ? 'LONG' : 'SHORT'}_${chosen.setup}`;
+    if (seenIds.has(sigId)) continue;
+    seenIds.add(sigId);
+
+    if (chosen.isLong) ds.longCount++; else ds.shortCount++;
+    ds.lastSigBar = i;
+
+    const vwapVal = chartVwap.values[i];
+    const vwapAligned = Number.isFinite(vwapVal) ? (chosen.isLong ? b.close >= vwapVal : b.close <= vwapVal) : true;
+    const emaAligned = Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (chosen.isLong ? ema8[i] >= ema13[i] : ema8[i] <= ema13[i]) : true;
+    const score = Math.min(6, chosen.qualityScore + (vwapAligned ? 1 : 0));
+
+    signals.push({
+      id: sigId, strategyId: 'ORB_930_935', strategyTag: 'ORB', instrument: instrument.symbol, category: instrument.category,
+      direction: chosen.isLong ? 'LONG' : 'SHORT', optionBias: chosen.isLong ? 'CE' : 'PE',
+      tier: chosen.tier, setup: chosen.setup, timestamp: b.time, signalCloseTime, entryTime,
+      barIndex: i, entryBarIndex, confirmed: true, signalClosePrice: r(b.close),
+      entry: r(rawEntry), sl: r(finalSL), t1: r(t1), t2: r(t2), t3: r(t3),
+      riskDistance: r(dist), slModel: wideOrb ? 'ORB_MID_GUARD' : 'ORB_STRUCT',
+      riskReward: `1:${cfg.t1R} / 1:${cfg.t2R} / 1:${cfg.t3R}`, refStrike: baseStrike, orbRef: orb,
+      quality: {
+        score, maxScore: 6, label: `${score}/6`, trendOk: emaAligned, htfOk: vwapAligned,
+        adx: Number((adx[i] || 0).toFixed(2)), atr: Number(atr.toFixed(2)), rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
+        ema8Bias: Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (ema8[i] >= ema13[i] ? 'BULL' : 'BEAR') : 'N/A',
+        atrState: wideOrb ? 'WIDE_ORB' : 'NORMAL',
+        vwapState: !Number.isFinite(vwapVal) ? 'N/A' : (b.close >= vwapVal ? 'BULLISH' : 'BEARISH'),
+        momentumOk: true, extOk: true, note: chosen.note
+      }
+    });
+  }
+
+  const orbRanges = Array.from(orbByDay.values()).sort((a, b) => a.barTime - b.barTime);
+  return { signals, orbRanges, latestOrb: orbRanges.length ? orbRanges[orbRanges.length - 1] : null };
+}
+
+/**
+ * STRATEGY 3: VWAP Price Action Strategy (`VWAP_PRICE_ACTION`)
+ * 3 Setups: VWAP_EMA_CONFLUENCE, VWAP_PULLBACK, VWAP_RECLAIM
+ */
+export function evaluateVwapPriceActionStrategy(instrument, bars, userCfg = {}) {
+  const cfg = { ...DEFAULT_STRATEGY_CONFIG, strikeStp: instrument?.strikeStep || 50, gapBars: 4, ...userCfg };
+  const n = Array.isArray(bars) ? bars.length : 0;
+  if (n < 15) return { signals: [], vwapIsTwap: false };
+
+  const closes = bars.map((b) => b.close);
+  const ema8 = calcEMA(closes, 8);
+  const ema13 = calcEMA(closes, 13);
+  const atrV = calcATR(bars, cfg.atrLen || 14);
+  const { adx } = calcDMI(bars, cfg.adxLen || 14);
+  const rsiV = calcRSI(closes, 14);
+  const chartVwap = calcChartSessionVWAP(bars);
+  const vwap = chartVwap.values;
+  const precision = instrument?.precision ?? 2;
+  const r = (v) => Number(v.toFixed(precision));
+
+  const signals = [];
+  const seenIds = new Set();
+  let lastLongBar = -999, lastShortBar = -999;
+
+  for (let i = 3; i < n; i++) {
+    const b = bars[i];
+    if (b.confirmed === false) continue;
+    const info = getISTInfo(b.time);
+    if (info.minutes < 570 || info.minutes > 900) continue;
+    const vw = vwap[i];
+    if (!Number.isFinite(vw) || !Number.isFinite(atrV[i]) || atrV[i] <= 0) continue;
+    if (getISTInfo(bars[i - 1].time).dateKey !== info.dateKey) continue;
+
+    const atr = atrV[i];
+    const barRng = Math.max(0.05, b.high - b.low);
+    const bodyPct = (Math.abs(b.close - b.open) / barRng) * 100;
+    const upperWickPct = ((b.high - Math.max(b.open, b.close)) / barRng) * 100;
+    const lowerWickPct = ((Math.min(b.open, b.close) - b.low) / barRng) * 100;
+    const closeLoc = ((b.close - b.low) / barRng) * 100;
+    const bullBar = b.close > b.open, bearBar = b.close < b.open;
+    const adxVal = adx[i] || 0;
+    const e8 = ema8[i], e13 = ema13[i];
+    const emaBull = Number.isFinite(e8) && Number.isFinite(e13) && e8 > e13;
+    const emaBear = Number.isFinite(e8) && Number.isFinite(e13) && e8 < e13;
+    const vwapNearEma = Number.isFinite(e8) && Number.isFinite(e13) && Math.abs(vw - ((e8 + e13) / 2)) <= atr * 0.30;
+
+    const prev1Above = Number.isFinite(vwap[i - 1]) && bars[i - 1].close > vwap[i - 1];
+    const prev2Above = Number.isFinite(vwap[i - 2]) && bars[i - 2].close > vwap[i - 2];
+    const prev1Below = Number.isFinite(vwap[i - 1]) && bars[i - 1].close < vwap[i - 1];
+    const prev2Below = Number.isFinite(vwap[i - 2]) && bars[i - 2].close < vwap[i - 2];
+
+    let chosen = null;
+    if (vwapNearEma && emaBull && b.low <= vw + atr * 0.15 && b.close > vw && (bullBar || lowerWickPct >= 38) && closeLoc >= 58 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_EMA_CONFLUENCE', tier: 'STRONG', rawSL: Math.min(b.low, vw) - atr * 0.15, score: 6 };
+    } else if (vwapNearEma && emaBear && b.high >= vw - atr * 0.15 && b.close < vw && (bearBar || upperWickPct >= 38) && closeLoc <= 42 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_EMA_CONFLUENCE', tier: 'STRONG', rawSL: Math.max(b.high, vw) + atr * 0.15, score: 6 };
+    } else if (emaBull && prev1Above && b.low <= vw + atr * 0.15 && b.close > vw && ((bullBar && bodyPct >= 40) || lowerWickPct >= 40) && closeLoc >= 60 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_PULLBACK', tier: adxVal >= 20 ? 'STRONG' : 'NORMAL', rawSL: b.low - atr * 0.15, score: 5 };
+    } else if (emaBear && prev1Below && b.high >= vw - atr * 0.15 && b.close < vw && ((bearBar && bodyPct >= 40) || upperWickPct >= 40) && closeLoc <= 40 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_PULLBACK', tier: adxVal >= 20 ? 'STRONG' : 'NORMAL', rawSL: b.high + atr * 0.15, score: 5 };
+    } else if (prev1Below && prev2Below && b.close > vw && bullBar && bodyPct >= 50 && closeLoc >= 68 && adxVal >= 17 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_RECLAIM', tier: adxVal >= 22 ? 'STRONG' : 'NORMAL', rawSL: Math.min(b.low, vw - atr * 0.25) - atr * 0.12, score: 5 };
+    } else if (prev1Above && prev2Above && b.close < vw && bearBar && bodyPct >= 50 && closeLoc <= 32 && adxVal >= 17 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_RECLAIM', tier: adxVal >= 22 ? 'STRONG' : 'NORMAL', rawSL: Math.max(b.high, vw + atr * 0.25) + atr * 0.12, score: 5 };
+    }
+
+    if (!chosen) continue;
+
+    const nextBar = (i + 1 < n) ? bars[i + 1] : null;
+    const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === info.dateKey);
+    const rawEntry = sameDayNext ? nextBar.open : b.close;
+    const entryBarIndex = sameDayNext ? (i + 1) : i;
+    const signalCloseTime = b.time + 5 * 60 * 1000;
+    const entryTime = signalCloseTime + 1000;
+
+    let dist = chosen.isLong ? (rawEntry - chosen.rawSL) : (chosen.rawSL - rawEntry);
+    const minDist = Math.max(1, atr * 0.5), maxDist = Math.max(minDist + 1, atr * 1.5);
+    if (!Number.isFinite(dist) || dist < minDist) dist = Math.max(minDist, atr * 0.8);
+    if (dist > maxDist) dist = maxDist;
+
+    const finalSL = chosen.isLong ? (rawEntry - dist) : (rawEntry + dist);
+    const t1 = chosen.isLong ? (rawEntry + dist * cfg.t1R) : (rawEntry - dist * cfg.t1R);
+    const t2 = chosen.isLong ? (rawEntry + dist * cfg.t2R) : (rawEntry - dist * cfg.t2R);
+    const t3 = chosen.isLong ? (rawEntry + dist * cfg.t3R) : (rawEntry - dist * cfg.t3R);
+    const baseStrike = Math.round(rawEntry / cfg.strikeStp) * cfg.strikeStp;
+    const sigId = `${instrument.symbol}_${b.time}_VWAP_${chosen.isLong ? 'LONG' : 'SHORT'}_${chosen.setup}`;
+    if (seenIds.has(sigId)) continue;
+    seenIds.add(sigId);
+
+    if (chosen.isLong) lastLongBar = i; else lastShortBar = i;
+
+    signals.push({
+      id: sigId, strategyId: 'VWAP_PRICE_ACTION', strategyTag: 'VWAP', instrument: instrument.symbol, category: instrument.category,
+      direction: chosen.isLong ? 'LONG' : 'SHORT', optionBias: chosen.isLong ? 'CE' : 'PE',
+      tier: chosen.tier, setup: chosen.setup, timestamp: b.time, signalCloseTime, entryTime,
+      barIndex: i, entryBarIndex, confirmed: true, signalClosePrice: r(b.close),
+      entry: r(rawEntry), sl: r(finalSL), t1: r(t1), t2: r(t2), t3: r(t3),
+      riskDistance: r(dist), slModel: 'VWAP_STRUCT',
+      riskReward: `1:${cfg.t1R} / 1:${cfg.t2R} / 1:${cfg.t3R}`, refStrike: baseStrike, vwapIsTwap: chartVwap.isTwapFallback,
+      quality: {
+        score: chosen.score, maxScore: 6, label: `${chosen.score}/6`, trendOk: chosen.isLong ? emaBull : emaBear, htfOk: true,
+        adx: Number(adxVal.toFixed(2)), atr: Number(atr.toFixed(2)), rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
+        ema8Bias: emaBull ? 'BULL' : emaBear ? 'BEAR' : 'N/A', atrState: 'NORMAL',
+        vwapState: chartVwap.isTwapFallback ? (chosen.isLong ? 'TWAP_BULL' : 'TWAP_BEAR') : (chosen.isLong ? 'VWAP_BULL' : 'VWAP_BEAR'),
+        momentumOk: true, extOk: true
+      }
+    });
+  }
+
+  return { signals, vwapIsTwap: chartVwap.isTwapFallback };
 }
 
 // Lightweight Black-Scholes Greeks helper for exact Prediction vs. Actual Option Valuation
@@ -875,6 +1167,7 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
   const eodSquareOff = options.eodSquareOff !== false;
   const eodMinutes = 15 * 60 + 15;
   const periodFilter = String(options.periodFilter || 'ALL').toUpperCase();
+  const strategyFilter = String(options.strategyFilter || 'ALL').toUpperCase();
   const executionLens = String(options.executionLens || 'SINGLE_OPT').toUpperCase(); // SINGLE_OPT | DEBIT_SPREAD | CREDIT_SPREAD
   const symbol = String(options.symbol || signals[0]?.instrument || 'NIFTY').toUpperCase();
   const lotSize = Math.max(1, Number(options.lotSize) || (symbol === 'SENSEX' ? 20 : symbol === 'BANKNIFTY' ? 30 : symbol === 'FINNIFTY' ? 60 : symbol === 'MIDCPNIFTY' ? 120 : 65));
@@ -892,6 +1185,7 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
       fromTime: null, toTime: null, tradingDays: 0, barsCount: 0, totalLoadedBars: Array.isArray(bars5m) ? bars5m.length : 0
     },
     rows: [],
+    byStrategy: [],
     bySetup: [],
     bySession: [],
     verdict: { grade: '--', badgeCls: 'b-neutral', title: 'Awaiting Signals', detail: 'Fetch 5m candles to evaluate Spot & Greeks-adjusted Option effectiveness.' },
@@ -922,6 +1216,14 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     allowedDays = new Set(allDays.slice(-15));
   } else if (periodFilter === '30D') {
     allowedDays = new Set(allDays.slice(-30));
+  } else if (periodFilter === '90D') {
+    allowedDays = new Set(allDays.slice(-90));
+  } else if (periodFilter === '180D') {
+    allowedDays = new Set(allDays.slice(-180));
+  } else if (periodFilter === '365D' || periodFilter === '1Y') {
+    allowedDays = new Set(allDays.slice(-260));
+  } else if (periodFilter === '730D' || periodFilter === '2Y') {
+    allowedDays = new Set(allDays.slice(-520));
   }
 
   const windowBars = bars5m.filter((b) => allowedDays.has(getIST(b.time).day));
@@ -944,6 +1246,7 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
   let optionWins = 0, optionLosses = 0, optWinSum = 0, optLossSum = 0;
   let totalOptionGrossINR = 0, totalOptionNetINR = 0, totalThetaBurnINR = 0, totalCostsINR = 0, sumOptRoi = 0, thetaTrapCount = 0;
 
+  const stratMap = new Map();
   const setupMap = new Map();
   const sessMap = new Map([
     ['Opening (09:30–11:15)', { key: 'Opening (09:30–11:15)', count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 }],
@@ -954,14 +1257,17 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
   const widthPts = (symbol === 'SENSEX' || symbol === 'BANKNIFTY') ? (strikeStep * 4) : (strikeStep * 3);
 
   for (const sig of signals) {
+    if (strategyFilter !== 'ALL' && String(sig.strategyId || 'SUPERTREND_PRO_V2').toUpperCase() !== strategyFilter) continue;
     const sigDay = getIST(sig.timestamp).day;
     if (!allowedDays.has(sigDay)) continue;
 
     const i = Number.isInteger(sig.barIndex) ? sig.barIndex : bars5m.findIndex((b) => b.time === sig.timestamp);
     if (i < 0 || i >= bars5m.length) continue;
 
+    const entryIdx = Number.isInteger(sig.entryBarIndex) ? sig.entryBarIndex : ((i + 1 < bars5m.length) ? (i + 1) : i);
+    const entryBar = bars5m[entryIdx] || bars5m[i];
     const isLong = sig.direction === 'LONG';
-    const entry = Number(sig.entry);
+    const entry = Number.isFinite(Number(sig.entry)) ? Number(sig.entry) : Number(entryBar.open);
     const riskPts = Math.max(0.5, Math.abs(entry - Number(sig.sl)));
     let curSL = Number(sig.sl);
     let hitT1 = false, hitT2 = false, hitT3 = false;
@@ -970,9 +1276,10 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     let exitPrice = bars5m[bars5m.length - 1].close;
     let exitBarIdx = bars5m.length - 1;
     let timeToT1Min = null;
-    const entryIST = getIST(bars5m[i].time);
+    const entryIST = getIST(entryBar.time);
+    const scanStart = (entryIdx > i) ? entryIdx : (i + 1);
 
-    for (let j = i + 1; j < bars5m.length; j++) {
+    for (let j = scanStart; j < bars5m.length; j++) {
       const b = bars5m[j];
       const { day, mins } = getIST(b.time);
 
@@ -1155,6 +1462,11 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     else if (optNetINR < 0) { optionLosses++; optLossSum += Math.abs(optNetINR); }
 
     // Aggregate by Setup & Session Hour
+    const stKey = sig.strategyId || 'SUPERTREND_PRO_V2';
+    if (!stratMap.has(stKey)) stratMap.set(stKey, { key: stKey, count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 });
+    const stAgg = stratMap.get(stKey);
+    stAgg.count++; if (hitT1) stAgg.t1Hits++; if (optNetINR > 0) stAgg.optWins++; stAgg.optNetINR += optNetINR; stAgg.spotPts += actualPts;
+
     const sKey = sig.setup || 'OTHER';
     if (!setupMap.has(sKey)) setupMap.set(sKey, { key: sKey, count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 });
     const sAgg = setupMap.get(sKey);
@@ -1172,6 +1484,9 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
 
     rows.push({
       signalId: sig.id,
+      strategyId: sig.strategyId || 'SUPERTREND_PRO_V2',
+      strategyTag: sig.strategyTag || 'ST',
+      entryTime: sig.entryTime || (sig.timestamp + 301000),
       timestamp: sig.timestamp,
       exitTime: bars5m[exitBarIdx]?.time || sig.timestamp,
       instrument: sig.instrument,
@@ -1259,6 +1574,7 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
   return {
     periodInfo,
     rows: rows.reverse(),
+    byStrategy: fmtAgg(Array.from(stratMap.values())).sort((a, b) => b.optNetINR - a.optNetINR),
     bySetup: fmtAgg(Array.from(setupMap.values())).sort((a, b) => b.optNetINR - a.optNetINR),
     bySession: fmtAgg(Array.from(sessMap.values())),
     verdict: { grade, badgeCls: verdictBadge, title: verdictTitle, detail: verdictDetail },

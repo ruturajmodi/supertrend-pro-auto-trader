@@ -348,7 +348,7 @@ export async function fetchUpstoxOHLC(workerUrl, instrument, interval = '5m', ap
   if (apiSecret) headers['X-API-Key'] = apiSecret;
   const daysQs = Number.isFinite(days) && days > 0 ? `&days=${Math.round(days)}` : '';
   const url = `${cleanUrl}/api/upstox/candles?instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=${encodeURIComponent(interval)}${daysQs}&_t=${Date.now()}`;
-  const res = await fetchWithTimeout(url, { headers }, 7500);
+  const res = await fetchWithTimeout(url, { headers }, 18000);
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok || !Array.isArray(data.bars) || !data.bars.length) {
     throw new Error(data.error || `Upstox Candles HTTP ${res.status}`);
@@ -578,4 +578,60 @@ export function resampleToDaily(bars) {
     }
   }
   return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export async function fetchUpstoxExpiries(workerUrl, symbol, apiSecret = '') {
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl) throw new Error('Worker URL missing.');
+  const headers = apiSecret ? { 'X-API-Key': apiSecret } : {};
+  const res = await fetchWithTimeout(`${cleanUrl}/api/upstox/expiries?symbol=${encodeURIComponent(symbol)}&_t=${Date.now()}`, { headers }, 5000);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok || !Array.isArray(data.expiries) || !data.expiries.length) throw new Error(data.error || `Upstox expiries HTTP ${res.status}`);
+  return data.expiries;
+}
+
+export async function fetchExtended5mHistory({ workerUrl, instrument, days = 30, useUpstox = true, upstoxConnected = false, apiSecret = '', onProgress = null }) {
+  const safeDays = Math.max(5, Math.min(730, Number(days) || 30));
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (cleanUrl && useUpstox && upstoxConnected && instrument?.upstoxKey) {
+    try {
+      const headers = apiSecret ? { 'X-API-Key': apiSecret } : {};
+      if (safeDays <= 90) {
+        if (onProgress) onProgress(`Loading ${safeDays}D Upstox V3 5m candles…`);
+        const res = await fetchWithTimeout(`${cleanUrl}/api/upstox/candles?instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=5m&days=${safeDays}&_t=${Date.now()}`, { headers }, 22000);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.bars) && data.bars.length) {
+          return { source: `UPSTOX V3 (${safeDays}D)`, bars: data.bars, ltp: data.ltp ?? data.bars[data.bars.length - 1]?.close };
+        }
+      } else {
+        const istNow = new Date(Date.now() + 19800000);
+        const endUtc = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
+        const startUtc = endUtc - safeDays * 86400000;
+        const windows = [];
+        let curEnd = endUtc;
+        while (curEnd >= startUtc && windows.length < 12) {
+          const curStart = Math.max(startUtc, curEnd - 80 * 86400000);
+          windows.push({ from: new Date(curStart).toISOString().slice(0, 10), to: new Date(curEnd).toISOString().slice(0, 10), isLatest: windows.length === 0 });
+          curEnd = curStart - 86400000;
+        }
+        const merged = new Map();
+        for (let idx = 0; idx < windows.length; idx++) {
+          const w = windows[idx];
+          if (onProgress) onProgress(`Loading Upstox V3 5m chunk ${idx + 1}/${windows.length} (${w.from} → ${w.to})…`);
+          const qs = w.isLatest ? `instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=5m&from=${w.from}` : `instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=5m&from=${w.from}&to=${w.to}`;
+          const res = await fetchWithTimeout(`${cleanUrl}/api/upstox/candles?${qs}&_t=${Date.now()}`, { headers }, 22000);
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok && Array.isArray(data.bars)) { for (const b of data.bars) merged.set(b.time, b); }
+        }
+        if (merged.size >= 30) {
+          const bars = Array.from(merged.values()).sort((a, b) => a.time - b.time).map((b, i, arr) => ({ ...b, confirmed: i < arr.length - 1 }));
+          return { source: `UPSTOX V3 (${safeDays}D · ${bars.length} bars)`, bars, ltp: bars[bars.length - 1]?.close };
+        }
+      }
+    } catch (_) {}
+  }
+  if (!instrument?.yahoo) throw new Error('Connect Upstox Free API for extended history on this instrument.');
+  const yahooDays = Math.min(55, safeDays);
+  if (onProgress) onProgress(`Loading ${yahooDays}D 5m history (Yahoo fallback${safeDays > 55 ? ' · Connect Upstox for 90D–2Y' : ''})…`);
+  return fetchHistorical5mRange(workerUrl, instrument.yahoo, yahooDays);
 }
