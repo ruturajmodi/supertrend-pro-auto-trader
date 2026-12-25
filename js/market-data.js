@@ -635,3 +635,128 @@ export async function fetchExtended5mHistory({ workerUrl, instrument, days = 30,
   if (onProgress) onProgress(`Loading ${yahooDays}D 5m history (Yahoo fallback${safeDays > 55 ? ' · Connect Upstox for 90D–2Y' : ''})…`);
   return fetchHistorical5mRange(workerUrl, instrument.yahoo, yahooDays);
 }
+
+export const INDEX_ETF_YAHOO_PROXY = Object.freeze({
+  NIFTY:      { yahoo: 'NIFTYBEES.NS', symbol: 'NIFTYBEES' },
+  BANKNIFTY:  { yahoo: 'BANKBEES.NS',  symbol: 'BANKBEES' },
+  SENSEX:     { yahoo: 'NIFTYBEES.NS', symbol: 'NIFTYBEES' },
+  FINNIFTY:   { yahoo: 'BANKBEES.NS',  symbol: 'BANKBEES' },
+  MIDCPNIFTY: { yahoo: 'MID150BEES.NS', symbol: 'MID150BEES' }
+});
+
+export async function refreshUpstoxFuturesKeys(workerUrl, apiSecret = '', force = true) {
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl) throw new Error('Worker URL not configured.');
+  const headers = apiSecret ? { 'X-API-Key': apiSecret } : {};
+  const res = await fetchWithTimeout(`${cleanUrl}/api/upstox/futures-keys?refresh=${force ? '1' : '0'}&_t=${Date.now()}`, { headers }, 18000);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(data.error || `Futures keys HTTP ${res.status}`);
+  return data;
+}
+
+/**
+ * Fetch real institutional volume proxy candles for a zero-volume Spot Index:
+ *  - Tier 1: Near-Month Index Futures via Upstox Free API V3 (`/api/upstox/futures-candles`)
+ *  - Tier 2: Liquid Index ETF (`NIFTYBEES` / `BANKBEES`) via Upstox V3 or Yahoo Worker fallback
+ */
+export async function fetchSpotVolumeProxyCandles({
+  workerUrl,
+  symbol,
+  days = 25,
+  useUpstox = true,
+  upstoxConnected = false,
+  apiSecret = ''
+}) {
+  const sym = String(symbol || '').toUpperCase();
+  if (!['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MIDCPNIFTY'].includes(sym)) return null;
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+
+  if (cleanUrl && useUpstox && upstoxConnected) {
+    try {
+      const headers = apiSecret ? { 'X-API-Key': apiSecret } : {};
+      const res = await fetchWithTimeout(
+        `${cleanUrl}/api/upstox/futures-candles?symbol=${encodeURIComponent(sym)}&interval=5m&days=${Math.min(90, Math.max(5, Number(days) || 25))}&_t=${Date.now()}`,
+        { headers },
+        18000
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && Array.isArray(data.bars) && data.bars.length) {
+        return {
+          ok: true,
+          proxyType: data.proxyType || 'FUTURES',
+          proxySymbol: data.proxySymbol || `${sym}_FUT`,
+          proxyExpiry: data.proxyExpiry || null,
+          bars: data.bars
+        };
+      }
+    } catch (_) {}
+  }
+
+  // Fallback: Liquid NSE ETF via Yahoo Worker (e.g. NIFTYBEES.NS, BANKBEES.NS)
+  const etf = INDEX_ETF_YAHOO_PROXY[sym];
+  if (!etf) return null;
+  try {
+    const range = days <= 5 ? '5d' : '1mo';
+    const fetched = await fetchWorkerOHLC(workerUrl, etf.yahoo, '5m', range);
+    if (fetched?.bars?.length) {
+      return {
+        ok: true,
+        proxyType: 'ETF_PROXY',
+        proxySymbol: etf.symbol,
+        proxyExpiry: null,
+        bars: fetched.bars
+      };
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * Align real Near-Month Futures (or ETF) volume + true Volume-Weighted VWAP onto Spot Index 5m bars.
+ * - Futures VWAP is basis-adjusted onto Spot: SpotVWAP_i = FutVWAP_i - (FutClose_i - SpotClose_i)
+ * - ETF VWAP is ratio-scaled onto Spot:      SpotVWAP_i = SpotClose_i * (EtfVWAP_i / EtfClose_i)
+ * Never alters Spot OHLC prices; attaches real `volume`, `volumeSource`, `volumeProxySymbol`, and `mappedVwap`.
+ */
+export function mergeVolumeProxyOntoSpotBars(spotBars = [], proxyPack = null) {
+  if (!Array.isArray(spotBars) || !spotBars.length || !proxyPack?.ok || !Array.isArray(proxyPack.bars) || !proxyPack.bars.length) {
+    return spotBars;
+  }
+
+  // Pre-compute daily-reset true Volume-Weighted VWAP on proxy bars
+  const pMap = new Map();
+  let curDay = null, cumPV = 0, cumV = 0;
+  for (const pb of proxyPack.bars) {
+    const dayKey = pb.date || new Date(pb.time + 19800000).toISOString().slice(0, 10);
+    if (dayKey !== curDay) { curDay = dayKey; cumPV = 0; cumV = 0; }
+    const v = Number(pb.volume) || 0;
+    const hlc3 = (pb.high + pb.low + pb.close) / 3;
+    if (v > 0 && Number.isFinite(hlc3)) {
+      cumPV += hlc3 * v;
+      cumV += v;
+    }
+    const pVwap = cumV > 0 ? (cumPV / cumV) : NaN;
+    // Key by 5-minute aligned minute bucket so slight second offsets match cleanly
+    const bucketKey = Math.floor(pb.time / 300000);
+    pMap.set(bucketKey, { vol: v, close: pb.close, vwap: pVwap });
+  }
+
+  const isFut = proxyPack.proxyType === 'FUTURES';
+  return spotBars.map((sb) => {
+    const match = pMap.get(Math.floor(sb.time / 300000));
+    if (!match || match.vol <= 0) return sb;
+    let mappedVwap = NaN;
+    if (Number.isFinite(match.vwap) && Number.isFinite(match.close) && match.close > 0) {
+      mappedVwap = isFut
+        ? Number((match.vwap - (match.close - sb.close)).toFixed(2))
+        : Number((sb.close * (match.vwap / match.close)).toFixed(2));
+    }
+    return {
+      ...sb,
+      volume: match.vol,
+      volumeSource: proxyPack.proxyType,
+      volumeProxySymbol: proxyPack.proxySymbol,
+      basisPts: isFut ? Number((match.close - sb.close).toFixed(2)) : null,
+      mappedVwap: Number.isFinite(mappedVwap) ? mappedVwap : undefined
+    };
+  });
+}

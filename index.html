@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.4</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.5</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.4.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.4.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.5.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.5.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.4.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.5.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.4.0</div>
+        <div class="splash-sub">AUTO TRADER · v3.5.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -183,7 +183,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.4.0</span>
+          <span class="num">v3.5.0</span>
         </div>
       </div>
     </aside>
@@ -1260,8 +1260,15 @@
                 <button id="btn-upstox-clear" class="btn btn-sm btn-ghost">Clear Saved Token</button>
                 <span id="upstox-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
               </div>
+              <div class="panel" style="background:var(--bg-subtle);padding:9px 11px;margin:8px 0;">
+                <div class="row" style="margin-bottom:4px;">
+                  <strong style="font-size:12px;">Real Near-Month Index Futures Volume &amp; VWAP Proxy (Auto-Rolled Monthly)</strong>
+                  <button id="btn-upstox-futures-detect" class="btn btn-sm btn-ghost">Auto-Detect Futures Keys</button>
+                </div>
+                <div id="upstox-futures-out" class="muted num" style="font-size:11px;">Streams real near-month Futures volume &amp; basis-adjusted Futures VWAP onto zero-volume Spot charts (NIFTY, BANKNIFTY, SENSEX, FINNIFTY, MIDCPNIFTY), with automatic NIFTYBEES/BANKBEES ETF fallback.</div>
+              </div>
               <div class="muted" style="font-size:11.5px;">
-                Worker Endpoints: <code>/api/upstox/quotes</code> (V3 1-Shot LTP), <code>/api/upstox/candles</code> (V3 Historical + Intraday), <code>/api/upstox/option-chain</code> (V2 Live OI &amp; Greeks), <code>/api/upstox/status</code>.
+                Worker Endpoints: <code>/api/upstox/quotes</code>, <code>/api/upstox/candles</code>, <code>/api/upstox/futures-candles</code>, <code>/api/upstox/futures-keys</code>, <code>/api/upstox/option-chain</code>, <code>/api/upstox/expiries</code>.
               </div>
             </div>
 
@@ -1374,6 +1381,8 @@
               <div class="panel-hdr"><span class="panel-title">9. Real-Market Automation &amp; Reversal Workflow</span></div>
               <label class="row" style="padding:6px 0;"><span>Live Auto-Poll Market Data (Scoped ONLY to Active + Added Watchlist/TradeList for &lt;250ms speed)</span><input type="checkbox" id="cfg-auto-poll" /></label>
               <label class="row" style="padding:6px 0;"><span>Allow Auto-Poll Outside Market Hours / Holidays (OFF = Holiday-Aware Auto-Pause; Manual Refresh always works)</span><input type="checkbox" id="cfg-poll-afterhours" /></label>
+              <label class="row" style="padding:6px 0;"><span><strong>Real Futures Volume &amp; VWAP Proxy on Spot Indices</strong> (Near-Month Futures via Upstox, ETF fallback)</span><input type="checkbox" id="cfg-futures-vol-proxy" checked /></label>
+              <label class="row" style="padding:6px 0;"><span>Strict Volume Breakout Gate (Block low-volume breakouts &lt; 1.1× 20-SMA Volume across ST / ORB / VWAP)</span><input type="checkbox" id="cfg-strict-vol-gate" /></label>
               <label class="row" style="padding:6px 0;"><span>Auto-Execute Newly Confirmed Closed-Candle Signals (Paper Stocks &amp; Indices / Live)</span><input type="checkbox" id="cfg-auto-exec" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Auto-Monitor &amp; Trail Open Trades (T1→Cost, T2→T1, T3/SL Exit)</span><input type="checkbox" id="cfg-auto-moni" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Automatic Opposite-Signal Reversal (15-Step Close-First)</span><input type="checkbox" id="cfg-auto-rev" /></label>
@@ -1761,6 +1770,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.4.0"></script>
+  <script type="module" src="./js/app.js?v=3.5.0"></script>
 </body>
 </html>

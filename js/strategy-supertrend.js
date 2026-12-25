@@ -55,7 +55,9 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
 
   minWarmupBars: 205,
   slModel: 'ATR_BASELINE',
-  targetMode: 'R_MULTIPLE'
+  targetMode: 'R_MULTIPLE',
+  strictVolumeGate: false,
+  minBreakoutVolRatio: 1.10
 });
 
 // Stop-Loss Strategy Models shared identically between Backtester & Live/Paper Engine
@@ -411,19 +413,31 @@ function getISTInfo(tsMs) {
   return { dateKey, minutes, pineDow };
 }
 
-function calcSessionVWAP(bars) {
-  const out = new Array(bars.length).fill(NaN);
-  let curDay = null;
-  let cumPV = 0;
-  let cumV = 0;
+function calcVolumeMetrics(bars, smaLen = 20) {
+  const vols = bars.map((b) => Number(b.volume) || 0);
+  const volSma = calcSMA(vols, smaLen);
+  const volRatio = new Array(bars.length).fill(NaN);
+  let volSource = null;
+  let volProxySymbol = null;
+  for (let i = 0; i < bars.length; i++) {
+    if (bars[i].volumeSource) { volSource = bars[i].volumeSource; volProxySymbol = bars[i].volumeProxySymbol || null; }
+    if (vols[i] > 0 && Number.isFinite(volSma[i]) && volSma[i] > 0) {
+      volRatio[i] = Number((vols[i] / volSma[i]).toFixed(2));
+    }
+  }
+  return { vols, volSma, volRatio, volSource, volProxySymbol };
+}
 
+function calcSessionVWAP(bars) {
+  const hasMapped = bars.some((b) => Number.isFinite(b.mappedVwap));
+  if (hasMapped) {
+    return bars.map((b) => (Number.isFinite(b.mappedVwap) ? b.mappedVwap : NaN));
+  }
+  const out = new Array(bars.length).fill(NaN);
+  let curDay = null, cumPV = 0, cumV = 0;
   for (let i = 0; i < bars.length; i++) {
     const { dateKey } = getISTInfo(bars[i].time);
-    if (dateKey !== curDay) {
-      curDay = dateKey;
-      cumPV = 0;
-      cumV = 0;
-    }
+    if (dateKey !== curDay) { curDay = dateKey; cumPV = 0; cumV = 0; }
     const v = Number(bars[i].volume) || 0;
     if (v > 0) {
       const hlc3 = (bars[i].high + bars[i].low + bars[i].close) / 3;
@@ -436,34 +450,29 @@ function calcSessionVWAP(bars) {
 }
 
 /**
- * Chart-display Session VWAP with equal-weight intraday Session TWAP fallback
- * for zero-volume Index Spots (NIFTY, SENSEX, BANKNIFTY, FINNIFTY, MIDCPNIFTY).
- * Resets cleanly each trading day at 09:15 IST without modifying Pine V2 signal scoring.
+ * Chart-display Session VWAP:
+ *  - Uses Basis-Adjusted Real Near-Month Futures VWAP (`FUTURES_VWAP`) or ETF VWAP (`ETF_VWAP`) when proxy is attached
+ *  - Uses real Exchange VWAP (`REAL_VWAP`) on stocks/futures
+ *  - Falls back transparently to Intraday Session TWAP (`TWAP`) only when volume is completely unavailable
  */
 function calcChartSessionVWAP(bars) {
   const realVwap = calcSessionVWAP(bars);
   const hasAnyVol = realVwap.some((v) => Number.isFinite(v));
-  if (hasAnyVol) return { values: realVwap, isTwapFallback: false };
+  if (hasAnyVol) {
+    const srcBar = bars.find((b) => b.volumeSource);
+    const vwapMode = srcBar?.volumeSource === 'FUTURES' ? 'FUTURES_VWAP' : srcBar?.volumeSource === 'ETF_PROXY' ? 'ETF_VWAP' : 'REAL_VWAP';
+    return { values: realVwap, isTwapFallback: false, vwapMode, proxySymbol: srcBar?.volumeProxySymbol || null };
+  }
 
   const out = new Array(bars.length).fill(NaN);
-  let curDay = null;
-  let cumP = 0;
-  let count = 0;
+  let curDay = null, cumP = 0, count = 0;
   for (let i = 0; i < bars.length; i++) {
     const { dateKey } = getISTInfo(bars[i].time);
-    if (dateKey !== curDay) {
-      curDay = dateKey;
-      cumP = 0;
-      count = 0;
-    }
+    if (dateKey !== curDay) { curDay = dateKey; cumP = 0; count = 0; }
     const hlc3 = (bars[i].high + bars[i].low + bars[i].close) / 3;
-    if (Number.isFinite(hlc3)) {
-      cumP += hlc3;
-      count++;
-      out[i] = cumP / count;
-    }
+    if (Number.isFinite(hlc3)) { cumP += hlc3; count++; out[i] = cumP / count; }
   }
-  return { values: out, isTwapFallback: true };
+  return { values: out, isTwapFallback: true, vwapMode: 'TWAP', proxySymbol: null };
 }
 
 function alignCompletedHTF(bars, htfBars, htfMinutes, htfEmaLen) {
@@ -505,6 +514,7 @@ export function computeChartIndicators(bars, userCfg = {}) {
   const ema50 = calcEMA(closes, 50);
   const emaTrend = calcEMA(closes, cfg.emaLen);
   const chartVwap = calcChartSessionVWAP(bars);
+  const volM = calcVolumeMetrics(bars, 20);
   const bb = calcBollinger(closes, 20, 2.0);
   const rsi = calcRSI(closes, 14);
   const { adx } = calcDMI(bars, cfg.adxLen);
@@ -514,6 +524,11 @@ export function computeChartIndicators(bars, userCfg = {}) {
     st, dir, ema8, ema13, emaFast, ema50, emaTrend,
     vwap: chartVwap.values,
     vwapIsTwap: chartVwap.isTwapFallback,
+    vwapMode: chartVwap.vwapMode,
+    volSma: volM.volSma,
+    volRatio: volM.volRatio,
+    volSource: volM.volSource,
+    volProxySymbol: volM.volProxySymbol,
     bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower,
     rsi, adx, atr
   };
@@ -547,6 +562,8 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   const loRev = calcLowest(lows, cfg.revLen);
   const vwapV = calcSessionVWAP(bars);
   const chartVwap = calcChartSessionVWAP(bars);
+  const volM = calcVolumeMetrics(bars, 20);
+  const volM = calcVolumeMetrics(bars, 20);
   const bb = calcBollinger(closes, 20, 2.0);
   const rsiV = calcRSI(closes, 14);
   const { htfCloseAligned, htfEmaAligned } = alignCompletedHTF(bars, htfBars, cfg.htfMinutes, cfg.htfEmaLen);
@@ -756,7 +773,10 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
             atrState: volLow ? 'LOW' : volExt ? 'EXTREME' : volHigh ? 'HIGH' : 'NORMAL',
             vwapState: !vwapAvail ? 'N/A' : (b.close > vwapV[i] ? 'BULLISH' : 'BEARISH'),
             momentumOk: isL ? momBull : momBear,
-            extOk
+            extOk,
+            volRatio: Number.isFinite(volM.volRatio[i]) ? volM.volRatio[i] : null,
+            volSource: volM.volSource,
+            volState: !Number.isFinite(volM.volRatio[i]) ? 'N/A' : (volM.volRatio[i] >= 1.25 ? 'SURGE' : volM.volRatio[i] < 0.75 ? 'LOW' : 'NORMAL')
           }
         });
       }
@@ -800,6 +820,11 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
       st, dir, ema8, ema13, emaFast, ema50, emaTrend,
       vwap: chartVwap.values,
       vwapIsTwap: chartVwap.isTwapFallback,
+      vwapMode: chartVwap.vwapMode,
+      volSma: volM.volSma,
+      volRatio: volM.volRatio,
+      volSource: volM.volSource,
+      volProxySymbol: volM.volProxySymbol,
       bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV, atr: atrV
     }
   };
@@ -826,6 +851,7 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}) {
   const { adx } = calcDMI(bars, cfg.adxLen || 14);
   const rsiV = calcRSI(closes, 14);
   const chartVwap = calcChartSessionVWAP(bars);
+  const volM = calcVolumeMetrics(bars, 20);
   const precision = instrument?.precision ?? 2;
   const r = (v) => Number(v.toFixed(precision));
 
@@ -911,6 +937,8 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}) {
     }
 
     if (!chosen) continue;
+    const orbVr = volM.volRatio[i];
+    if (cfg.strictVolumeGate && chosen.setup === 'ORB_BREAKOUT' && Number.isFinite(orbVr) && orbVr < (cfg.minBreakoutVolRatio || 1.1)) continue;
 
     const nextBar = (i + 1 < n) ? bars[i + 1] : null;
     const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === info.dateKey);
@@ -955,7 +983,10 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}) {
         ema8Bias: Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (ema8[i] >= ema13[i] ? 'BULL' : 'BEAR') : 'N/A',
         atrState: wideOrb ? 'WIDE_ORB' : 'NORMAL',
         vwapState: !Number.isFinite(vwapVal) ? 'N/A' : (b.close >= vwapVal ? 'BULLISH' : 'BEARISH'),
-        momentumOk: true, extOk: true, note: chosen.note
+        momentumOk: true, extOk: true, note: chosen.note,
+        volRatio: Number.isFinite(orbVr) ? orbVr : null,
+        volSource: volM.volSource,
+        volState: !Number.isFinite(orbVr) ? 'N/A' : (orbVr >= 1.25 ? 'SURGE' : orbVr < 0.75 ? 'LOW' : 'NORMAL')
       }
     });
   }
@@ -980,6 +1011,7 @@ export function evaluateVwapPriceActionStrategy(instrument, bars, userCfg = {}) 
   const { adx } = calcDMI(bars, cfg.adxLen || 14);
   const rsiV = calcRSI(closes, 14);
   const chartVwap = calcChartSessionVWAP(bars);
+  const volM = calcVolumeMetrics(bars, 20);
   const vwap = chartVwap.values;
   const precision = instrument?.precision ?? 2;
   const r = (v) => Number(v.toFixed(precision));
@@ -1031,6 +1063,8 @@ export function evaluateVwapPriceActionStrategy(instrument, bars, userCfg = {}) 
     }
 
     if (!chosen) continue;
+    const vwVr = volM.volRatio[i];
+    if (cfg.strictVolumeGate && chosen.setup === 'VWAP_RECLAIM' && Number.isFinite(vwVr) && vwVr < (cfg.minBreakoutVolRatio || 1.1)) continue;
 
     const nextBar = (i + 1 < n) ? bars[i + 1] : null;
     const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === info.dateKey);
@@ -1068,7 +1102,10 @@ export function evaluateVwapPriceActionStrategy(instrument, bars, userCfg = {}) 
         adx: Number(adxVal.toFixed(2)), atr: Number(atr.toFixed(2)), rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
         ema8Bias: emaBull ? 'BULL' : emaBear ? 'BEAR' : 'N/A', atrState: 'NORMAL',
         vwapState: chartVwap.isTwapFallback ? (chosen.isLong ? 'TWAP_BULL' : 'TWAP_BEAR') : (chosen.isLong ? 'VWAP_BULL' : 'VWAP_BEAR'),
-        momentumOk: true, extOk: true
+        momentumOk: true, extOk: true,
+        volRatio: Number.isFinite(vwVr) ? vwVr : null,
+        volSource: volM.volSource,
+        volState: !Number.isFinite(vwVr) ? 'N/A' : (vwVr >= 1.25 ? 'SURGE' : vwVr < 0.75 ? 'LOW' : 'NORMAL')
       }
     });
   }

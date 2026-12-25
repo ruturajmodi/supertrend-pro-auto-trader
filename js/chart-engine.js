@@ -975,17 +975,44 @@ export class WorkstationChart {
 
     ctx.restore(); // End price clip
 
-    // Volume Pane
+    // Volume Pane (Real Exchange Volume OR Real Near-Month Futures / ETF Proxy Volume + 20-SMA Surge Line!)
     const volTopY = padTop + priceH + (volH ? 6 : 0);
     if (this.overlays.volume && volH > 0 && maxVol > 0) {
       const volBaseY = volTopY + volH;
+      const vRatioArr = this.series?.volRatio || null;
+      const vSmaArr = this.series?.volSma || null;
       for (let k = 0; k < slice.length; k++) {
         const b = slice[k];
+        const gi = startIdx + k;
         const vh = ((b.volume || 0) / maxVol) * volH;
         const x = xOf(k) - candleW / 2;
-        ctx.fillStyle = b.close >= b.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)';
+        const isSurge = Number.isFinite(vRatioArr?.[gi]) && vRatioArr[gi] >= 1.25;
+        ctx.fillStyle = b.close >= b.open
+          ? (isSurge ? 'rgba(16, 185, 129, 0.65)' : 'rgba(16, 185, 129, 0.28)')
+          : (isSurge ? 'rgba(239, 68, 68, 0.65)' : 'rgba(239, 68, 68, 0.28)');
         ctx.fillRect(x, volBaseY - vh, candleW, vh);
       }
+      if (vSmaArr) {
+        ctx.save();
+        ctx.strokeStyle = '#F59E0B';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        let vStarted = false;
+        for (let k = 0; k < slice.length; k++) {
+          const sv = vSmaArr[startIdx + k];
+          if (!Number.isFinite(sv) || sv <= 0) { vStarted = false; continue; }
+          const x = xOf(k), y = volBaseY - (sv / maxVol) * volH;
+          if (!vStarted) { ctx.moveTo(x, y); vStarted = true; } else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+      const vSrc = this.series?.volSource;
+      const vTag = vSrc === 'FUTURES' ? `FUT VOL (${this.series?.volProxySymbol || 'NEAR FUT'})` : vSrc === 'ETF_PROXY' ? `ETF VOL (${this.series?.volProxySymbol || 'PROXY'})` : 'VOL (20 SMA)';
+      ctx.fillStyle = th.axisText;
+      ctx.font = '700 9px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(vTag, padLeft + 4, volTopY + 10);
     }
 
     // RSI (14) Sub-Pane
@@ -1119,7 +1146,7 @@ export class WorkstationChart {
         `H <span class="num">${this._fmtPrice(b.high)}</span>`,
         `L <span class="num">${this._fmtPrice(b.low)}</span>`,
         `C <span class="num" style="color:${col};font-weight:700">${this._fmtPrice(b.close)}</span>`,
-        `Vol <span class="num">${(b.volume || 0).toLocaleString('en-IN')}</span>`
+        `${b.volumeSource === 'FUTURES' ? 'FutVol' : b.volumeSource === 'ETF_PROXY' ? 'EtfVol' : 'Vol'} <span class="num">${(b.volume || 0).toLocaleString('en-IN')}${Number.isFinite(s.volRatio?.[gi]) ? ` (${s.volRatio[gi].toFixed(1)}×)` : ''}</span>`
       ];
       if (this.overlays.supertrend && Number.isFinite(s.st?.[gi])) parts.push(`<span style="color:${s.dir[gi] < 0 ? th.bull : th.bear}">ST ${this._fmtPrice(s.st[gi])}</span>`);
       if (this.overlays.ema8 && Number.isFinite(s.ema8?.[gi])) parts.push(`<span style="color:#2563EB">EMA8 ${this._fmtPrice(s.ema8[gi])}</span>`);
@@ -1127,7 +1154,7 @@ export class WorkstationChart {
       if (this.overlays.ema21 && Number.isFinite(s.emaFast?.[gi])) parts.push(`<span style="color:#D97706">EMA21 ${this._fmtPrice(s.emaFast[gi])}</span>`);
       if (this.overlays.ema50 && Number.isFinite(s.ema50?.[gi])) parts.push(`<span style="color:#EC4899">EMA50 ${this._fmtPrice(s.ema50[gi])}</span>`);
       if (this.overlays.ema200 && Number.isFinite(s.emaTrend?.[gi])) parts.push(`<span style="color:${th.ema200}">EMA200 ${this._fmtPrice(s.emaTrend[gi])}</span>`);
-      if (this.overlays.vwap && Number.isFinite(s.vwap?.[gi])) parts.push(`<span style="color:#8B5CF6">${s.vwapIsTwap ? 'VWAP(TWAP)' : 'VWAP'} ${this._fmtPrice(s.vwap[gi])}</span>`);
+      if (this.overlays.vwap && Number.isFinite(s.vwap?.[gi])) { const vLbl = s.vwapMode === 'FUTURES_VWAP' ? 'VWAP(FUT)' : s.vwapMode === 'ETF_VWAP' ? 'VWAP(ETF)' : s.vwapIsTwap ? 'VWAP(TWAP)' : 'VWAP'; parts.push(`<span style="color:#8B5CF6">${vLbl} ${this._fmtPrice(s.vwap[gi])}</span>`); }
       if (this.overlays.bb && Number.isFinite(s.bbUpper?.[gi]) && Number.isFinite(s.bbLower?.[gi])) parts.push(`<span style="color:#0EA5E9">BB ${this._fmtPrice(s.bbUpper[gi])}/${this._fmtPrice(s.bbMid?.[gi])}/${this._fmtPrice(s.bbLower[gi])}</span>`);
       if (this.overlays.rsi && Number.isFinite(s.rsi?.[gi])) parts.push(`<span style="color:#A855F7">RSI ${s.rsi[gi].toFixed(1)}</span>`);
       this.legendEl.innerHTML = parts.join(' · ');

@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.4.0)
+// js/app.js — Institutional Workstation Controller (v3.5.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -56,6 +56,9 @@ import {
   fetchHistorical5mRange,
   fetchExtended5mHistory,
   fetchUpstoxExpiries,
+  fetchSpotVolumeProxyCandles,
+  mergeVolumeProxyOntoSpotBars,
+  refreshUpstoxFuturesKeys,
   parseTradingViewCSV,
   resampleToHTF,
   resampleToDaily
@@ -101,6 +104,8 @@ const uiPrefs = {
   sigTradeListOnly: false,
   enforceStaticIpGate: true,
   allowAfterHoursAutoPoll: false,
+  useFuturesVolumeProxy: true,
+  strictVolumeGate: false,
   ...loadJSON(PREFS_KEY, {})
 };
 uiPrefs.chartOverlays = {
@@ -788,7 +793,7 @@ async function selectActiveSymbol(symbol, { autoFetch = true } = {}) {
 
 // ---------- Global Reactive Change Propagation ----------
 function getActiveStrategyConfig() {
-  return { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfgOverrides };
+  return { ...DEFAULT_STRATEGY_CONFIG, strictVolumeGate: Boolean(uiPrefs.strictVolumeGate), ...strategyCfgOverrides };
 }
 
 function reEvaluateAllCachedSymbols() {
@@ -831,6 +836,8 @@ function syncAutomationControlsUI() {
   syncTradingListBadges();
 
   setChk('cfg-poll-afterhours', Boolean(uiPrefs.allowAfterHoursAutoPoll));
+  setChk('cfg-futures-vol-proxy', uiPrefs.useFuturesVolumeProxy !== false);
+  setChk('cfg-strict-vol-gate', Boolean(uiPrefs.strictVolumeGate));
 
   const mkt = getIndianMarketStatus();
   const permitted = isAutoPollPermittedNow();
@@ -1404,12 +1411,34 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     }
   }
 
+  // Attach Real Institutional Volume & Basis-Adjusted Real VWAP onto zero-volume Spot Indices!
+  if (uiPrefs.useFuturesVolumeProxy !== false && inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX') {
+    const hasOwnVol = ltf.bars.some((b) => (Number(b.volume) || 0) > 0);
+    if (!hasOwnVol) {
+      try {
+        const proxyPack = await fetchSpotVolumeProxyCandles({
+          workerUrl: state.workerUrl,
+          symbol: inst.symbol,
+          days: 25,
+          useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+          upstoxConnected: state.conn.upstox.state === 'connected',
+          apiSecret: state.workerApiKey
+        });
+        if (proxyPack?.ok) {
+          ltf.bars = mergeVolumeProxyOntoSpotBars(ltf.bars, proxyPack);
+          ltf.volumeProxyInfo = `${proxyPack.proxyType}:${proxyPack.proxySymbol}`;
+        }
+      } catch (_) {}
+    }
+  }
+
   state.barsBySymbol.set(symbol, {
     bars5m: ltf.bars,
     bars15m: resampleToHTF(ltf.bars, 15),
     bars60m: htf.bars,
     bars1d: daily.bars,
     ltp: ltf.ltp,
+    volumeProxyInfo: ltf.volumeProxyInfo || null,
     fetchedAt: Date.now(),
     source: ltf.source
   });
@@ -3814,8 +3843,25 @@ function buildSignalRealOptionGreeksPreview(sig) {
   };
 
   const dS50 = isLong ? 50 : -50;
+  // Live Option Chain OI + Strike Volume Confirmation
+  const pcr = Number(chain.analytics?.pcr);
+  const legVol = Number(leg.volume) || 0;
+  const legOiChg = Number(leg.oiChg) || 0;
+  let oiConfirm = { label: 'OI NEUTRAL', cls: 'b-neutral', detail: '' };
+  if (Number.isFinite(pcr)) {
+    if (isLong) {
+      if (pcr >= 1.0) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Strong PE support wall · Strike Vol ${(legVol / 1000).toFixed(0)}K` };
+      else if (pcr < 0.78) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: `Heavy CE call writing overhead` };
+      else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Strike Vol ${(legVol / 1000).toFixed(0)}K` };
+    } else {
+      if (pcr <= 0.88) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Heavy CE resistance wall · Strike Vol ${(legVol / 1000).toFixed(0)}K` };
+      else if (pcr > 1.18) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: `Strong PE put writing support below` };
+      else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Strike Vol ${(legVol / 1000).toFixed(0)}K` };
+    }
+  }
+
   return {
-    chain, leg, inst, ltp, delta, gamma, theta, iv, refSpot,
+    chain, leg, inst, ltp, delta, gamma, theta, iv, refSpot, legVol, legOiChg, oiConfirm,
     sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
     isLive: Boolean(chain.isLiveBrokerData),
     move50: projAt(dS50, 10),
@@ -3883,10 +3929,15 @@ function renderSignals() {
       const stratBadgeCls = s.strategyId === 'ORB_930_935' ? 'b-spread' : s.strategyId === 'VWAP_PRICE_ACTION' ? 'b-warn' : 'b-accent';
       const stratLbl = s.strategyTag || 'ST';
 
+      const vr = s.quality?.volRatio;
+      const volBadgeHtml = Number.isFinite(vr)
+        ? `<span class="badge ${vr >= 1.25 ? 'b-bull' : vr < 0.75 ? 'b-warn' : 'b-neutral'}" style="font-size:9px;" title="Real ${s.quality.volSource === 'FUTURES' ? 'Near-Month Futures' : s.quality.volSource === 'ETF_PROXY' ? 'ETF Proxy' : 'Exchange'} Volume vs 20-SMA">Vol ${vr.toFixed(1)}×</span>`
+        : '';
       const optColHtml = gk
         ? `<div class="num"><strong>${gk.leg.strike} ${gk.leg.optionType}</strong> · ₹${gk.ltp.toFixed(1)} <span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}" style="font-size:9px;">${gk.sourceTag}</span></div>
-           <div class="muted num" style="font-size:10px;">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>`
-        : `<div class="num muted">${s.refStrike} ${s.optionBias}</div><div class="muted" style="font-size:10px;">Loading chain…</div>`;
+           <div class="muted num" style="font-size:10px;">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>
+           <div style="margin-top:2px;display:flex;gap:3px;flex-wrap:wrap;">${volBadgeHtml}<span class="badge ${gk.oiConfirm.cls}" style="font-size:9px;" title="${escapeHtml(gk.oiConfirm.detail)}">${gk.oiConfirm.label}</span></div>`
+        : `<div class="num muted">${s.refStrike} ${s.optionBias} ${volBadgeHtml}</div><div class="muted" style="font-size:10px;">Loading chain…</div>`;
 
       const expMoveHtml = gk
         ? `<div class="num bull" style="font-weight:700;">50pt → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt} (₹${gk.move50.px})</div>
@@ -5354,7 +5405,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.4.0)',
+    'Complete Operations & User Manual (v3.5.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5364,7 +5415,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.4.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.5.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -5769,7 +5820,11 @@ async function handleScorecardPeriodOrFilterChange(checkFetch = false) {
       onProgress: (msg) => { if (stBadge) stBadge.textContent = msg; }
     });
     if (fetched?.bars?.length >= 30) {
-      const bars5m = fetched.bars;
+      let bars5m = fetched.bars;
+      if (uiPrefs.useFuturesVolumeProxy !== false && inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && !bars5m.some((b) => (Number(b.volume) || 0) > 0)) {
+        const pPack = await fetchSpotVolumeProxyCandles({ workerUrl: state.workerUrl, symbol: inst.symbol, days: Math.min(90, targetDays), useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER', upstoxConnected: state.conn.upstox.state === 'connected', apiSecret: state.workerApiKey }).catch(() => null);
+        if (pPack?.ok) bars5m = mergeVolumeProxyOntoSpotBars(bars5m, pPack);
+      }
       const htf = resampleToHTF(bars5m, 60);
       const daily = state.barsBySymbol.get(inst.symbol)?.bars1d || resampleToDaily(bars5m);
       state.barsBySymbol.set(inst.symbol, {
@@ -6035,6 +6090,29 @@ document.getElementById('btn-upstox-save')?.addEventListener('click', async () =
   }
 });
 
+
+document.getElementById('btn-upstox-futures-detect')?.addEventListener('click', async () => {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const btn = document.getElementById('btn-upstox-futures-detect');
+  const out = document.getElementById('upstox-futures-out');
+  if (btn) { btn.disabled = true; btn.textContent = 'Scanning Master…'; }
+  if (out) out.textContent = 'Streaming Upstox NSE/BSE instrument master for active near-month Futures keys…';
+  try {
+    const res = await refreshUpstoxFuturesKeys(state.workerUrl, state.workerApiKey, true);
+    const list = Object.values(res.contracts || {});
+    if (list.length) {
+      if (out) out.innerHTML = 'Detected Near-Month Futures: ' + list.map((c) => `<strong>${c.tradingSymbol}</strong> (<code>${c.instrumentKey}</code> · exp ${c.expiryDate})`).join(' · ');
+      showToast({ type: 'ENTRY', title: 'Futures Volume Keys Synced', body: `Found ${list.length} active near-month Index Futures contracts.` });
+    } else {
+      if (out) out.textContent = 'No active Futures contracts matched right now — ETF volume proxy (NIFTYBEES/BANKBEES) will be used automatically.';
+    }
+  } catch (err) {
+    if (out) out.textContent = `Auto-detect note: ${err.message} (ETF volume proxy fallback active).`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Auto-Detect Futures Keys'; }
+  }
+});
+
 document.getElementById('btn-upstox-clear')?.addEventListener('click', async () => {
   if (!state.workerUrl) return;
   if (!confirm('Clear the saved Upstox token from Cloudflare Worker D1?')) return;
@@ -6166,6 +6244,9 @@ document.getElementById('btn-save-qty')?.addEventListener('click', () => {
 document.getElementById('btn-save-auto')?.addEventListener('click', () => {
   uiPrefs.autoPollEnabled = document.getElementById('cfg-auto-poll').checked;
   uiPrefs.allowAfterHoursAutoPoll = Boolean(document.getElementById('cfg-poll-afterhours')?.checked);
+  uiPrefs.useFuturesVolumeProxy = Boolean(document.getElementById('cfg-futures-vol-proxy')?.checked);
+  uiPrefs.strictVolumeGate = Boolean(document.getElementById('cfg-strict-vol-gate')?.checked);
+  reEvaluateAllCachedSymbols();
   uiPrefs.autoExecuteSignals = document.getElementById('cfg-auto-exec').checked;
   uiPrefs.autoMonitorTrades = document.getElementById('cfg-auto-moni').checked;
   execEngine.autoReversalEnabled = document.getElementById('cfg-auto-rev').checked;

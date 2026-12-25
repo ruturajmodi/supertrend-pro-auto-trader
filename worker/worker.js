@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.4.0):
+// Cloudflare Worker (Production v3.5.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -65,7 +65,8 @@ const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
 const OI_BASE_CACHE = new Map();
 const NSE_OC_CACHE = new Map();
-const UPSTOX_EXPIRY_CACHE = new Map(); // key -> { ts, payload }
+const UPSTOX_EXPIRY_CACHE = new Map();
+let runtimeFuturesMap = null; // key -> { ts, payload }
 const NSE_OC_CACHE_TTL_MS = 8000;
 let runtimeUpstoxToken = null;
 
@@ -488,6 +489,122 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
   }
   const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({ ...b, confirmed: idx < arr.length - 1 }));
   return { ok: true, status: 200, source: 'LIVE (Upstox Free API V3)', bars, chunksFetched: chunks.length, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
+}
+
+
+/* ---------- Streaming Low-Memory Near-Month Index Futures Discovery (Upstox Public Instrument Master) ---------- */
+const FUTURES_TARGET_UNDERLYINGS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']);
+const ETF_VOLUME_PROXY_UPSTOX = {
+  NIFTY:      { key: 'NSE_EQ|INF204KB14I2', symbol: 'NIFTYBEES' },
+  BANKNIFTY:  { key: 'NSE_EQ|INF204KB15I9', symbol: 'BANKBEES' },
+  SENSEX:     { key: 'NSE_EQ|INF204KB14I2', symbol: 'NIFTYBEES' },
+  FINNIFTY:   { key: 'NSE_EQ|INF204KB15I9', symbol: 'BANKBEES' },
+  MIDCPNIFTY: { key: 'NSE_EQ|INF204KB14I2', symbol: 'NIFTYBEES' }
+};
+
+async function scanUpstoxGzForIndexFutures(url, wantedSet) {
+  const bestBySym = {};
+  const nowMs = Date.now() - 12 * 3600 * 1000; // allow today's expiring contract until market close
+  const res = await fetch(url, { headers: { 'Accept': '*/*', 'User-Agent': 'SupertrendProWorker/3.5' } });
+  if (!res.ok || !res.body) return bestBySym;
+
+  const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let carry = '';
+
+  const inspectRecord = (rawObj) => {
+    if (!rawObj.includes('"FUT"')) return;
+    // Fast substring pre-filter before JSON.parse so only ~20 records are parsed!
+    let matchedSym = null;
+    for (const sym of wantedSet) {
+      if (rawObj.includes(`"${sym}"`)) { matchedSym = sym; break; }
+    }
+    if (!matchedSym) return;
+    try {
+      const obj = JSON.parse(rawObj);
+      if (obj.instrument_type !== 'FUT') return;
+      const und = String(obj.underlying_symbol || obj.name || '').toUpperCase();
+      if (!wantedSet.has(und)) return;
+      if (obj.segment !== 'NSE_FO' && obj.segment !== 'BSE_FO') return;
+      const exp = Number(obj.expiry);
+      if (!Number.isFinite(exp) || exp < nowMs) return;
+      const prev = bestBySym[und];
+      if (!prev || exp < prev.expiry) {
+        bestBySym[und] = {
+          symbol: und,
+          instrumentKey: obj.instrument_key,
+          tradingSymbol: obj.trading_symbol || `${und}_FUT`,
+          segment: obj.segment,
+          expiry: exp,
+          expiryDate: new Date(exp + 19800000).toISOString().slice(0, 10),
+          lotSize: Number(obj.lot_size) || null
+        };
+      }
+    } catch (_) {}
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    carry += decoder.decode(value, { stream: true });
+    let startIdx = carry.indexOf('{');
+    while (startIdx !== -1) {
+      const sepIdx = carry.indexOf('},{', startIdx);
+      if (sepIdx === -1) break;
+      inspectRecord(carry.slice(startIdx, sepIdx + 1));
+      startIdx = sepIdx + 2;
+    }
+    // Keep only trailing incomplete object in RAM (<16KB)
+    if (startIdx > 0) carry = carry.slice(startIdx);
+    else if (carry.length > 32768) carry = carry.slice(-16384);
+  }
+  if (carry.includes('{') && carry.includes('}')) {
+    const s = carry.indexOf('{'), e = carry.lastIndexOf('}');
+    if (e > s) inspectRecord(carry.slice(s, e + 1));
+  }
+  return bestBySym;
+}
+
+async function resolveUpstoxNearFuturesMap(env, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && runtimeFuturesMap?.contracts && runtimeFuturesMap.expiresAt > now) {
+    return runtimeFuturesMap;
+  }
+  if (!forceRefresh) {
+    const saved = await kvGet(env, 'upstox_futures_keys', null);
+    if (saved?.contracts && saved.expiresAt > now) {
+      runtimeFuturesMap = saved;
+      return saved;
+    }
+  }
+
+  const contracts = {};
+  try {
+    const nseMap = await scanUpstoxGzForIndexFutures(
+      'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz',
+      new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY'])
+    );
+    Object.assign(contracts, nseMap);
+  } catch (_) {}
+  try {
+    const bseMap = await scanUpstoxGzForIndexFutures(
+      'https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz',
+      new Set(['SENSEX'])
+    );
+    Object.assign(contracts, bseMap);
+  } catch (_) {}
+
+  const entry = {
+    contracts,
+    updatedAt: now,
+    expiresAt: now + 24 * 3600 * 1000
+  };
+  if (Object.keys(contracts).length) {
+    runtimeFuturesMap = entry;
+    await kvSet(env, 'upstox_futures_keys', entry);
+  }
+  return entry;
 }
 
 async function fetchUpstoxLiveExpiries(env, symbol) {
@@ -1319,7 +1436,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.4.0',
+        version: '3.5.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1504,6 +1621,52 @@ export default {
       const out = await fetchUpstoxLiveExpiries(env, (u.searchParams.get('symbol') || 'NIFTY').toUpperCase());
       return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
+
+    if (u.pathname === '/api/upstox/futures-keys' && request.method === 'GET') {
+      const force = u.searchParams.get('refresh') === '1';
+      const out = await resolveUpstoxNearFuturesMap(env, force);
+      return new Response(JSON.stringify({ ok: true, ...out }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/upstox/futures-candles' && request.method === 'GET') {
+      const sym = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
+      const interval = u.searchParams.get('interval') || '5m';
+      const days = u.searchParams.get('days') ? Number(u.searchParams.get('days')) : 25;
+      const from = u.searchParams.get('from') || '';
+      const to = u.searchParams.get('to') || '';
+
+      // Tier 1: Real Near-Month Index Futures Candles via Upstox V3
+      const fmap = await resolveUpstoxNearFuturesMap(env, false);
+      const futContract = fmap?.contracts?.[sym] || null;
+      if (futContract?.instrumentKey) {
+        const res = await fetchUpstoxCandlesV3(env, { instrumentKey: futContract.instrumentKey, interval, days, fromDateOverride: from, toDateOverride: to });
+        if (res.ok && res.bars?.length) {
+          return new Response(JSON.stringify({
+            ...res,
+            proxyType: 'FUTURES',
+            proxySymbol: futContract.tradingSymbol,
+            proxyExpiry: futContract.expiryDate,
+            proxyInstrumentKey: futContract.instrumentKey
+          }), { status: 200, headers: cors });
+        }
+      }
+
+      // Tier 2: Real NSE Liquid Index ETF Volume Proxy via Upstox V3 (e.g. NIFTYBEES / BANKBEES)
+      const etf = ETF_VOLUME_PROXY_UPSTOX[sym];
+      if (etf?.key) {
+        const res = await fetchUpstoxCandlesV3(env, { instrumentKey: etf.key, interval, days, fromDateOverride: from, toDateOverride: to });
+        if (res.ok && res.bars?.length) {
+          return new Response(JSON.stringify({
+            ...res,
+            proxyType: 'ETF_PROXY',
+            proxySymbol: etf.symbol,
+            proxyInstrumentKey: etf.key
+          }), { status: 200, headers: cors });
+        }
+      }
+      return new Response(JSON.stringify({ ok: false, error: `No Upstox Futures or ETF volume proxy available for ${sym}.` }), { status: 503, headers: cors });
+    }
+
 
     if (u.pathname === '/api/upstox/option-chain' && request.method === 'GET') {
       const out = await buildUpstoxOptionChain(env, {
