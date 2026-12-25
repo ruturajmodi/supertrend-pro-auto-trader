@@ -69,6 +69,7 @@ export class WorkstationChart {
     const get = (v, fb) => (cs.getPropertyValue(v) || '').trim() || fb;
     return {
       bg: get('--chart-bg', '#FFFFFF'),
+      text: get('--text-primary', '#0F172A'),
       grid: get('--chart-grid', '#EEF1F5'),
       axisText: get('--chart-axis-text', '#64748B'),
       crosshair: get('--chart-crosshair', '#94A3B8'),
@@ -82,12 +83,16 @@ export class WorkstationChart {
     };
   }
 
+  setIndicatorRecomputer(fn) {
+    this._recomputeIndicators = typeof fn === 'function' ? fn : null;
+  }
+
   setData({ symbol, timeframe, bars, series, cleanLevels, signals, trades, precision = 2, resetView = false }) {
     const symbolChanged = symbol !== this.symbol || timeframe !== this.timeframe;
     this.symbol = symbol || '';
     this.timeframe = timeframe || '5m';
-    this.bars = Array.isArray(bars) ? bars : [];
-    this.series = series || null;
+    this.bars = Array.isArray(bars) ? bars.map((b) => ({ ...b })) : [];
+    this.series = series || (this._recomputeIndicators && this.bars.length ? this._recomputeIndicators(this.bars) : null);
     this.cleanLevels = Array.isArray(cleanLevels) ? cleanLevels : [];
     this.signals = Array.isArray(signals) ? signals : [];
     this.trades = Array.isArray(trades) ? trades : [];
@@ -165,7 +170,7 @@ export class WorkstationChart {
         volume: 0,
         confirmed: false
       });
-      if (this.endOffset === 0 && this.bars.length > 500) {
+      if (this.rightOffset === 0 && this.bars.length > 1800) {
         this.bars.shift();
       }
     } else {
@@ -173,6 +178,9 @@ export class WorkstationChart {
       if (ltp > last.high) last.high = ltp;
       if (ltp < last.low) last.low = ltp;
       last.confirmed = false;
+    }
+    if (this._recomputeIndicators && this.bars.length) {
+      this.series = this._recomputeIndicators(this.bars);
     }
     this.render();
   }
@@ -542,20 +550,6 @@ export class WorkstationChart {
     const padBottom = 34;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
-    const rsiH = this.overlays.rsi ? Math.round(plotH * 0.19) : 0;
-    const volH = this.overlays.volume ? Math.round(plotH * 0.14) : 0;
-    const gaps = (rsiH ? 8 : 0) + (volH ? 6 : 0);
-    const priceH = Math.max(120, plotH - volH - rsiH - gaps);
-
-    // Subtle visual highlight on active/hovered Y-axis and X-axis stretch rails
-    if (this.dragMode === 'yscale' || this.hoverZone === 'yscale') {
-      ctx.fillStyle = this.dragMode === 'yscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
-      ctx.fillRect(padLeft + plotW, padTop, padRight, plotH);
-    }
-    if (this.dragMode === 'xscale' || this.hoverZone === 'xscale') {
-      ctx.fillStyle = this.dragMode === 'xscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
-      ctx.fillRect(padLeft, padTop + plotH, plotW, padBottom);
-    }
 
     this._clampOffset();
     const effectiveRight = Math.max(0, this.rightOffset);
@@ -593,6 +587,21 @@ export class WorkstationChart {
     const padRange = (maxP - minP) * 0.08;
     minP -= padRange;
     maxP += padRange;
+
+    const rsiH = this.overlays.rsi ? Math.round(plotH * 0.19) : 0;
+    const volH = (this.overlays.volume && maxVol > 0) ? Math.round(plotH * 0.14) : 0;
+    const gaps = (rsiH ? 8 : 0) + (volH ? 6 : 0);
+    const priceH = Math.max(120, plotH - volH - rsiH - gaps);
+
+    // Subtle visual highlight on active/hovered Y-axis and X-axis stretch rails
+    if (this.dragMode === 'yscale' || this.hoverZone === 'yscale') {
+      ctx.fillStyle = this.dragMode === 'yscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
+      ctx.fillRect(padLeft + plotW, padTop, padRight, plotH);
+    }
+    if (this.dragMode === 'xscale' || this.hoverZone === 'xscale') {
+      ctx.fillStyle = this.dragMode === 'xscale' ? 'rgba(59, 130, 246, 0.14)' : 'rgba(59, 130, 246, 0.06)';
+      ctx.fillRect(padLeft, padTop + plotH, plotW, padBottom);
+    }
 
     if (!this.autoScaleY && Number.isFinite(this.manualMinP) && Number.isFinite(this.manualMaxP) && this.manualMaxP > this.manualMinP) {
       minP = this.manualMinP;
@@ -704,38 +713,65 @@ export class WorkstationChart {
       }
     }
 
-    // Active Trade Entry / SL / T1-T3 lines
+    // Active Trade Entry / SL / T1-T3 lines (Spot-Anchored for Index Options & Spreads!)
     if (this.overlays.trades && this.trades.length) {
-      const activeTrade = this.trades.find((t) => t.status !== 'CLOSED' && (t.instrument === this.symbol || t.underlying === this.symbol));
-      if (activeTrade) {
-        const lines = [
-          { lbl: 'ENTRY', val: activeTrade.originalEntry, color: th.accent },
-          { lbl: 'SL', val: activeTrade.currentSL, color: th.bear },
-          { lbl: 'T1', val: activeTrade.targets?.t1, color: th.bull },
-          { lbl: 'T2', val: activeTrade.targets?.t2, color: th.bull },
-          { lbl: 'T3', val: activeTrade.targets?.t3, color: th.bull }
-        ];
+      const matchingTrades = this.trades.filter((t) => t.status !== 'CLOSED' && (t.instrument === this.symbol || t.underlying === this.symbol));
+      matchingTrades.slice(0, 2).forEach((activeTrade, tIdx) => {
+        const useSpot = activeTrade.underlying === this.symbol && activeTrade.spotTracking;
+        const isSp = activeTrade.structureType === 'SPREAD';
+        const tagPrefix = isSp ? 'SPD ' : '';
+        let lines = [];
+
+        if (useSpot) {
+          const st = activeTrade.spotTracking;
+          if (isSp && activeTrade.spreadMeta?.bias === 'NEUTRAL') {
+            lines = [
+              { lbl: 'IC SPOT', val: st.spotEntry, color: th.accent },
+              { lbl: 'IC LOW SL', val: st.rangeLowerSL, color: th.bear },
+              { lbl: 'IC HIGH SL', val: st.rangeUpperSL, color: th.bear }
+            ];
+          } else {
+            lines = [
+              { lbl: `${tagPrefix}ENTRY`, val: st.spotEntry, color: th.accent },
+              { lbl: `${tagPrefix}SL`, val: st.currentSpotSL, color: th.bear },
+              { lbl: `${tagPrefix}T1`, val: st.spotTargets?.t1, color: th.bull },
+              { lbl: `${tagPrefix}T2`, val: st.spotTargets?.t2, color: th.bull },
+              { lbl: `${tagPrefix}T3`, val: st.spotTargets?.t3, color: th.bull }
+            ];
+          }
+        } else {
+          lines = [
+            { lbl: 'ENTRY', val: activeTrade.originalEntry, color: th.accent },
+            { lbl: 'SL', val: activeTrade.currentSL, color: th.bear },
+            { lbl: 'T1', val: activeTrade.targets?.t1, color: th.bull },
+            { lbl: 'T2', val: activeTrade.targets?.t2, color: th.bull },
+            { lbl: 'T3', val: activeTrade.targets?.t3, color: th.bull }
+          ];
+        }
+
+        const pillOffsetX = tIdx * 66;
         lines.forEach((ln) => {
           if (!Number.isFinite(ln.val) || ln.val < minP || ln.val > maxP) return;
           const y = Math.round(yOf(ln.val)) + 0.5;
           ctx.save();
           ctx.strokeStyle = ln.color;
-          ctx.lineWidth = ln.lbl === 'SL' || ln.lbl === 'ENTRY' ? 1.5 : 1;
-          ctx.setLineDash(ln.lbl === 'ENTRY' ? [] : [5, 3]);
+          ctx.lineWidth = ln.lbl.includes('SL') || ln.lbl.includes('ENTRY') ? 1.5 : 1;
+          ctx.setLineDash(ln.lbl.includes('ENTRY') || ln.lbl.includes('SPOT') ? [] : [5, 3]);
           ctx.beginPath();
           ctx.moveTo(padLeft, y);
           ctx.lineTo(padLeft + plotW, y);
           ctx.stroke();
           ctx.setLineDash([]);
+          const pillW = Math.max(48, ln.lbl.length * 6.5 + 10);
           ctx.fillStyle = ln.color;
-          ctx.fillRect(padLeft + 4, y - 8, 48, 15);
+          ctx.fillRect(padLeft + 4 + pillOffsetX, y - 8, pillW, 15);
           ctx.fillStyle = '#FFFFFF';
           ctx.font = '700 9.5px "JetBrains Mono", monospace';
           ctx.textAlign = 'left';
-          ctx.fillText(ln.lbl, padLeft + 8, y + 3);
+          ctx.fillText(ln.lbl, padLeft + 8 + pillOffsetX, y + 3);
           ctx.restore();
         });
-      }
+      });
     }
 
     // Price pane drawings (clipped)
@@ -1060,7 +1096,8 @@ export class WorkstationChart {
       if (this.overlays.ema21 && Number.isFinite(s.emaFast?.[gi])) parts.push(`<span style="color:#D97706">EMA21 ${this._fmtPrice(s.emaFast[gi])}</span>`);
       if (this.overlays.ema50 && Number.isFinite(s.ema50?.[gi])) parts.push(`<span style="color:#EC4899">EMA50 ${this._fmtPrice(s.ema50[gi])}</span>`);
       if (this.overlays.ema200 && Number.isFinite(s.emaTrend?.[gi])) parts.push(`<span style="color:${th.ema200}">EMA200 ${this._fmtPrice(s.emaTrend[gi])}</span>`);
-      if (this.overlays.vwap && Number.isFinite(s.vwap?.[gi])) parts.push(`<span style="color:#8B5CF6">VWAP ${this._fmtPrice(s.vwap[gi])}</span>`);
+      if (this.overlays.vwap && Number.isFinite(s.vwap?.[gi])) parts.push(`<span style="color:#8B5CF6">${s.vwapIsTwap ? 'VWAP(TWAP)' : 'VWAP'} ${this._fmtPrice(s.vwap[gi])}</span>`);
+      if (this.overlays.bb && Number.isFinite(s.bbUpper?.[gi]) && Number.isFinite(s.bbLower?.[gi])) parts.push(`<span style="color:#0EA5E9">BB ${this._fmtPrice(s.bbUpper[gi])}/${this._fmtPrice(s.bbMid?.[gi])}/${this._fmtPrice(s.bbLower[gi])}</span>`);
       if (this.overlays.rsi && Number.isFinite(s.rsi?.[gi])) parts.push(`<span style="color:#A855F7">RSI ${s.rsi[gi].toFixed(1)}</span>`);
       this.legendEl.innerHTML = parts.join(' · ');
     }

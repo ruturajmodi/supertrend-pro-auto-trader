@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.2.0)
+// js/app.js — Institutional Workstation Controller (v3.2.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -100,6 +100,12 @@ const uiPrefs = {
   enforceStaticIpGate: true,
   allowAfterHoursAutoPoll: false,
   ...loadJSON(PREFS_KEY, {})
+};
+uiPrefs.chartOverlays = {
+  supertrend: true, ema8: true, ema13: false, ema21: true, ema50: false,
+  ema200: true, vwap: true, bb: false, rsi: false,
+  cleanLevels: true, signals: true, trades: true, volume: true,
+  ...(uiPrefs.chartOverlays || {})
 };
 
 
@@ -293,6 +299,7 @@ const mainChart = new WorkstationChart(
   document.getElementById('main-chart-canvas'),
   document.getElementById('chart-legend')
 );
+mainChart.setIndicatorRecomputer((bars) => computeChartIndicators(bars, getActiveStrategyConfig()));
 
 function isDemoActive() { return state.workspaceMode === 'DEMO'; }
 function isLiveActive() { return state.workspaceMode === 'LIVE'; }
@@ -1349,17 +1356,22 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   let ltf, htf, daily;
   if (uiPrefs.dataAdapter === 'ANGEL_WORKER' && state.conn.angel.state === 'connected' && inst.angelToken) {
     try {
-      ltf = await fetchAngelOHLC(state.workerUrl, inst, 'FIVE_MINUTE', state.workerApiKey);
-      htf = { bars: resampleToHTF(ltf.bars, 60) };
-      daily = { bars: resampleToDaily(ltf.bars) };
+      const [a5m, a60m, a1d] = await Promise.all([
+        fetchAngelOHLC(state.workerUrl, inst, 'FIVE_MINUTE', state.workerApiKey, 25),
+        fetchAngelOHLC(state.workerUrl, inst, 'ONE_HOUR', state.workerApiKey, 180).catch(() => null),
+        fetchAngelOHLC(state.workerUrl, inst, 'ONE_DAY', state.workerApiKey, 500).catch(() => null)
+      ]);
+      ltf = a5m;
+      htf = (a60m?.bars?.length >= 60) ? a60m : { bars: resampleToHTF(ltf.bars, 60) };
+      daily = (a1d?.bars?.length >= 20) ? a1d : { bars: resampleToDaily(ltf.bars) };
     } catch (_) { ltf = null; }
   }
   if (!ltf) {
     if (!inst.yahoo) throw new Error(`No Yahoo symbol mapping for ${symbol}`);
     [ltf, htf, daily] = await Promise.all([
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '5m', '5d'),
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '60m', '1mo'),
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '3mo')
+      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '5m', '1mo'),
+      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '60m', '6mo'),
+      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '2y')
     ]);
     if (state.conn.angel.state === 'disconnected') {
       state.conn.angel = { state: 'data_delayed', detail: 'Using delayed Yahoo feed via Worker' };
@@ -5000,7 +5012,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.2.0)',
+    'Complete Operations & User Manual (v3.2.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5010,7 +5022,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.2.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.2.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6106,14 +6118,10 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   if (state.workerUrl) { verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }); }
   refreshWakeLock();
   splashCtrl.setProgress(80, bootMkt.isOpen ? 'Streaming Scoped Watchlist & Chart…' : 'Loading Last Session Snapshot…');
-  // One fast scoped snapshot on open (so chart & header aren't blank), then auto-poll ONLY if market is live!
-  if (bootMkt.isAutoFetchAllowed || uiPrefs.allowAfterHoursAutoPoll) {
-    await runLiveQuoteTick({ manual: true });
-    fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
-  } else {
-    // Holiday/After-hours: do NOT spam auto-poll; just load cached bars or 1 quick snapshot on manual click
-    if (state.barsBySymbol.has(state.activeSymbol)) syncMainChart(true);
-  }
+  // Always load ONE fast last-session snapshot on boot so Chart, Indicators & Header aren't blank on holidays/after-hours;
+  // continuous auto-polling inside configurePolling() still stays strictly paused outside live market hours!
+  await runLiveQuoteTick({ manual: true });
+  fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
   configurePolling();
   splashCtrl.setProgress(100, 'Workstation Ready');
   setTimeout(() => splashCtrl.hide(), 520);

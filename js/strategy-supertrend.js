@@ -435,6 +435,37 @@ function calcSessionVWAP(bars) {
   return out;
 }
 
+/**
+ * Chart-display Session VWAP with equal-weight intraday Session TWAP fallback
+ * for zero-volume Index Spots (NIFTY, SENSEX, BANKNIFTY, FINNIFTY, MIDCPNIFTY).
+ * Resets cleanly each trading day at 09:15 IST without modifying Pine V2 signal scoring.
+ */
+function calcChartSessionVWAP(bars) {
+  const realVwap = calcSessionVWAP(bars);
+  const hasAnyVol = realVwap.some((v) => Number.isFinite(v));
+  if (hasAnyVol) return { values: realVwap, isTwapFallback: false };
+
+  const out = new Array(bars.length).fill(NaN);
+  let curDay = null;
+  let cumP = 0;
+  let count = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const { dateKey } = getISTInfo(bars[i].time);
+    if (dateKey !== curDay) {
+      curDay = dateKey;
+      cumP = 0;
+      count = 0;
+    }
+    const hlc3 = (bars[i].high + bars[i].low + bars[i].close) / 3;
+    if (Number.isFinite(hlc3)) {
+      cumP += hlc3;
+      count++;
+      out[i] = cumP / count;
+    }
+  }
+  return { values: out, isTwapFallback: true };
+}
+
 function alignCompletedHTF(bars, htfBars, htfMinutes, htfEmaLen) {
   const n = bars.length;
   const htfCloseAligned = new Array(n).fill(NaN);
@@ -473,14 +504,16 @@ export function computeChartIndicators(bars, userCfg = {}) {
   const emaFast = calcEMA(closes, cfg.pbLen);
   const ema50 = calcEMA(closes, 50);
   const emaTrend = calcEMA(closes, cfg.emaLen);
-  const vwap = calcSessionVWAP(bars);
+  const chartVwap = calcChartSessionVWAP(bars);
   const bb = calcBollinger(closes, 20, 2.0);
   const rsi = calcRSI(closes, 14);
   const { adx } = calcDMI(bars, cfg.adxLen);
   const atr = calcATR(bars, cfg.atrLen);
 
   return {
-    st, dir, ema8, ema13, emaFast, ema50, emaTrend, vwap,
+    st, dir, ema8, ema13, emaFast, ema50, emaTrend,
+    vwap: chartVwap.values,
+    vwapIsTwap: chartVwap.isTwapFallback,
     bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower,
     rsi, adx, atr
   };
@@ -513,6 +546,7 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   const hiRev = calcHighest(highs, cfg.revLen);
   const loRev = calcLowest(lows, cfg.revLen);
   const vwapV = calcSessionVWAP(bars);
+  const chartVwap = calcChartSessionVWAP(bars);
   const bb = calcBollinger(closes, 20, 2.0);
   const rsiV = calcRSI(closes, 14);
   const { htfCloseAligned, htfEmaAligned } = alignCompletedHTF(bars, htfBars, cfg.htfMinutes, cfg.htfEmaLen);
@@ -742,7 +776,9 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     signals,
     latest: latestSnapshot,
     series: {
-      st, dir, ema8, ema13, emaFast, ema50, emaTrend, vwap: vwapV,
+      st, dir, ema8, ema13, emaFast, ema50, emaTrend,
+      vwap: chartVwap.values,
+      vwapIsTwap: chartVwap.isTwapFallback,
       bbUpper: bb.upper, bbMid: bb.mid, bbLower: bb.lower, rsi: rsiV, atr: atrV
     }
   };

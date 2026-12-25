@@ -271,7 +271,22 @@ const scOut = evaluateSignalsPredictionVsActual(stDemo.signals, gen.bars);
 assert.equal(scOut.summary.total, stDemo.signals.length);
 assert.ok(scOut.summary.accuracyPct >= 0 && scOut.summary.accuracyPct <= 100);
 
-console.log('ALL v3.2.0 REDESIGN TESTS PASSED');
+// 18. Verify v3.2.1 Zero-Volume Index Spot VWAP(TWAP) Fallback & Full Indicator Suite
+const zeroVolBars = gen.bars.map((b) => ({ ...b, volume: 0 }));
+const indZeroVol = computeChartIndicators(zeroVolBars);
+assert.equal(indZeroVol.vwapIsTwap, true, 'Zero-volume Index Spot must activate intraday TWAP fallback for VWAP overlay');
+assert.ok(Number.isFinite(indZeroVol.vwap[indZeroVol.vwap.length - 1]), 'Chart VWAP(TWAP) must produce valid finite values on zero-volume indices');
+assert.ok(Number.isFinite(indZeroVol.ema8[indZeroVol.ema8.length - 1]), 'EMA 8 must be finite');
+assert.ok(Number.isFinite(indZeroVol.ema13[indZeroVol.ema13.length - 1]), 'EMA 13 must be finite');
+assert.ok(Number.isFinite(indZeroVol.emaFast[indZeroVol.emaFast.length - 1]), 'EMA 21 must be finite');
+assert.ok(Number.isFinite(indZeroVol.ema50[indZeroVol.ema50.length - 1]), 'EMA 50 must be finite');
+assert.ok(Number.isFinite(indZeroVol.emaTrend[indZeroVol.emaTrend.length - 1]), 'EMA 200 must be finite on 200+ bar feeds');
+assert.ok(Number.isFinite(indZeroVol.bbUpper[indZeroVol.bbUpper.length - 1]), 'Bollinger Bands must be finite');
+assert.ok(Number.isFinite(indZeroVol.rsi[indZeroVol.rsi.length - 1]), 'RSI(14) must be finite');
+assert.ok(Number.isFinite(indZeroVol.st[indZeroVol.st.length - 1]), 'Supertrend(10,3) must be finite');
+
+console.log('ALL v3.2.1 REDESIGN TESTS PASSED');
+
 
 
 

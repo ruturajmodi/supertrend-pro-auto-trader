@@ -341,11 +341,12 @@ export async function fetchHistorical5mRange(workerUrl, yahooSymbol, days = 30) 
   return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '1mo');
 }
 
-export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '') {
+export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '', days = null) {
   const cleanUrl = workerUrl.replace(/\/+$/, '');
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
-  const url = `${cleanUrl}/api/angel/candles?exchange=${encodeURIComponent(instrument.exchange)}&symboltoken=${encodeURIComponent(instrument.angelToken || '')}&interval=${encodeURIComponent(interval)}`;
+  const daysQs = Number.isFinite(days) && days > 0 ? `&days=${Math.round(days)}` : '';
+  const url = `${cleanUrl}/api/angel/candles?exchange=${encodeURIComponent(instrument.exchange)}&symboltoken=${encodeURIComponent(instrument.angelToken || '')}&interval=${encodeURIComponent(interval)}${daysQs}`;
   const res = await fetchWithTimeout(url, { headers }, 6000);
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) throw new Error(data.error || `Angel One proxy HTTP ${res.status}`);

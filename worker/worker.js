@@ -1293,7 +1293,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.2.0',
+        version: '3.2.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1503,7 +1503,9 @@ export default {
       const symboltoken = u.searchParams.get('symboltoken') || '';
       const interval = u.searchParams.get('interval') || 'FIVE_MINUTE';
       if (!symboltoken) return new Response(JSON.stringify({ ok: false, error: 'Missing symboltoken.' }), { status: 400, headers: cors });
-      const now = new Date(), from = new Date(now.getTime() - 5 * 86400000);
+      const defaultDays = interval === 'ONE_DAY' ? 500 : interval === 'ONE_HOUR' ? 180 : 25;
+      const reqDays = Math.max(3, Math.min(730, Number(u.searchParams.get('days')) || defaultDays));
+      const now = new Date(), from = new Date(now.getTime() - reqDays * 86400000);
       const fmt = (d) => { const ist = new Date(d.getTime() + 19800000); return `${ist.toISOString().slice(0, 10)} ${ist.toISOString().slice(11, 16)}`; };
       try {
         const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
