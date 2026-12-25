@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.9.0)
+// js/app.js — Institutional Workstation Controller (v3.0.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -7,7 +7,16 @@ import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
 import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
-import { runMultiModelBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
+import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
+import {
+  DEFAULT_SPREAD_CONFIG,
+  SPREAD_PRESETS,
+  buildSpreadFromChain,
+  selectBestBenefitExecutionPlan,
+  markSpreadTrade,
+  renderSpreadPayoffCanvas
+} from './spread-engine.js';
+import { MANUAL_BODY_HTML, printManualPDF, downloadOfflineManualHTML } from './user-manual.js';
 import {
   DEFAULT_GREEKS_ENTRY_CONFIG,
   OC_COLUMN_DEFS,
@@ -83,6 +92,7 @@ const uiPrefs = {
   tradingInstruments: ['NIFTY', 'SENSEX'],
   greeksCfg: { ...DEFAULT_GREEKS_ENTRY_CONFIG },
   ocCustomise: { ...DEFAULT_OC_CUSTOMISE, columns: [...DEFAULT_OC_CUSTOMISE.columns] },
+  spreadCfg: { ...DEFAULT_SPREAD_CONFIG, fixedWidthBySymbol: { ...DEFAULT_SPREAD_CONFIG.fixedWidthBySymbol }, perIndexMode: { ...DEFAULT_SPREAD_CONFIG.perIndexMode } },
   sigTradeListOnly: false,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
@@ -108,6 +118,12 @@ uiPrefs.tradingInstruments = Array.isArray(uiPrefs.tradingInstruments)
   };
 })();
 
+uiPrefs.spreadCfg = {
+  ...DEFAULT_SPREAD_CONFIG,
+  ...(uiPrefs.spreadCfg || {}),
+  fixedWidthBySymbol: { ...DEFAULT_SPREAD_CONFIG.fixedWidthBySymbol, ...(uiPrefs.spreadCfg?.fixedWidthBySymbol || {}) },
+  perIndexMode: { ...DEFAULT_SPREAD_CONFIG.perIndexMode, ...(uiPrefs.spreadCfg?.perIndexMode || {}) }
+};
 let strategyCfgOverrides = loadJSON(STRAT_CFG_KEY, {});
 
 const state = {
@@ -143,6 +159,7 @@ const state = {
   rejectedSignalIds: new Set(),
   seenAlertSignalIds: new Set(),
   backtestReport: null,
+  backtestStructureReport: null,
   backtestSelectedModel: 'ATR_BASELINE',
   backtestBars: null,
   backtestCsvBars: null,
@@ -313,6 +330,18 @@ function fmtRelativeAge(ts, refNow = Date.now()) {
 }
 
 function getTradeMarkPrice(t) {
+  if (!t) return null;
+  if (t.structureType === 'SPREAD') {
+    const spot = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking?.lastSpot ?? t.underlyingEntryRef;
+    const ch = state.optionChainsBySymbol.get(t.underlying);
+    const m = markSpreadTrade(t, ch, spot);
+    if (m) {
+      t.lastMarkedPrice = Number(Math.abs(m.currentNetValue).toFixed(2));
+      t.lastProfitPctOfMax = m.profitPctOfMax;
+      return t.lastMarkedPrice;
+    }
+    return t.lastMarkedPrice ?? t.originalEntry;
+  }
   if (isDemoActive()) {
     if (Number.isFinite(t.lastMarkedPrice)) return t.lastMarkedPrice;
     if (t.instrument === demoEngine.symbol) return demoEngine.getCurrentLTP() ?? t.originalEntry;
@@ -726,6 +755,17 @@ function syncAutomationControlsUI() {
   setChk('cfg-auto-moni', uiPrefs.autoMonitorTrades);
   setChk('cfg-auto-rev', execEngine.autoReversalEnabled);
   setChk('cfg-enforce-ip', uiPrefs.enforceStaticIpGate);
+  const spc = uiPrefs.spreadCfg || DEFAULT_SPREAD_CONFIG;
+  setChk('cfg-single-opt-on', spc.singleOptEnabled !== false);
+  setChk('cfg-spread-on', Boolean(spc.spreadEnabled));
+  setVal('cfg-coexec-mode', spc.coExecMode || 'SMART_AUTO');
+  setVal('cfg-spread-pref', spc.spreadPreference || 'AUTO_BEST');
+  setVal('cfg-spread-legpick', spc.legPickMode || 'DELTA');
+  setVal('cfg-spread-cr-tp', spc.creditTargetPct ?? 60);
+  setVal('cfg-spread-cr-sl', spc.creditStopLossMult ?? 1.5);
+  setVal('cfg-peridx-nifty', spc.perIndexMode?.NIFTY || 'SPREAD');
+  setVal('cfg-peridx-sensex', spc.perIndexMode?.SENSEX || 'SINGLE_OPT');
+  setChk('cfg-spread-ic-on', Boolean(spc.ironCondorEnabled));
   syncTradingListBadges();
 
   const ind = document.getElementById('auto-live-indicator');
@@ -1093,6 +1133,16 @@ function markAndTrailOpenTrades(symbol, ltp) {
   const ex = activeExec();
 
   for (const t of tm.getOpenTrades()) {
+    if (t.structureType === 'SPREAD' && t.underlying === symbol) {
+      const chain = state.optionChainsBySymbol.get(symbol);
+      const spMark = markSpreadTrade(t, chain, ltp);
+      if (spMark) {
+        ex.evaluateSpreadTick(t.tradeId, ltp, spMark).then((res) => {
+          if (res?.action === 'CLOSED' || (res?.actions && res.actions.length)) renderAll();
+        }).catch(() => {});
+      }
+      continue;
+    }
     if (t.underlying === symbol && t.spotTracking) {
       const optMark = lookupOptionMarkPrice(t, ltp);
       t.lastMarkedPrice = optMark;
@@ -1140,20 +1190,47 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
     return;
   }
 
-  const gk = await resolveGreeksOptionQuoteForSignal(latestSig, inst, { requireLiveBrokerChain: isLiveActive() });
-  if (!gk.ok) {
-    ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Auto-exec skipped ${inst.symbol}: ${gk.reason}`);
+  const chain = await getOrFetchOptionChain(inst.symbol, { forceRefresh: false });
+  if (!chain) {
+    ex._log('WARN', 'CHAIN_SKIP', `Auto-exec skipped ${inst.symbol}: Option chain unavailable.`);
+    return;
+  }
+  if (isLiveActive() && !chain.isLiveBrokerData) {
+    ex._log('WARN', 'LIVE_CHAIN_REQ', `LIVE auto-exec skipped ${inst.symbol}: Connect Angel One for verified live chain.`);
+    return;
+  }
+  const latestAdx = Number(stRes?.metrics?.adx ?? 22);
+  const plan = selectBestBenefitExecutionPlan({
+    chain, instrument: inst, signal: latestSig,
+    regime: { adx: latestAdx, atmIV: chain.analytics?.atmIV ?? 14.5, dteDays: chain.dteDays },
+    cleanLevels: state.cleanLevels, spreadCfg: uiPrefs.spreadCfg, isLiveMode: isLiveActive()
+  });
+
+  if (!plan.ok || !plan.decisions?.length) {
+    ex._log('INFO', 'COEXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${plan.reason || 'Both engines disabled'}`);
     return;
   }
 
-  const res = await ex.processConfirmedSignal(latestSig, inst, gk.quote, nowMs);
-  if (res.ok && res.trade) {
-    res.trade.underlyingEntryRef = latestSig.entry;
-    res.trade.lastMarkedPrice = res.trade.originalEntry;
-    tm.persist();
-    ex.saveConfig();
-  } else if (!res.ok && res.reason && !res.reason.includes('Duplicate signal event')) {
-    ex._log('WARN', 'AUTO_EXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${res.reason}`);
+  for (const dec of plan.decisions) {
+    if (dec.structureType === 'SPREAD' && dec.spreadPlan) {
+      const spRes = await ex.executeSpreadPlan(dec.spreadPlan, inst, {
+        budgetSharePct: dec.budgetSharePct || 100, signalId: latestSig.id, reason: dec.reason
+      });
+      if (!spRes.ok && spRes.reason && !spRes.reason.includes('already open')) {
+        ex._log('WARN', 'AUTO_SPREAD_SKIP', `Auto-Spread skipped ${inst.symbol}: ${spRes.reason}`);
+      }
+    } else if (dec.structureType === 'SINGLE_OPT') {
+      const gk = await resolveGreeksOptionQuoteForSignal(latestSig, inst, { requireLiveBrokerChain: isLiveActive() });
+      if (!gk.ok) { ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Single Option skipped ${inst.symbol}: ${gk.reason}`); continue; }
+      const res = await ex.processConfirmedSignal(latestSig, inst, gk.quote, nowMs);
+      if (res.ok && res.trade) {
+        res.trade.underlyingEntryRef = latestSig.entry;
+        res.trade.lastMarkedPrice = res.trade.originalEntry;
+        tm.persist(); ex.saveConfig();
+      } else if (!res.ok && res.reason && !res.reason.includes('Duplicate signal event')) {
+        ex._log('WARN', 'AUTO_EXEC_SKIP', `Single Option skipped ${inst.symbol}: ${res.reason}`);
+      }
+    }
   }
 }
 
@@ -1393,6 +1470,7 @@ async function syncCloudAutomationConfig(silent = true) {
       autoReversalEnabled: Boolean(execEngine.autoReversalEnabled),
       executionMode: isLiveActive() ? 'LIVE' : 'PAPER',
       strategyCfg: getActiveStrategyConfig(),
+      spreadCfg: uiPrefs.spreadCfg,
       riskCfg: execEngine.riskCfg,
       notif: {
         telegramEnabled: Boolean(notifMgr.prefs.telegramEnabled),
@@ -1826,28 +1904,37 @@ function renderDashboard() {
       atBar.innerHTML = openTrades.map((t) => {
         const ltp = getTradeMarkPrice(t);
         const upnl = tm.calcUnrealizedPnL(t, ltp);
-        const slTxt = t.spotTracking ? `Spot SL ${t.spotTracking.currentSpotSL}` : `SL ₹${t.currentSL}`;
+        const isSp = t.structureType === 'SPREAD';
+        const slTxt = isSp && t.spreadMeta?.bias === 'NEUTRAL'
+          ? `Range ${t.spotTracking?.rangeLowerSL}–${t.spotTracking?.rangeUpperSL}`
+          : (t.spotTracking ? `Spot SL ${t.spotTracking.currentSpotSL}` : `SL ₹${t.currentSL}`);
         const m = t.achievedMilestones || {};
+        const dirBadgeCls = isSp ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear');
+        const dirBadgeTxt = isSp ? (t.spreadMeta?.isCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD') : t.direction;
+        const legsChips = isSp && t.legs?.length
+          ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType} ₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}</span>`).join('')}</div>`
+          : '';
         return `
           <div class="active-trade-pill ${upnl >= 0 ? 'is-profit' : 'is-loss'}" data-at-pill="${t.tradeId}">
             <div style="min-width:0;">
               <div class="flex" style="gap:5px;">
-                <span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span>
+                <span class="badge ${dirBadgeCls}">${dirBadgeTxt}</span>
                 <strong style="font-size:12.5px;">${t.instrument}</strong>
                 <span class="num muted" style="font-size:11px;">x${t.remainingQuantity}</span>
-                <span class="tp-stepper">
-                  <span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span>
-                  <span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span>
-                  <span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span>
-                </span>
+                ${isSp
+                  ? `<span class="badge b-neutral num">${t.lastProfitPctOfMax ?? 0}% MaxP</span>`
+                  : `<span class="tp-stepper"><span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span><span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span><span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span></span>`}
               </div>
               <div class="num muted" style="font-size:11px;margin-top:2px;">
-                Avg ₹${t.originalEntry} · LTP <strong data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</strong> · <span class="bear">${slTxt}</span>
+                ${isSp
+                  ? `Net ${t.spreadMeta?.isCredit ? 'Cr' : 'Dr'} ₹${t.originalEntry} · MaxP ₹${Math.round(t.spreadMeta?.maxProfitTotal || 0)} · Θ ${t.greeks?.thetaPerDayINR >= 0 ? '+' : ''}₹${Math.round(t.greeks?.thetaPerDayINR || 0)}/d · <span class="bear">${slTxt}</span>`
+                  : `Avg ₹${t.originalEntry} · LTP <strong data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</strong> · <span class="bear">${slTxt}</span>`}
               </div>
+              ${legsChips}
             </div>
             <div class="flex" style="gap:8px;">
               <div class="num ${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}" style="font-size:14.5px;font-weight:800;">${fmtINR(upnl, true)}</div>
-              <button class="btn btn-sm btn-bear" data-at-exit="${t.tradeId}">Exit</button>
+              <button class="btn btn-sm btn-bear" data-at-exit="${t.tradeId}">${isSp ? 'Exit (Sell-1st)' : 'Exit'}</button>
             </div>
           </div>`;
       }).join('');
@@ -2428,61 +2515,95 @@ function openOcScalperModal() {
   };
 }
 
-function openOcStrategyBasketModal() {
-  if (!state.ocBasketLegs.length) {
-    openModal('Option Strategy Basket', `
-      <p class="muted" style="font-size:12.5px;">Turn on the <strong>Basket</strong> switch at the top right of the Option Chain, then tap any Call or Put strikes to build a multi-leg strategy (Straddle, Strangle, Spread) and execute all legs together.</p>
-    `, `<button class="btn btn-sm" id="btn-oc-enable-basket-now">Turn On Basket Mode</button>`);
-    document.getElementById('btn-oc-enable-basket-now').onclick = () => {
-      state.ocBasketMode = true;
-      const chk = document.getElementById('chk-oc-basket');
-      if (chk) chk.checked = true;
-      closeModal('modal-generic');
-      showToast({ type: 'NEW_SIGNAL', title: 'Basket Mode Active', body: 'Tap Call or Put rows to add legs to your strategy basket.' });
-    };
-    return;
-  }
+function openOcStrategyBasketModal(initialPreset = 'BULL_PUT_CREDIT') {
+  const sym = state.optionChainSymbol || 'NIFTY';
+  const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
+  const chain = state.optionChainsBySymbol.get(sym);
+  let activePreset = initialPreset;
+  let currentPlan = chain ? buildSpreadFromChain({ chain, instrument: inst, presetType: activePreset, spreadCfg: uiPrefs.spreadCfg, cleanLevels: state.cleanLevels }) : null;
 
-  const rowsHtml = state.ocBasketLegs.map((item, idx) => `
-    <tr>
-      <td><strong>${item.leg.tradingSymbol}</strong></td>
-      <td><span class="badge ${item.leg.optionType === 'CE' ? 'b-bull' : 'b-bear'}">BUY ${item.leg.optionType}</span></td>
-      <td class="num">₹${item.leg.ltp}</td>
-      <td class="num">${Number.isFinite(item.leg.delta) ? item.leg.delta.toFixed(2) : '--'}</td>
-      <td class="num bear">${Number.isFinite(item.leg.theta) ? item.leg.theta.toFixed(1) : '--'}</td>
-      <td><button class="btn btn-sm btn-ghost" data-bsk-rm="${idx}">✕</button></td>
-    </tr>`).join('');
+  openModal(
+    `Spread Builder & Expiry Payoff — ${sym} (${state.workspaceMode})`,
+    `
+      <div class="spread-preset-grid" id="oc-sp-preset-grid">
+        ${SPREAD_PRESETS.map((p) => `<button class="spread-preset-btn ${p.id === activePreset ? 'active' : ''}" data-sp-preset="${p.id}">${p.name}</button>`).join('')}
+      </div>
+      <div id="oc-sp-preview-area"></div>
+      <div style="margin-top:8px;">
+        <canvas id="oc-sp-payoff-canvas" style="width:100%;height:170px;display:block;border:1px solid var(--border-subtle);border-radius:8px;"></canvas>
+      </div>
+      ${state.ocBasketLegs.length ? `
+        <div class="panel" style="margin-top:8px;background:var(--bg-subtle);font-size:11.5px;">
+          <div class="row"><strong>Custom Basket Legs (${state.ocBasketLegs.length})</strong><button class="btn btn-sm btn-bull" id="btn-mod-bsk-exec">Execute Custom Basket</button></div>
+        </div>` : ''}
+    `,
+    `
+      <button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Close</button>
+      <button class="btn btn-sm btn-bull" id="btn-oc-sp-execute">Execute Spread (Buy-First → Sell-Second)</button>
+    `
+  );
 
-  openModal(`Option Strategy Basket (${state.ocBasketLegs.length} Legs)`, `
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Contract</th><th>Side</th><th>LTP</th><th>Δ</th><th>Θ</th><th></th></tr></thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-    </div>
-  `, `
-    <button class="btn btn-sm btn-ghost" id="btn-mod-bsk-clear">Clear All</button>
-    <button class="btn btn-sm btn-bull" id="btn-mod-bsk-exec">Execute All Legs (${state.workspaceMode})</button>
-  `);
+  const renderSpreadPreview = () => {
+    const box = document.getElementById('oc-sp-preview-area');
+    const execBtn = document.getElementById('btn-oc-sp-execute');
+    if (!box) return;
+    if (!chain) { box.innerHTML = '<div class="muted">Fetch the Option Chain first to construct spreads.</div>'; if (execBtn) execBtn.disabled = true; return; }
+    currentPlan = buildSpreadFromChain({ chain, instrument: inst, presetType: activePreset, spreadCfg: uiPrefs.spreadCfg, cleanLevels: state.cleanLevels });
+    if (!currentPlan.ok) { box.innerHTML = `<div class="bear" style="font-size:12px;">${escapeHtml(currentPlan.reason)}</div>`; if (execBtn) execBtn.disabled = true; return; }
+    if (execBtn) execBtn.disabled = false;
 
-  document.querySelectorAll('[data-bsk-rm]').forEach((b) => {
-    b.onclick = () => {
-      state.ocBasketLegs.splice(Number(b.dataset.bskRm), 1);
-      renderOcBasketBar();
-      renderOptionChainPage({ centerOnSpot: false });
-      openOcStrategyBasketModal();
+    const p = currentPlan;
+    const legsRows = p.legs.map((l) => `
+      <tr>
+        <td><span class="badge ${l.side === 'BUY' ? 'b-bull' : 'b-bear'}">${l.side} (#${l.legIndex})</span></td>
+        <td class="num"><strong>${l.tradingSymbol}</strong></td>
+        <td class="num">₹${l.entryPrice.toFixed(2)}</td>
+        <td class="num">${l.delta.toFixed(2)}</td>
+        <td class="num bear">${l.theta.toFixed(1)}</td>
+        <td class="muted" style="font-size:10.5px;">${l.role}</td>
+      </tr>`).join('');
+
+    box.innerHTML = `
+      <div class="row" style="margin-bottom:6px;font-size:12px;">
+        <strong>${p.displaySymbol}</strong>
+        <span class="badge b-spread">${p.isCredit ? `Net Credit +₹${Math.abs(p.netCashPerUnit)}` : `Net Debit -₹${Math.abs(p.netCashPerUnit)}`}</span>
+      </div>
+      <div class="grid-4" style="font-size:11.5px;margin-bottom:8px;background:var(--bg-subtle);padding:8px;border-radius:8px;">
+        <div><span class="muted">Max Profit / Lot</span><div class="num bull" style="font-weight:800;">+₹${Math.round(p.maxProfitPerLot).toLocaleString('en-IN')}</div></div>
+        <div><span class="muted">Max Loss / Lot</span><div class="num bear" style="font-weight:800;">-₹${Math.round(p.maxLossPerLot).toLocaleString('en-IN')}</div></div>
+        <div><span class="muted">Est. Hedged Margin</span><div class="num" style="font-weight:800;">₹${Math.round(p.estHedgedMarginPerLot).toLocaleString('en-IN')} <span class="bull">(${p.returnOnMarginPct}%)</span></div></div>
+        <div><span class="muted">Net Δ / Daily Θ</span><div class="num" style="font-weight:700;">Δ${p.netGreeks.delta.toFixed(2)} · <span class="${p.netGreeks.thetaPerDayINR >= 0 ? 'bull' : 'bear'}">${p.netGreeks.thetaPerDayINR >= 0 ? '+' : ''}₹${Math.round(p.netGreeks.thetaPerDayINR)}/d</span></div></div>
+      </div>
+      <div class="muted" style="font-size:11px;margin-bottom:6px;">
+        Breakeven(s): <strong class="num">${p.breakevens.length ? p.breakevens.join(' / ') : '--'}</strong> ·
+        R:R <strong class="num">1:${p.riskReward}</strong> ·
+        Execution Order: <strong>BUY Hedge First → SELL Short Second</strong>
+        ${p.expiryDayMarginNote ? `<div class="warn" style="margin-top:3px;">⚠ ${escapeHtml(p.expiryDayMarginNote)}</div>` : ''}
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>Seq / Side</th><th>Contract</th><th>LTP</th><th>Δ</th><th>Θ</th><th>Role</th></tr></thead><tbody>${legsRows}</tbody></table></div>
+    `;
+    renderSpreadPayoffCanvas(document.getElementById('oc-sp-payoff-canvas'), p, chain.spot);
+  };
+
+  document.querySelectorAll('[data-sp-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      activePreset = btn.dataset.spPreset;
+      document.querySelectorAll('[data-sp-preset]').forEach((x) => x.classList.toggle('active', x.dataset.spPreset === activePreset));
+      renderSpreadPreview();
     };
   });
-  document.getElementById('btn-mod-bsk-clear').onclick = () => {
-    state.ocBasketLegs = [];
-    renderOcBasketBar();
-    closeModal('modal-generic');
-    renderOptionChainPage({ centerOnSpot: false });
+  document.getElementById('btn-mod-bsk-exec')?.addEventListener('click', async () => { closeModal('modal-generic'); await executeOcBasketLegs(); });
+  document.getElementById('btn-oc-sp-execute').onclick = async () => {
+    if (!currentPlan?.ok) return;
+    if (isLiveActive()) {
+      if (!chain.isLiveBrokerData) { alert('LIVE spread execution blocked: connect Angel One SmartAPI first for verified live option chain quotes.'); return; }
+      if (!confirm(`Confirm LIVE Sahi Spread (Buy-First -> Sell-Second):\n${currentPlan.displaySymbol}\nEst. Hedged Margin: ₹${currentPlan.estHedgedMarginPerLot}?`)) return;
+    }
+    const res = await activeExec().executeSpreadPlan(currentPlan, inst, { isManual: true, forceReplace: false, allowMultiple: true, reason: `Manual Spread Builder (${currentPlan.name})` });
+    if (res.ok) { closeModal('modal-generic'); showToast({ type: 'ENTRY', title: `Spread Filled [${state.workspaceMode}]`, body: `${currentPlan.displaySymbol} (Buy-First Hedge Protected)` }); renderAll(); }
+    else alert(`Spread Rejected: ${res.reason}`);
   };
-  document.getElementById('btn-mod-bsk-exec').onclick = async () => {
-    closeModal('modal-generic');
-    await executeOcBasketLegs();
-  };
+  renderSpreadPreview();
 }
 
 async function executeOcBasketLegs() {
@@ -2711,6 +2832,8 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
   const analyticsBtn = document.getElementById('btn-oc-analytics-toggle');
   if (analyticsWrap) analyticsWrap.classList.toggle('hidden', !cust.showAnalytics);
   if (analyticsBtn) analyticsBtn.classList.toggle('active', Boolean(cust.showAnalytics));
+  const spTogBtn = document.getElementById('btn-oc-spread-toggle');
+  if (spTogBtn) { spTogBtn.textContent = `Auto-Spread: ${uiPrefs.spreadCfg?.spreadEnabled ? 'ON' : 'OFF'}`; spTogBtn.classList.toggle('active', Boolean(uiPrefs.spreadCfg?.spreadEnabled)); }
 
   const gridEl = document.getElementById('oc-panes-grid');
   if (gridEl) {
@@ -3432,7 +3555,7 @@ function renderOpenTrades() {
       const m = t.achievedMilestones || {};
       return `
         <tr>
-          <td><strong>${t.instrument}</strong><div class="muted" style="font-size:10px;">${t.executionMode || state.workspaceMode} · ${t.quantityMode || 'FIXED'}</div></td>
+          <td><strong>${t.instrument}</strong><div class="muted" style="font-size:10px;">${t.executionMode || state.workspaceMode} · ${t.structureType === 'SPREAD' ? (t.spreadMeta?.isCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD') : 'SINGLE OPT'} · ${t.quantityMode || 'FIXED'}</div>${t.structureType === 'SPREAD' && t.legs?.length ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType}</span>`).join('')}</div>` : ''}</td>
           <td>${t.strategyId}</td>
           <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
           <td class="num">${t.originalEntry} / ${t.averagePrice ?? t.originalEntry}</td>
@@ -3500,7 +3623,7 @@ function renderOpenTrades() {
                   <span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span>
                 </div>
               </div>
-              <div style="grid-column:1/-1;"><span class="lbl">${t.spotTracking ? 'Spot Targets (T1 / T2 / T3)' : 'Targets (T1 / T2 / T3)'}</span>${tDisp}</div>
+              <div style="grid-column:1/-1;"><span class="lbl">${t.structureType === 'SPREAD' ? `Spread Payoff (MaxP ₹${Math.round(t.spreadMeta?.maxProfitTotal || 0)} · MaxL ₹${Math.round(t.spreadMeta?.maxLossTotal || 0)} · ${t.lastProfitPctOfMax ?? 0}% MaxP)` : (t.spotTracking ? 'Spot Targets (T1 / T2 / T3)' : 'Targets (T1 / T2 / T3)')}</span>${t.structureType === 'SPREAD' && t.legs?.length ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType} @₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}</span>`).join('')}</div>` : tDisp}</div>
             </div>
             <div class="pos-card-actions">
               <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL</button>
@@ -3778,6 +3901,7 @@ async function executeMultiModelBacktest() {
     state.backtestReport = report;
     state.backtestBars = bars5m;
     state.backtestSelectedModel = report.winner?.modelId || 'ATR_BASELINE';
+    state.backtestStructureReport = runStructureComparisonBacktest({ instrument: inst, bars5m, strategyCfg: getActiveStrategyConfig(), slModelId: state.backtestSelectedModel, options });
 
     if (metaEl) {
       metaEl.textContent = `${sym} · ${report.barsEvaluated} bars (${report.fromDate} → ${report.toDate}) · ${report.totalRawSignals} confirmed signals · ${sourceLabel}`;
@@ -3808,6 +3932,39 @@ function renderBacktestPage() {
     if (winBanner) winBanner.classList.add('hidden');
     return;
   }
+
+  const spPanel = document.getElementById('bt-structure-panel');
+  const spTbody = document.getElementById('bt-structure-tbody');
+  const spNote = document.getElementById('bt-struct-sl-note');
+  const sr = state.backtestStructureReport;
+  if (spPanel && spTbody && sr?.ok && sr.structures?.length) {
+    spPanel.classList.remove('hidden');
+    if (spNote) spNote.textContent = `SL: ${SL_MODELS.find((x) => x.id === sr.slModelId)?.short || sr.slModelId}`;
+    spTbody.innerHTML = sr.structures.map((s, idx) => `
+      <tr class="${idx === 0 ? 'bt-row-winner' : ''}">
+        <td class="num"><strong>#${idx + 1}</strong> ${idx === 0 ? '<span class="badge b-bull">BEST</span>' : ''}</td>
+        <td><strong>${escapeHtml(s.label)}</strong><div class="muted" style="font-size:10px;">${escapeHtml(s.desc)}</div></td>
+        <td class="num">${s.trades} <span class="muted">(${s.mix})</span></td>
+        <td class="num ${s.winRate >= 50 ? 'bull' : ''}" style="font-weight:700;">${s.winRate}%</td>
+        <td class="num ${s.profitFactor >= 1.5 ? 'bull' : ''}" style="font-weight:700;">${s.profitFactor}</td>
+        <td class="num muted">${fmtINR(s.chargesINR)}</td>
+        <td class="num ${s.netINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(s.netINR, true)}</td>
+        <td class="num bear">${fmtINR(-s.maxDrawdownINR)}</td>
+        <td><button class="btn btn-sm btn-ghost" data-bt-apply-struct="${s.id}">Apply Mode</button></td>
+      </tr>`).join('');
+    spTbody.querySelectorAll('[data-bt-apply-struct]').forEach((b) => {
+      b.onclick = () => {
+        const sid = b.dataset.btApplyStruct;
+        if (sid === 'SINGLE_OPT') { uiPrefs.spreadCfg.singleOptEnabled = true; uiPrefs.spreadCfg.spreadEnabled = false; }
+        else if (sid === 'DEBIT_SPREAD') { uiPrefs.spreadCfg.singleOptEnabled = false; uiPrefs.spreadCfg.spreadEnabled = true; uiPrefs.spreadCfg.spreadPreference = 'DEBIT_ONLY'; }
+        else if (sid === 'CREDIT_SPREAD') { uiPrefs.spreadCfg.singleOptEnabled = false; uiPrefs.spreadCfg.spreadEnabled = true; uiPrefs.spreadCfg.spreadPreference = 'CREDIT_ONLY'; }
+        else { uiPrefs.spreadCfg.singleOptEnabled = true; uiPrefs.spreadCfg.spreadEnabled = true; uiPrefs.spreadCfg.coExecMode = 'SMART_AUTO'; uiPrefs.spreadCfg.spreadPreference = 'AUTO_BEST'; }
+        state.engines.spreadEngine = uiPrefs.spreadCfg.spreadEnabled;
+        saveUIPrefs(); syncCloudAutomationConfig(true); syncSettingsInputs();
+        showToast({ type: 'ENTRY', title: 'Execution Structure Applied', body: `Live/Paper & Cloud 24×7 updated to: ${sid}` });
+      };
+    });
+  } else if (spPanel) { spPanel.classList.add('hidden'); }
 
   const base = report.results.find((r) => r.modelId === 'ATR_BASELINE');
   const win = report.winner;
@@ -3971,6 +4128,16 @@ function renderStrategyCentre() {
       timeframes: 'Daily Completed OHLC (Multi-Day Hold)',
       params: '42% Daily ATR14 SL Buffer · Daily Close SL Confirmation',
       configurable: false
+    },
+    {
+      key: 'spreadEngine',
+      id: 'SPREAD_AUTO_ENGINE',
+      name: 'Auto Best-Benefit Option Spreads (Co-Execution)',
+      desc: 'Runs Credit Spreads (Bull Put/Bear Call), Debit Spreads (Bull Call/Bear Put) & Sideways Iron Condors alongside Single Options via Buy-First/Sell-First Virtual Spread Brackets.',
+      instruments: 'NIFTY, SENSEX, BANKNIFTY, FINNIFTY, MIDCPNIFTY (Same-Expiry Hedged)',
+      timeframes: 'Live Option Chain + 5m Signals + 24×7 Cloud Worker',
+      params: `Single: ${uiPrefs.spreadCfg?.singleOptEnabled ? 'ON' : 'OFF'} · Spreads: ${uiPrefs.spreadCfg?.spreadEnabled ? 'ON' : 'OFF'} · Mode: ${uiPrefs.spreadCfg?.coExecMode} · Credit Book: ${uiPrefs.spreadCfg?.creditTargetPct ?? 60}%`,
+      configurable: false
     }
   ];
 
@@ -4005,7 +4172,7 @@ function renderStrategyCentre() {
     b.onclick = () => {
       const k = b.dataset.scToggle;
       if (!confirm(`Confirm ${state.engines[k] ? 'disabling' : 'enabling'} strategy engine "${k}"?`)) return;
-      state.engines[k] = !state.engines[k];
+      state.engines[k] = !state.engines[k]; if (k === 'spreadEngine') { uiPrefs.spreadCfg.spreadEnabled = state.engines[k]; saveUIPrefs(); syncCloudAutomationConfig(true); }
       localStorage.setItem('st_engines', JSON.stringify(state.engines));
       syncSettingsInputs();
       renderAll();
@@ -4370,14 +4537,20 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.9.0)', `
-    <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.9.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
-      <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
-      <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
-      <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
-    </div>
-  `);
+  openModal(
+    'Complete Operations & User Manual (v3.0.0)',
+    MANUAL_BODY_HTML,
+    `
+      <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
+      <button class="btn btn-sm btn-bull" id="btn-manual-print-pdf">Print / Save as PDF (A4)</button>
+      <button class="btn btn-sm" data-close-modal="modal-generic">Close</button>
+    `
+  );
+  document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
+    downloadOfflineManualHTML();
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.0.0.html' });
+  });
+  document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
 
 document.getElementById('btn-notif-drawer')?.addEventListener('click', () => {
@@ -4409,7 +4582,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
       <button class="more-tile" id="more-lock"><span>${securityLock.config.enabled ? 'Lock App Now' : 'Setup App Lock'}</span><span>🔒</span></button>
       <button class="more-tile" id="more-sound"><span>Sound: ${soundEngine.prefs.enabled ? 'ON' : 'MUTED'}</span><span>♪</span></button>
       <button class="more-tile" id="more-health"><span>System Health</span><span>●</span></button>
-      <button class="more-tile" id="more-docs"><span>Docs &amp; Info</span><span>?</span></button>
+      <button class="more-tile" id="more-docs"><span>User Manual &amp; PDF</span><span>?</span></button>
       <button class="more-tile" id="more-emg" style="border-color:var(--bear-border);color:var(--bear-text);"><span>Emergency Panel</span><span>!</span></button>
     </div>
   `);
@@ -4822,7 +4995,16 @@ document.getElementById('btn-oc-analytics-toggle')?.addEventListener('click', ()
   renderOptionChainPage({ centerOnSpot: false });
 });
 document.getElementById('btn-oc-scalper')?.addEventListener('click', openOcScalperModal);
-document.getElementById('btn-oc-strategy')?.addEventListener('click', openOcStrategyBasketModal);
+document.getElementById('btn-oc-strategy')?.addEventListener('click', () => openOcStrategyBasketModal('BULL_PUT_CREDIT'));
+document.getElementById('btn-oc-spread-toggle')?.addEventListener('click', () => {
+  uiPrefs.spreadCfg.spreadEnabled = !uiPrefs.spreadCfg.spreadEnabled;
+  state.engines.spreadEngine = uiPrefs.spreadCfg.spreadEnabled;
+  saveUIPrefs();
+  syncCloudAutomationConfig(true);
+  syncSettingsInputs();
+  renderOptionChainPage({ centerOnSpot: false });
+  showToast({ type: 'NEW_SIGNAL', title: `Auto-Spread Engine ${uiPrefs.spreadCfg.spreadEnabled ? 'ON' : 'OFF'}`, body: `Mode: ${uiPrefs.spreadCfg.coExecMode} · Rule: ${uiPrefs.spreadCfg.spreadPreference}` });
+});
 document.getElementById('btn-oc-basket-clear')?.addEventListener('click', () => {
   state.ocBasketLegs = [];
   renderOcBasketBar();
@@ -5001,6 +5183,24 @@ document.getElementById('btn-save-auto')?.addEventListener('click', () => {
   execEngine.requireStaticIpForLive = uiPrefs.enforceStaticIpGate;
   uiPrefs.signalFreshnessMin = Math.max(2, Number(document.getElementById('cfg-sig-fresh-min')?.value) || 25);
   execEngine.signalMaxAgeMs = uiPrefs.signalFreshnessMin * 60 * 1000;
+  liveExecEngine.signalMaxAgeMs = uiPrefs.signalFreshnessMin * 60 * 1000;
+  uiPrefs.spreadCfg = {
+    ...(uiPrefs.spreadCfg || DEFAULT_SPREAD_CONFIG),
+    singleOptEnabled: Boolean(document.getElementById('cfg-single-opt-on')?.checked),
+    spreadEnabled: Boolean(document.getElementById('cfg-spread-on')?.checked),
+    coExecMode: document.getElementById('cfg-coexec-mode')?.value || 'SMART_AUTO',
+    spreadPreference: document.getElementById('cfg-spread-pref')?.value || 'AUTO_BEST',
+    legPickMode: document.getElementById('cfg-spread-legpick')?.value || 'DELTA',
+    creditTargetPct: Math.max(25, Math.min(95, Number(document.getElementById('cfg-spread-cr-tp')?.value) || 60)),
+    creditStopLossMult: Math.max(0.8, Math.min(4, Number(document.getElementById('cfg-spread-cr-sl')?.value) || 1.5)),
+    ironCondorEnabled: Boolean(document.getElementById('cfg-spread-ic-on')?.checked),
+    perIndexMode: {
+      ...(uiPrefs.spreadCfg?.perIndexMode || DEFAULT_SPREAD_CONFIG.perIndexMode),
+      NIFTY: document.getElementById('cfg-peridx-nifty')?.value || 'SPREAD',
+      SENSEX: document.getElementById('cfg-peridx-sensex')?.value || 'SINGLE_OPT'
+    }
+  };
+  state.engines.spreadEngine = uiPrefs.spreadCfg.spreadEnabled;
   execEngine.saveConfig();
   saveUIPrefs();
   configurePolling();

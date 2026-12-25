@@ -566,7 +566,8 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
     t2: r2(isL ? entry + unit * cfg.t2R : entry - unit * cfg.t2R),
     t3: r2(isL ? entry + unit * cfg.t3R : entry - unit * cfg.t3R),
     riskDistance: r2(dist),
-    refStrike: strike
+    refStrike: strike,
+    adx: r2(adx[i])
   };
 }
 
@@ -587,7 +588,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     autoMonitorTrades: true,
     executionMode: 'PAPER',
     strategyCfg: {},
-    riskCfg: { availableCapital: 200000, maxRiskPerTradePct: 1.5, quantityMode: 'RISK_BASED', globalFixedLots: 1, maxOpenPositions: 3, brokeragePerOrder: 20, sttAndTaxesPct: 0.00125 },
+    riskCfg: { availableCapital: 200000, maxRiskPerTradePct: 1.5, quantityMode: 'RISK_BASED', globalFixedLots: 1, maxOpenPositions: 3, brokeragePerOrder: 20, sttAndTaxesPct: 0.0015 },
     notif: {}
   });
 
@@ -644,6 +645,53 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
       const spotLtp = await getSpot(refSym);
       if (!Number.isFinite(spotLtp)) continue;
 
+      if (t.structureType === 'SPREAD' && Array.isArray(t.legs) && t.legs.length) {
+        const sm = t.spreadMeta || {};
+        const rules = sm.exitRules || { creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
+        const stSp = t.spotTracking;
+        const dS = spotLtp - (stSp?.spotEntry ?? t.underlyingEntryRef ?? spotLtp);
+        let pnlPerUnit = 0, netVal = 0;
+        for (const leg of t.legs) {
+          const dOpt = (Number(leg.delta || 0) * dS) + (0.5 * Number(leg.gamma || 0) * dS * dS);
+          leg.lastLtp = Math.max(0.05, Number((leg.entryPrice + dOpt).toFixed(2)));
+          pnlPerUnit += leg.side === 'BUY' ? (leg.lastLtp - leg.entryPrice) : (leg.entryPrice - leg.lastLtp);
+          netVal += leg.side === 'SELL' ? leg.lastLtp : -leg.lastLtp;
+        }
+        const qty = t.remainingQuantity || t.executedQuantity || 0;
+        const upnl = Number((pnlPerUnit * qty).toFixed(2));
+        const maxPTot = (sm.maxProfitPerUnit || 0) * qty;
+        const pctMax = maxPTot > 0 ? Number(((upnl / maxPTot) * 100).toFixed(1)) : 0;
+        t.lastMarkedPrice = Number(Math.abs(netVal).toFixed(2)); t.lastProfitPctOfMax = pctMax;
+        if (stSp) stSp.lastSpot = spotLtp;
+
+        let spExitReason = null;
+        if (mins >= 915 && dow >= 1 && dow <= 5) spExitReason = 'CLOUD_SPREAD_EOD_1515';
+        else if (sm.isCredit) {
+          const maxCredLoss = Math.abs(t.netCashPerUnit || t.originalEntry) * qty * (rules.creditStopLossMult || 1.5);
+          if (pctMax >= (rules.creditTargetPct || 60)) spExitReason = `CLOUD_SPREAD_PROFIT_${rules.creditTargetPct || 60}PCT`;
+          else if (maxCredLoss > 0 && upnl <= -maxCredLoss) spExitReason = 'CLOUD_SPREAD_CREDIT_SL';
+          else if (stSp && sm.bias === 'NEUTRAL' && (spotLtp <= stSp.rangeLowerSL || spotLtp >= stSp.rangeUpperSL)) spExitReason = 'CLOUD_IRON_CONDOR_WING_BREACH';
+          else if (stSp && sm.bias === 'BULLISH' && spotLtp <= stSp.currentSpotSL) spExitReason = 'CLOUD_SPREAD_SPOT_SL';
+          else if (stSp && sm.bias === 'BEARISH' && spotLtp >= stSp.currentSpotSL) spExitReason = 'CLOUD_SPREAD_SPOT_SL';
+        } else {
+          if (pctMax >= (rules.debitTargetPct || 75)) spExitReason = `CLOUD_SPREAD_DEBIT_${rules.debitTargetPct || 75}PCT`;
+          else if (stSp && sm.bias === 'BULLISH' && spotLtp <= stSp.currentSpotSL) spExitReason = 'CLOUD_SPREAD_SPOT_SL';
+          else if (stSp && sm.bias === 'BEARISH' && spotLtp >= stSp.currentSpotSL) spExitReason = 'CLOUD_SPREAD_SPOT_SL';
+          else if (stSp && ((sm.bias === 'BULLISH' && spotLtp >= stSp.spotTargets?.t3) || (sm.bias === 'BEARISH' && spotLtp <= stSp.spotTargets?.t3))) spExitReason = 'CLOUD_SPREAD_SPOT_T3';
+        }
+        if (spExitReason) {
+          const brok = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * t.legs.length * 2) + (t.legs.reduce((s, l) => s + (l.side === 'SELL' ? l.entryPrice : l.lastLtp) * qty, 0) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015));
+          t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice; t.exitReason = spExitReason;
+          t.realizedPnL = upnl; t.charges = Number(brok.toFixed(2)); t.netPnL = Number((upnl - t.charges).toFixed(2));
+          t.remainingQuantity = 0; t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+          await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?').bind(t.status, JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+          const exitMsg = { type: t.netPnL >= 0 ? 'T3' : 'SL_HIT', title: `[SPREAD EXIT · Cloud] ${t.instrument}`, body: `${spExitReason} (Sell-First) · Spot ${spotLtp} · Net ₹${t.netPnL}` };
+          report.actions.push(exitMsg.title);
+          await dispatchNotifications(env, { eventId: `CLD_SP_${t.tradeId}_${spExitReason}`, ...exitMsg, ...notifTarget });
+        }
+        continue;
+      }
+
       const isLong = (t.underlyingDirection || t.direction) === 'LONG';
       const st = t.spotTracking;
       const curSL = st ? st.currentSpotSL : t.currentSL;
@@ -666,7 +714,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
 
       const closeTradeCloud = (reason, exitPx) => {
         const gross = Number(((exitPx - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * t.remainingQuantity).toFixed(2));
-        const brok = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2) + ((t.originalEntry + exitPx) * t.remainingQuantity * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.00125));
+        const brok = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2) + ((t.originalEntry + exitPx) * t.remainingQuantity * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015));
         t.status = 'CLOSED';
         t.exitPrice = exitPx;
         t.exitReason = reason;
@@ -751,9 +799,62 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         });
         report.actions.push(`Signal ${sym} ${sig.direction} @ ${sig.entry}`);
 
-        // Auto-execute new Paper position in D1 if enabled & no open trade on this underlying
-        const alreadyOpenOnSym = openTrades.some((t) => t.status !== 'CLOSED' && (t.underlying === sym || t.instrument === sym));
-        if (cloudCfg.autoExecuteSignals && !alreadyOpenOnSym && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
+        const spCfg = cloudCfg.spreadCfg || { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'SMART_AUTO', spreadPreference: 'AUTO_BEST', creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
+        const singleOn = spCfg.singleOptEnabled !== false, spreadOn = Boolean(spCfg.spreadEnabled);
+        const alreadyOpenSingle = openTrades.some((t) => t.status !== 'CLOSED' && (t.structureType || 'SINGLE_OPT') === 'SINGLE_OPT' && (t.underlying === sym || t.instrument === sym));
+        const alreadyOpenSpread = openTrades.some((t) => t.status !== 'CLOSED' && t.structureType === 'SPREAD' && t.underlying === sym);
+
+        let wantSingle = false, wantSpread = false, preferCredit = true;
+        if (singleOn && !spreadOn) wantSingle = true;
+        else if (!singleOn && spreadOn) wantSpread = true;
+        else if (singleOn && spreadOn) {
+          if (spCfg.coExecMode === 'PARALLEL') { wantSingle = true; wantSpread = true; }
+          else if (spCfg.coExecMode === 'PER_INDEX') { if ((spCfg.perIndexMode?.[sym] || 'SPREAD') === 'SINGLE_OPT') wantSingle = true; else wantSpread = true; }
+          else { if (sig.tier === 'STRONG' && (sig.adx || 22) > (spCfg.adxStrongThreshold || 26)) wantSingle = true; else wantSpread = true; }
+        }
+        if (spCfg.spreadPreference === 'DEBIT_ONLY') preferCredit = false;
+        else if (spCfg.spreadPreference === 'CREDIT_ONLY') preferCredit = true;
+        else preferCredit = (sig.adx || 22) <= (spCfg.adxStrongThreshold || 26) || sig.setup === 'PULLBACK';
+
+        if (cloudCfg.autoExecuteSignals && wantSpread && !alreadyOpenSpread && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
+          const width = spCfg.fixedWidthBySymbol?.[sym] || (meta.strikeStep * 3);
+          const isBull = sig.direction === 'LONG';
+          const optType = preferCredit ? (isBull ? 'PE' : 'CE') : (isBull ? 'CE' : 'PE');
+          const presetType = preferCredit ? (isBull ? 'BULL_PUT_CREDIT' : 'BEAR_CALL_CREDIT') : (isBull ? 'BULL_CALL_DEBIT' : 'BEAR_PUT_DEBIT');
+          const sMain = sig.refStrike;
+          const sHedge = preferCredit ? (isBull ? sMain - width : sMain + width) : (isBull ? sMain + width : sMain - width);
+          const mainPrem = Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.75).toFixed(2)));
+          const hedgePrem = Math.max(12, Number((mainPrem * 0.42).toFixed(2)));
+          const netCash = preferCredit ? Number((mainPrem - hedgePrem).toFixed(2)) : Number(-(mainPrem - hedgePrem).toFixed(2));
+          const maxPUnit = preferCredit ? Math.abs(netCash) : Math.max(10, width - Math.abs(netCash));
+          const maxLUnit = preferCredit ? Math.max(10, width - Math.abs(netCash)) : Math.abs(netCash);
+          const lots = Math.max(1, Number(cloudCfg.riskCfg?.globalFixedLots) || 1);
+          const qty = lots * meta.lotSize;
+          const nowSp = Date.now();
+          const legs = preferCredit
+            ? [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'HEDGE', strike: sHedge, tradingSymbol: `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: isBull ? -0.15 : 0.15, gamma: 0.0002, theta: -3.5 }, { legIndex: 2, side: 'SELL', optionType: optType, role: 'SHORT_INCOME', strike: sMain, tradingSymbol: `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: isBull ? -0.40 : 0.40, gamma: 0.0004, theta: -8.5 }]
+            : [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'MAIN_BUY', strike: sMain, tradingSymbol: `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: isBull ? 0.55 : -0.55, gamma: 0.0004, theta: -8.5 }, { legIndex: 2, side: 'SELL', optionType: optType, role: 'CAP_SELL', strike: sHedge, tradingSymbol: `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: isBull ? 0.25 : -0.25, gamma: 0.0002, theta: -4.2 }];
+          const spLabel = `${sym} ${presetType.replace('_CREDIT', '').replace('_DEBIT', '').replace('_', ' ')} ${sMain}/${sHedge}${optType}`;
+          const newSp = {
+            tradeId: `SPD_CLD_${nowSp}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`, strategyId: `SPREAD_${presetType}`, executionMode: 'PAPER', structureType: 'SPREAD',
+            instrument: spLabel, underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry, direction: preferCredit ? 'CREDIT' : 'DEBIT',
+            originalEntry: Math.abs(netCash), averagePrice: Math.abs(netCash), netCashPerUnit: netCash, executedQuantity: qty, remainingQuantity: qty, lots, lotSize: meta.lotSize,
+            quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED', initialSL: sig.sl, currentSL: sig.sl, targets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 },
+            achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, orderIds: [`CLD_SPD_BUY_${nowSp}`, `CLD_SPD_SELL_${nowSp}`], legs,
+            spreadMeta: { presetType, name: presetType.replace(/_/g, ' '), spreadKind: preferCredit ? 'CREDIT' : 'DEBIT', bias: isBull ? 'BULLISH' : 'BEARISH', isCredit: preferCredit, maxProfitPerUnit: maxPUnit, maxLossPerUnit: maxLUnit, maxProfitTotal: Number((maxPUnit * qty).toFixed(2)), maxLossTotal: Number((maxLUnit * qty).toFixed(2)), exitRules: { creditTargetPct: spCfg.creditTargetPct || 60, creditStopLossMult: spCfg.creditStopLossMult || 1.5, debitTargetPct: spCfg.debitTargetPct || 75 } },
+            greeks: { delta: preferCredit ? (isBull ? 0.25 : -0.25) : (isBull ? 0.30 : -0.30), theta: preferCredit ? 5.0 : -4.3, thetaPerDayINR: Number(((preferCredit ? 5.0 : -4.3) * meta.lotSize).toFixed(2)) },
+            spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
+            executions: legs.map((l) => ({ orderId: `CLD_SPD_${l.side}_${nowSp}`, side: l.side, qty, price: l.entryPrice, time: nowSp, tag: `CLOUD_SPREAD_${l.role}` })),
+            status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0, lastMarkedPrice: Math.abs(netCash), lastProfitPctOfMax: 0,
+            timestamps: { openedAt: nowSp, updatedAt: nowSp, closedAt: null }
+          };
+          await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(newSp.tradeId, newSp.strategyId, newSp.instrument, newSp.direction, newSp.status, JSON.stringify(newSp), nowSp).run();
+          const tag = preferCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD';
+          report.actions.push(`Cloud [${tag}]: ${spLabel}`);
+          await dispatchNotifications(env, { eventId: `CLD_SP_ENT_${newSp.tradeId}`, type: 'ENTRY', title: `[${tag} · Cloud] ${spLabel}`, body: `Paper ${lots}L (${qty} qty) · BUY ${sHedge}${optType}@₹${hedgePrem} + SELL ${sMain}${optType}@₹${mainPrem} | Spot SL ${sig.sl}`, ...notifTarget });
+        }
+
+        if (cloudCfg.autoExecuteSignals && wantSingle && !alreadyOpenSingle && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
           const estDelta = sig.direction === 'LONG' ? 0.55 : -0.55;
           const estPrem = Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.8).toFixed(2)));
           const optRisk = Math.max(5, Number((sig.riskDistance * 0.55).toFixed(2)));
@@ -768,6 +869,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
             tradeId: `TRD_CLD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
             strategyId: 'SUPERTREND_PRO_V2',
             executionMode: 'PAPER',
+            structureType: 'SINGLE_OPT',
             instrument: contractSym,
             underlying: sym,
             underlyingDirection: sig.direction,
@@ -804,7 +906,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           await dispatchNotifications(env, {
             eventId: `CLD_ENT_${newTrade.tradeId}`,
             type: 'ENTRY',
-            title: `[Cloud Auto-Trade] BUY ${contractSym}`,
+            title: `[SINGLE OPT · Cloud] BUY ${contractSym}`,
             body: `Paper Qty ${qty} (${lots} lot) @ ₹${estPrem} | Spot SL ${sig.sl} | Spot T1 ${sig.t1}`,
             ...notifTarget
           });
@@ -991,7 +1093,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.9.0',
+        version: '3.0.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

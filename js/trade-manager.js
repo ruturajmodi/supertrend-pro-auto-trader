@@ -107,6 +107,7 @@ export class CentralTradeManager {
       tradeId: `TRD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
       strategyId: signal.strategyId || 'SUPERTREND_PRO_V2',
       executionMode: this.modeTag,
+      structureType: signal.structureType || 'SINGLE_OPT',
       instrument: signal.instrument,
       direction: signal.direction,
       originalEntry: signal.entry,
@@ -300,6 +301,141 @@ export class CentralTradeManager {
     return { ok: true, actions, trade };
   }
 
+
+  openSpreadTrade(spreadPlan, lots, filledLegs = [], meta = {}) {
+    if (!spreadPlan || !spreadPlan.ok || !Array.isArray(filledLegs) || !filledLegs.length) {
+      return { ok: false, reason: 'Invalid spread legs.' };
+    }
+    const now = Date.now();
+    const qty = lots * (spreadPlan.lotSize || 65);
+    const netEntryPerUnit = Number(filledLegs.reduce((s, l) => s + (l.side === 'SELL' ? l.entryPrice : -l.entryPrice), 0).toFixed(2));
+    const isCredit = netEntryPerUnit > 0;
+    const dir = spreadPlan.bias === 'BEARISH' ? 'SHORT' : (spreadPlan.bias === 'NEUTRAL' ? 'NEUTRAL' : 'LONG');
+
+    const trade = {
+      tradeId: `SPD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      strategyId: meta.strategyId || `SPREAD_${spreadPlan.presetType}`,
+      executionMode: this.modeTag,
+      structureType: 'SPREAD',
+      instrument: spreadPlan.displaySymbol,
+      underlying: spreadPlan.symbol,
+      underlyingDirection: dir,
+      underlyingEntryRef: spreadPlan.spot,
+      direction: isCredit ? 'CREDIT' : 'DEBIT',
+      originalEntry: Number(Math.abs(netEntryPerUnit).toFixed(2)),
+      averagePrice: Number(Math.abs(netEntryPerUnit).toFixed(2)),
+      netCashPerUnit: netEntryPerUnit,
+      executedQuantity: qty,
+      remainingQuantity: qty,
+      lots,
+      lotSize: spreadPlan.lotSize || 65,
+      quantityMode: meta.quantityMode || 'RISK_BASED',
+      initialSL: spreadPlan.spotTracking?.initialSpotSL ?? 0,
+      currentSL: spreadPlan.spotTracking?.currentSpotSL ?? 0,
+      targets: { t1: spreadPlan.spotTracking?.spotTargets?.t1 ?? 0, t2: spreadPlan.spotTracking?.spotTargets?.t2 ?? 0, t3: spreadPlan.spotTracking?.spotTargets?.t3 ?? 0 },
+      achievedMilestones: { t1: false, t2: false, t3: false },
+      latestSignalId: meta.signalId || `SPD_SIG_${now}`,
+      orderIds: filledLegs.map((l) => l.entryOrderId).filter(Boolean),
+      legs: filledLegs.map((l) => ({ ...l })),
+      spreadMeta: {
+        presetType: spreadPlan.presetType, name: spreadPlan.name, spreadKind: spreadPlan.spreadKind, bias: spreadPlan.bias, isCredit,
+        expiry: spreadPlan.expiry, dteDays: spreadPlan.dteDays,
+        maxProfitPerUnit: spreadPlan.maxProfitPerUnit, maxLossPerUnit: spreadPlan.maxLossPerUnit,
+        maxProfitTotal: Number((spreadPlan.maxProfitPerUnit * qty).toFixed(2)), maxLossTotal: Number((spreadPlan.maxLossPerUnit * qty).toFixed(2)),
+        breakevens: spreadPlan.breakevens || [], estHedgedMargin: Number(((spreadPlan.estHedgedMarginPerLot || 0) * lots).toFixed(0)),
+        returnOnMarginPct: spreadPlan.returnOnMarginPct || 0,
+        exitRules: spreadPlan.exitRules || { creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 },
+        routeReason: meta.reason || ''
+      },
+      greeks: spreadPlan.netGreeks || null,
+      spotTracking: spreadPlan.spotTracking ? JSON.parse(JSON.stringify(spreadPlan.spotTracking)) : null,
+      executions: filledLegs.map((l) => ({ orderId: l.entryOrderId || `${this.modeTag}_${now}`, side: l.side, qty, price: l.entryPrice, time: now, tag: `SPREAD_ENTRY_${l.role || l.side} (${l.tradingSymbol})` })),
+      status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
+      lastMarkedPrice: Number(Math.abs(netEntryPerUnit).toFixed(2)), lastProfitPctOfMax: 0,
+      timestamps: { openedAt: now, updatedAt: now, closedAt: null }
+    };
+    this.trades.unshift(trade);
+    this._log('ENTRY', trade.tradeId, `Opened ${spreadPlan.name} ${trade.instrument} (${lots}L / ${qty} qty) | Net ${isCredit ? 'Credit' : 'Debit'} ₹${Math.abs(netEntryPerUnit)}`, { trade });
+    this.persist();
+    return { ok: true, action: 'OPENED_SPREAD', trade };
+  }
+
+  evaluateSpreadBracket(tradeId, spotPrice, spreadMark) {
+    const trade = this.trades.find((t) => t.tradeId === tradeId);
+    if (!trade || trade.status === 'CLOSED' || trade.structureType !== 'SPREAD') return { ok: false, reason: 'Spread trade not active.' };
+    const sm = trade.spreadMeta || {};
+    const rules = sm.exitRules || { creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
+    const st = trade.spotTracking;
+    if (st && Number.isFinite(spotPrice)) st.lastSpot = spotPrice;
+    if (spreadMark) {
+      trade.lastMarkedPrice = Number(Math.abs(spreadMark.currentNetValue).toFixed(2));
+      trade.lastProfitPctOfMax = spreadMark.profitPctOfMax;
+    }
+    const actions = [];
+    const upnl = spreadMark ? spreadMark.unrealizedPnL : this.calcUnrealizedPnL(trade, spotPrice);
+    const pctMax = spreadMark ? spreadMark.profitPctOfMax : 0;
+
+    if (sm.isCredit) {
+      if (pctMax >= (rules.creditTargetPct || 60)) return { ok: true, shouldExit: true, exitReason: `SPREAD_PROFIT_${rules.creditTargetPct || 60}PCT`, trade };
+      const maxCreditLoss = Math.abs(trade.netCashPerUnit || trade.originalEntry) * (trade.remainingQuantity || 1) * (rules.creditStopLossMult || 1.5);
+      if (maxCreditLoss > 0 && upnl <= -maxCreditLoss) return { ok: true, shouldExit: true, exitReason: 'SPREAD_CREDIT_SL_CAP', trade };
+      if (st && Number.isFinite(spotPrice)) {
+        if (sm.bias === 'NEUTRAL' && Number.isFinite(st.rangeLowerSL) && Number.isFinite(st.rangeUpperSL)) {
+          if (spotPrice <= st.rangeLowerSL || spotPrice >= st.rangeUpperSL) return { ok: true, shouldExit: true, exitReason: 'IRON_CONDOR_WING_BREACH', trade };
+        } else if (sm.bias === 'BULLISH' && spotPrice <= st.currentSpotSL) return { ok: true, shouldExit: true, exitReason: 'SPREAD_SPOT_SL', trade };
+        else if (sm.bias === 'BEARISH' && spotPrice >= st.currentSpotSL) return { ok: true, shouldExit: true, exitReason: 'SPREAD_SPOT_SL', trade };
+      }
+    } else {
+      if (pctMax >= (rules.debitTargetPct || 75)) return { ok: true, shouldExit: true, exitReason: `SPREAD_DEBIT_${rules.debitTargetPct || 75}PCT_TARGET`, trade };
+      if (st && Number.isFinite(spotPrice) && (sm.bias === 'BULLISH' || sm.bias === 'BEARISH')) {
+        const isBull = sm.bias === 'BULLISH';
+        if (isBull ? spotPrice <= st.currentSpotSL : spotPrice >= st.currentSpotSL) return { ok: true, shouldExit: true, exitReason: trade.achievedMilestones?.t1 ? 'SPREAD_TRAILING_SL' : 'SPREAD_SPOT_SL', trade };
+        if (isBull ? spotPrice >= st.spotTargets.t3 : spotPrice <= st.spotTargets.t3) { trade.achievedMilestones = { t1: true, t2: true, t3: true }; return { ok: true, shouldExit: true, exitReason: 'SPREAD_SPOT_T3', trade }; }
+        if ((isBull ? spotPrice >= st.spotTargets.t2 : spotPrice <= st.spotTargets.t2) && !trade.achievedMilestones?.t2) {
+          trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true;
+          st.currentSpotSL = isBull ? Math.max(st.currentSpotSL, st.spotTargets.t1) : Math.min(st.currentSpotSL, st.spotTargets.t1);
+          trade.currentSL = st.currentSpotSL; trade.timestamps.updatedAt = Date.now();
+          actions.push('T2_REACHED_SL_TO_T1');
+          this._log('T2_TRAIL', trade.tradeId, `Spread Spot T2 hit on ${trade.instrument}. Spot SL -> T1 (${st.currentSpotSL}).`, { trade });
+        } else if ((isBull ? spotPrice >= st.spotTargets.t1 : spotPrice <= st.spotTargets.t1) && !trade.achievedMilestones?.t1) {
+          trade.achievedMilestones.t1 = true;
+          st.currentSpotSL = isBull ? Math.max(st.currentSpotSL, st.spotEntry) : Math.min(st.currentSpotSL, st.spotEntry);
+          trade.currentSL = st.currentSpotSL; trade.timestamps.updatedAt = Date.now();
+          actions.push('T1_REACHED_SL_TO_COST');
+          this._log('T1_TRAIL', trade.tradeId, `Spread Spot T1 hit on ${trade.instrument}. Spot SL -> Cost (${st.currentSpotSL}).`, { trade });
+        }
+      }
+    }
+    if (actions.length) this.persist();
+    return { ok: true, shouldExit: false, actions, trade };
+  }
+
+  closeSpreadTrade(tradeId, exitLegRecords = [], reason = 'MANUAL_SPREAD_EXIT') {
+    const trade = this.trades.find((t) => t.tradeId === tradeId);
+    if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Spread trade already closed.' };
+    const closedQty = trade.remainingQuantity || trade.executedQuantity || 0;
+    let pnlPerUnit = 0, exitNetCash = 0;
+    const now = Date.now();
+    for (const leg of trade.legs || []) {
+      const rec = exitLegRecords.find((x) => x.tradingSymbol === leg.tradingSymbol && x.side !== leg.side);
+      const exitPx = Number.isFinite(rec?.exitPrice) ? rec.exitPrice : (Number.isFinite(leg.lastLtp) ? leg.lastLtp : leg.entryPrice);
+      leg.exitPrice = exitPx; leg.exitOrderId = rec?.orderId || `EXIT_${now}`;
+      pnlPerUnit += leg.side === 'BUY' ? (exitPx - leg.entryPrice) : (leg.entryPrice - exitPx);
+      exitNetCash += leg.side === 'SELL' ? exitPx : -exitPx;
+    }
+    trade.realizedPnL = Number((pnlPerUnit * closedQty).toFixed(2));
+    trade.remainingQuantity = 0; trade.exitPrice = Number(Math.abs(exitNetCash).toFixed(2));
+    trade.exitReason = reason; trade.status = 'CLOSED';
+    trade.timestamps.closedAt = now; trade.timestamps.updatedAt = now;
+    if (!Array.isArray(trade.executions)) trade.executions = [];
+    for (const rec of exitLegRecords) {
+      trade.executions.push({ orderId: rec.orderId || `EXIT_${now}`, side: rec.side, qty: closedQty, price: rec.exitPrice, time: now, tag: `SPREAD_EXIT_${reason} (${rec.tradingSymbol})` });
+    }
+    this._log('EXIT', trade.tradeId, `Closed Spread ${trade.instrument} (${reason}) | Gross P&L: ${trade.realizedPnL}`, { trade, reason });
+    this.persist();
+    return { ok: true, action: 'CLOSED', reason, trade };
+  }
+
   handleSignalDuringOpenTrade(tradeId, newSignal) {
     const trade = this.trades.find((t) => t.tradeId === tradeId);
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'No active trade found.' };
@@ -420,7 +556,16 @@ export class CentralTradeManager {
   }
 
   calcUnrealizedPnL(trade, cmp) {
-    if (!trade || trade.status === 'CLOSED' || !Number.isFinite(cmp)) return 0;
+    if (!trade || trade.status === 'CLOSED') return 0;
+    if (trade.structureType === 'SPREAD' && Array.isArray(trade.legs) && trade.legs.length) {
+      let pnlPerUnit = 0;
+      for (const leg of trade.legs) {
+        const cur = Number.isFinite(leg.lastLtp) ? leg.lastLtp : leg.entryPrice;
+        pnlPerUnit += leg.side === 'BUY' ? (cur - leg.entryPrice) : (leg.entryPrice - cur);
+      }
+      return Number((pnlPerUnit * (trade.remainingQuantity || 0)).toFixed(2));
+    }
+    if (!Number.isFinite(cmp)) return 0;
     const diff = trade.direction === 'LONG' ? (cmp - trade.originalEntry) : (trade.originalEntry - cmp);
     return Number((diff * trade.remainingQuantity).toFixed(2));
   }

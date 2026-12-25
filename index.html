@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.9</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.0</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.9.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.9.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.0.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.0.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -144,11 +144,11 @@
         </button>
         <button class="nav-item" id="btn-open-docs" title="Documentation & App Info">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <span class="nav-label">Docs &amp; Info</span>
+          <span class="nav-label">User Manual</span>
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.9.0</span>
+          <span class="num">v3.0.0</span>
         </div>
       </div>
     </aside>
@@ -447,7 +447,8 @@
           <div class="oc-action-chips">
             <button id="btn-oc-analytics-toggle" class="oc-chip-btn active">Options analytics</button>
             <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper &amp; Greeks</button>
-            <button id="btn-oc-strategy" class="oc-chip-btn">◈ Strategy Basket (<span id="oc-basket-count">0</span>)</button>
+            <button id="btn-oc-strategy" class="oc-chip-btn">◈ Spread Builder (<span id="oc-basket-count">0</span>)</button>
+            <button id="btn-oc-spread-toggle" class="oc-chip-btn active" title="Toggle Auto-Spread Engine ON/OFF">Auto-Spread: ON</button>
             <span id="oc-updated-meta" class="num muted" style="font-size:10.5px;margin-left:auto;white-space:nowrap;">--</span>
           </div>
         </div>
@@ -807,6 +808,22 @@
 
         <!-- Winner Summary Banner -->
         <div id="bt-winner-banner" class="bt-winner-banner hidden"></div>
+
+        <!-- Execution Structure Comparison: Single Option vs Debit Spread vs Credit Spread vs Smart Auto-Router -->
+        <div id="bt-structure-panel" class="panel hidden" style="margin-bottom:10px;">
+          <div class="panel-hdr">
+            <span class="panel-title">Execution Structure Comparison (Single Option vs. Spreads · 2026 0.15% STT &amp; Per-Leg Costs)</span>
+            <span id="bt-struct-sl-note" class="badge b-spread">Using Selected SL Model</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Rank</th><th>Execution Structure</th><th>Trades (S/D/C Mix)</th><th>Win %</th><th>Profit Factor</th><th>Est. Charges ₹</th><th>Est. Net ₹</th><th>Max DD ₹</th><th>Action</th></tr>
+              </thead>
+              <tbody id="bt-structure-tbody"></tbody>
+            </table>
+          </div>
+        </div>
 
         <!-- Side-by-Side 12 SL Strategy Comparison Matrix -->
         <div class="panel" style="margin-bottom:10px;">
@@ -1188,6 +1205,58 @@
                 <label class="field-lbl">Signal Freshness Window After Candle Close (Minutes)</label>
                 <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
               </div>
+              <div class="coexec-box">
+                <div class="row" style="margin-bottom:8px;">
+                  <strong style="font-size:12.5px;">Single Option + Auto-Spread Co-Execution Engine (24×7 Cloud Synced)</strong>
+                  <span class="badge b-spread">Buy-First Hedge Margin</span>
+                </div>
+                <div class="grid-2" style="margin-bottom:8px;">
+                  <label class="row" style="padding:6px 8px;background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:6px;">
+                    <span><strong>Single Option Engine</strong><div class="muted" style="font-size:10.5px;">Directional CE/PE via Greeks Δ</div></span>
+                    <input type="checkbox" id="cfg-single-opt-on" checked />
+                  </label>
+                  <label class="row" style="padding:6px 8px;background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:6px;">
+                    <span><strong>Spread Strategy Engine</strong><div class="muted" style="font-size:10.5px;">Auto Credit / Debit / Iron Condor</div></span>
+                    <input type="checkbox" id="cfg-spread-on" checked />
+                  </label>
+                </div>
+                <div class="grid-3" style="margin-bottom:8px;">
+                  <div>
+                    <label class="field-lbl">Co-Execution Mode (When Both ON)</label>
+                    <select id="cfg-coexec-mode" class="sel">
+                      <option value="SMART_AUTO" selected>1. Smart Auto-Router (Best Benefit)</option>
+                      <option value="PARALLEL">2. Parallel Dual-Track (40% Single / 60% Spread)</option>
+                      <option value="PER_INDEX">3. Per-Index Split (Custom per Index)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-lbl">Spread Selection Rule</label>
+                    <select id="cfg-spread-pref" class="sel">
+                      <option value="AUTO_BEST" selected>Auto Best-Benefit (Credit vs Debit)</option>
+                      <option value="CREDIT_ONLY">Credit Spreads Only (Bull Put / Bear Call)</option>
+                      <option value="DEBIT_ONLY">Debit Spreads Only (Bull Call / Bear Put)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-lbl">Second-Leg Strike Selection</label>
+                    <select id="cfg-spread-legpick" class="sel">
+                      <option value="DELTA" selected>Greeks Delta (0.40Δ/0.15Δ &amp; 0.55Δ/0.25Δ)</option>
+                      <option value="FIXED_WIDTH">Fixed Points (NIFTY 150 · SENSEX 400)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid-4" style="margin-bottom:8px;">
+                  <div><label class="field-lbl">Credit Book % Max Profit</label><input id="cfg-spread-cr-tp" type="number" min="25" max="95" class="inp num" value="60" /></div>
+                  <div><label class="field-lbl">Credit Max Loss (× Credit)</label><input id="cfg-spread-cr-sl" type="number" step="0.1" min="0.8" max="4" class="inp num" value="1.5" /></div>
+                  <div><label class="field-lbl">NIFTY Mode (Per-Index)</label><select id="cfg-peridx-nifty" class="sel"><option value="SPREAD">Auto Spread</option><option value="SINGLE_OPT">Single Option</option></select></div>
+                  <div><label class="field-lbl">SENSEX Mode (Per-Index)</label><select id="cfg-peridx-sensex" class="sel"><option value="SINGLE_OPT">Single Option</option><option value="SPREAD">Auto Spread</option></select></div>
+                </div>
+                <label class="row" style="padding:4px 0;font-size:12px;">
+                  <span>Enable Sideways Iron Condor (ADX &lt; 18 between Clean Levels S/R · Paper/Demo Default ON, Live Guarded)</span>
+                  <input type="checkbox" id="cfg-spread-ic-on" checked />
+                </label>
+              </div>
+
               <div class="flex" style="margin-top:8px;">
                 <button id="btn-save-auto" class="btn btn-sm">Save &amp; Sync to Cloud 24×7 Engine</button>
                 <button id="btn-cloud-run-now" class="btn btn-sm btn-bull">Run Cloud Engine Now</button>
@@ -1515,6 +1584,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.9.0"></script>
+  <script type="module" src="./js/app.js?v=3.0.0"></script>
 </body>
 </html>

@@ -399,6 +399,7 @@ export class UnifiedExecutionEngine {
   async exitPosition(tradeId, marketPrice, reason = 'EMERGENCY_EXIT') {
     const trade = this.tradeManager.trades.find((t) => t.tradeId === tradeId);
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Trade not active' };
+    if (trade.structureType === 'SPREAD') return this.exitSpreadPosition(tradeId, reason);
 
     const exitSide = trade.direction === 'LONG' ? 'SELL' : 'BUY';
     const exitOrd = await this.activeAdapter.placeOrder({
@@ -522,7 +523,7 @@ export class UnifiedExecutionEngine {
     }
 
     const existing = this.tradeManager.getOpenTrades().find(
-      (t) => t.instrument === instrument.symbol || t.underlying === instrument.symbol
+      (t) => (t.structureType || 'SINGLE_OPT') === 'SINGLE_OPT' && (t.instrument === instrument.symbol || t.underlying === instrument.symbol)
     );
 
     if (existing && !allowMultiple) {
@@ -709,6 +710,110 @@ export class UnifiedExecutionEngine {
     this._log('INFO', 'ORDER_FILLED', `[${this.executionMode}] Filled ${ord.side} ${ord.symbol} x${ord.filledQty} @ ${ord.fillPrice}`);
     this._emitNotification('ENTRY', `Entry Filled [${this.executionMode}]: ${ord.symbol}`, `${ord.side} x${ord.filledQty} @ ${ord.fillPrice} | SL ${contract.slPrice}`, `ENTRY_${ord.orderId}`);
     return { ok: true, action: 'EXECUTED', trade: opened.trade, order: ord };
+  }
+
+
+  async executeSpreadPlan(spreadPlan, instrument, opts = {}) {
+    this._ensureTodayStats();
+    const isManual = Boolean(opts?.isManual);
+    const budgetSharePct = Number(opts?.budgetSharePct) || 100;
+    if (!isManual && this.automationPaused) return { ok: false, reason: 'Automation is paused.' };
+    if (!spreadPlan || !spreadPlan.ok || !Array.isArray(spreadPlan.legs) || !spreadPlan.legs.length) return { ok: false, reason: spreadPlan?.reason || 'Invalid spread plan.' };
+    const scopeCheck = this.isInstrumentAllowedForTrade(instrument);
+    if (!isManual && !scopeCheck.ok) return scopeCheck;
+
+    const existingSpread = this.tradeManager.getOpenTrades().find((t) => t.structureType === 'SPREAD' && t.underlying === instrument.symbol);
+    if (existingSpread && !opts?.allowMultiple) {
+      if (opts?.forceReplace) {
+        const closeOld = await this.exitSpreadPosition(existingSpread.tradeId, 'SPREAD_REPLACE_EXIT');
+        if (!closeOld.ok) return { ok: false, reason: `Could not close existing spread first: ${closeOld.reason}` };
+      } else {
+        return { ok: false, reason: `Active spread already open on ${instrument.symbol} (${existingSpread.instrument}).` };
+      }
+    }
+
+    const qtyRes = calculateSpreadLots({ spreadPlan, riskCfg: this.riskCfg, budgetSharePct });
+    if (!qtyRes.ok) { this._log('WARN', 'SPREAD_QTY_REJECTED', qtyRes.reason); return qtyRes; }
+    const riskCheck = checkRiskControls({
+      instrument: { symbol: spreadPlan.displaySymbol, category: 'INDEX_OPT' },
+      strategyId: `SPREAD_${spreadPlan.presetType}`,
+      requiredCapital: qtyRes.requiredCapital, estMaxLoss: qtyRes.estMaxLoss,
+      openTrades: this.tradeManager.getOpenTrades(), dailyStats: this.dailyStats, riskCfg: this.riskCfg
+    });
+    if (!riskCheck.ok) { this._log('WARN', 'SPREAD_RISK_REJECTED', riskCheck.reason); return riskCheck; }
+
+    const orderedLegs = [...spreadPlan.legs].sort((a, b) => (a.side === 'BUY' ? 0 : 1) - (b.side === 'BUY' ? 0 : 1));
+    const fnoExch = instrument.exchange === 'BSE' ? 'BFO' : 'NFO';
+    const filledLegs = [];
+
+    for (const leg of orderedLegs) {
+      const ord = await this.activeAdapter.placeOrder({
+        symbol: leg.tradingSymbol, exchange: fnoExch, side: leg.side,
+        quantity: qtyRes.quantity, referencePrice: leg.entryPrice, orderTag: `SPD_${spreadPlan.presetType}_${leg.side}`
+      });
+      if (!ord.ok || ord.filledQty <= 0) {
+        this._log('ERROR', 'SPREAD_LEG_FAILED', `Spread aborted on ${leg.side} ${leg.tradingSymbol}: ${ord.reason}. Rolling back.`);
+        for (const prev of [...filledLegs].reverse()) {
+          await this.activeAdapter.placeOrder({ symbol: prev.tradingSymbol, exchange: fnoExch, side: prev.side === 'BUY' ? 'SELL' : 'BUY', quantity: qtyRes.quantity, referencePrice: prev.entryPrice, orderTag: 'SPREAD_ROLLBACK' }).catch(() => {});
+        }
+        return { ok: false, reason: `Spread leg failed (${leg.side} ${leg.tradingSymbol}): ${ord.reason}` };
+      }
+      filledLegs.push({ ...leg, entryPrice: ord.fillPrice, lastLtp: ord.fillPrice, entryOrderId: ord.orderId });
+    }
+
+    const opened = this.tradeManager.openSpreadTrade(spreadPlan, qtyRes.lots, filledLegs, {
+      strategyId: `SPREAD_${spreadPlan.presetType}`, quantityMode: qtyRes.mode, signalId: opts?.signalId || null, reason: opts?.reason || ''
+    });
+    if (!opened.ok) return opened;
+
+    this.dailyStats.tradesToday++;
+    this.tradeManager.persist();
+    this.saveConfig();
+    const tag = spreadPlan.presetType === 'IRON_CONDOR' ? 'IRON CONDOR' : (spreadPlan.isCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD');
+    const legsTxt = filledLegs.map((l) => `${l.side} ${l.strike}${l.optionType}@₹${l.entryPrice}`).join(' + ');
+    this._log('INFO', 'SPREAD_FILLED', `[${this.executionMode} · ${tag}] ${spreadPlan.displaySymbol} x${qtyRes.lots}L (${legsTxt})`);
+    this._emitNotification('ENTRY', `[${tag}] ${spreadPlan.displaySymbol}`, `[${this.executionMode}] ${qtyRes.lots}L (${qtyRes.quantity} qty) · ${legsTxt} | MaxP ₹${Math.round(opened.trade.spreadMeta.maxProfitTotal)} · MaxL ₹${Math.round(opened.trade.spreadMeta.maxLossTotal)}`, `SPD_ENT_${opened.trade.tradeId}`);
+    return { ok: true, action: 'EXECUTED_SPREAD', trade: opened.trade };
+  }
+
+  async exitSpreadPosition(tradeId, reason = 'MANUAL_SPREAD_EXIT') {
+    const trade = this.tradeManager.trades.find((t) => t.tradeId === tradeId);
+    if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Spread trade not active.' };
+    const qty = trade.remainingQuantity || trade.executedQuantity || 0;
+    const fnoExch = trade.underlying === 'SENSEX' ? 'BFO' : 'NFO';
+    const closeOrder = [...(trade.legs || [])].sort((a, b) => (a.side === 'SELL' ? 0 : 1) - (b.side === 'SELL' ? 0 : 1));
+    const exitRecords = [];
+    for (const leg of closeOrder) {
+      const exitSide = leg.side === 'BUY' ? 'SELL' : 'BUY';
+      const refPx = Number.isFinite(leg.lastLtp) && leg.lastLtp > 0 ? leg.lastLtp : leg.entryPrice;
+      const ord = await this.activeAdapter.placeOrder({ symbol: leg.tradingSymbol, exchange: fnoExch, side: exitSide, quantity: qty, referencePrice: refPx, orderTag: `SPD_EXIT_${reason}` });
+      if (!ord.ok) { this._log('ERROR', 'SPREAD_EXIT_FAILED', `Failed closing ${leg.tradingSymbol}: ${ord.reason}`); return { ok: false, reason: `Spread exit failed on ${leg.tradingSymbol}: ${ord.reason}` }; }
+      exitRecords.push({ tradingSymbol: leg.tradingSymbol, side: exitSide, exitPrice: ord.fillPrice, orderId: ord.orderId });
+    }
+    const closed = this.tradeManager.closeSpreadTrade(tradeId, exitRecords, reason);
+    if (closed.ok && closed.trade) {
+      const t = closed.trade;
+      const charges = estimateSpreadTransactionCosts(t.legs, t.executedQuantity, this.riskCfg);
+      t.charges = charges;
+      t.netPnL = Number((t.realizedPnL - charges).toFixed(2));
+      this._ensureTodayStats();
+      this.dailyStats.realizedPnL = Number((this.dailyStats.realizedPnL + t.netPnL).toFixed(2));
+      this.dailyStats.totalCharges = Number((this.dailyStats.totalCharges + charges).toFixed(2));
+      if (t.netPnL >= 0) this.dailyStats.wins++; else this.dailyStats.losses++;
+      this.tradeManager.persist();
+      this.saveConfig();
+      this._emitNotification(t.netPnL >= 0 ? 'T3' : 'SL_HIT', `[SPREAD EXIT] ${t.instrument}`, `Reason: ${reason} (Sell-First Closed) | Gross ₹${t.realizedPnL} | Charges ₹${charges} | Net ₹${t.netPnL}`, `SPD_CLOSE_${t.tradeId}`);
+    }
+    return closed;
+  }
+
+  async evaluateSpreadTick(tradeId, spotPrice, spreadMark) {
+    const res = this.tradeManager.evaluateSpreadBracket(tradeId, spotPrice, spreadMark);
+    if (!res.ok) return res;
+    if (res.actions?.includes('T1_REACHED_SL_TO_COST')) this._emitNotification('T1', `[SPREAD T1] ${res.trade.instrument}`, `Spot SL trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `ST1_${tradeId}`);
+    if (res.actions?.includes('T2_REACHED_SL_TO_T1')) this._emitNotification('T2', `[SPREAD T2] ${res.trade.instrument}`, `Spot SL trailed to T1 (${res.trade.spotTracking?.currentSpotSL})`, `ST2_${tradeId}`);
+    if (res.shouldExit) return this.exitSpreadPosition(tradeId, res.exitReason);
+    return res;
   }
 
   saveConfig() {

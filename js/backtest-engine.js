@@ -514,3 +514,72 @@ export function buildBacktestCSV(modelResult) {
 
   return '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
 }
+
+export function runStructureComparisonBacktest({ instrument, bars5m, bars60m = null, strategyCfg = {}, slModelId = 'ATR_BASELINE', options = {} }) {
+  if (!Array.isArray(bars5m) || bars5m.length < 30) return { ok: false, reason: 'Need at least 30 historical 5m bars.' };
+  const htf = Array.isArray(bars60m) && bars60m.length ? bars60m : resampleToHTF(bars5m, 60);
+  const evalCfg = { ...DEFAULT_STRATEGY_CONFIG, ...strategyCfg, slModel: 'ATR_BASELINE' };
+  const stRes = evaluateSupertrendStrategy(instrument, bars5m, htf, evalCfg);
+  const baseSim = simulateSLModel({ slModelId, instrument, bars: bars5m, signals: stRes.signals, series: stRes.series, strategyCfg: evalCfg, options: { ...options, optionDelta: 0.55 } });
+
+  const lots = Math.max(1, Number(options.lots) || 1);
+  const lotSize = instrument?.lotSize || 65;
+  const qty = lots * lotSize;
+  const step = instrument?.strikeStep || 50;
+  const widthPts = instrument?.symbol === 'SENSEX' || instrument?.symbol === 'BANKNIFTY' ? 400 : 150;
+
+  const evalStructure = (structId, label, desc, tradeEvalFn) => {
+    let wins = 0, losses = 0, netINR = 0, grossINR = 0, chargesINR = 0, winSum = 0, lossSum = 0, eq = 0, peak = 0, maxDD = 0;
+    let singleCnt = 0, creditCnt = 0, debitCnt = 0;
+    for (const t of baseSim.trades) {
+      const r = tradeEvalFn(t);
+      if (r.tag === 'SINGLE') singleCnt++; else if (r.tag === 'CREDIT') creditCnt++; else debitCnt++;
+      grossINR += r.gross; chargesINR += r.charges; netINR += r.net;
+      if (r.net > 1) { wins++; winSum += r.net; } else if (r.net < -1) { losses++; lossSum += Math.abs(r.net); }
+      eq += r.net; if (eq > peak) peak = eq; if (peak - eq > maxDD) maxDD = peak - eq;
+    }
+    const total = baseSim.trades.length;
+    return {
+      id: structId, label, desc, trades: total, mix: total ? `${singleCnt}S / ${debitCnt}D / ${creditCnt}C` : '--',
+      winRate: total ? Number(((wins / total) * 100).toFixed(1)) : 0,
+      profitFactor: lossSum > 0 ? Number((winSum / lossSum).toFixed(2)) : (winSum > 0 ? 99.9 : 0),
+      grossINR: Number(grossINR.toFixed(2)), chargesINR: Number(chargesINR.toFixed(2)),
+      netINR: Number(netINR.toFixed(2)), maxDrawdownINR: Number(maxDD.toFixed(2))
+    };
+  };
+
+  const calcSingle = (t) => {
+    const gross = ((t.rawSpotPts * 0.55) - Math.min(8, t.barsHeld * 0.18) - 1.0) * qty;
+    const charges = (40 * lots) + (Math.max(80, t.riskPts * 2.2) * qty * 0.0015);
+    return { tag: 'SINGLE', gross, charges, net: gross - charges };
+  };
+  const calcDebit = (t) => {
+    const rawOpt = Math.max(-(widthPts * 0.36), Math.min(widthPts * 0.55, (t.rawSpotPts * 0.32) - Math.min(3.2, t.barsHeld * 0.07) - 0.8));
+    const gross = rawOpt * qty;
+    const charges = (80 * lots) + (widthPts * 0.45 * qty * 0.0015);
+    return { tag: 'DEBIT', gross, charges, net: gross - charges };
+  };
+  const calcCredit = (t) => {
+    const creditPts = Math.max(18, widthPts * 0.32);
+    const thetaBonus = Math.min(creditPts * 0.35, t.barsHeld * 0.42);
+    const rawOpt = (t.hitT1 || t.rawSpotPts >= -t.riskPts * 0.15)
+      ? Math.min(creditPts * 0.60, Math.max(thetaBonus * 0.7, (t.rawSpotPts * 0.26) + thetaBonus))
+      : -Math.min(creditPts * 1.50, Math.abs(t.rawSpotPts) * 0.30);
+    const gross = (rawOpt - 0.8) * qty;
+    const charges = (80 * lots) + (creditPts * 1.4 * qty * 0.0015);
+    return { tag: 'CREDIT', gross, charges, net: gross - charges };
+  };
+  const calcSmartAuto = (t) => {
+    if (t.tier === 'STRONG' && t.riskPts <= step * 1.6) return calcSingle(t);
+    if (t.riskPts > step * 1.8 || t.setup === 'PULLBACK') return calcCredit(t);
+    return calcDebit(t);
+  };
+
+  const structures = [
+    evalStructure('SINGLE_OPT', '1. Single Option Buy (0.55Δ)', 'Uncapped breakout upside · Negative Theta · 2 orders', calcSingle),
+    evalStructure('DEBIT_SPREAD', '2. Debit Spread (Bull Call / Bear Put)', 'Cuts premium & Theta ~45% · Defined max loss · 4 orders', calcDebit),
+    evalStructure('CREDIT_SPREAD', '3. Credit Spread (Bull Put / Bear Call)', 'Earns Theta + flat moves · 60% Max Profit book · 4 orders', calcCredit),
+    evalStructure('SMART_AUTO', '4. Smart Auto-Router (Single + Spread)', 'Auto-picks Single on strong breakouts, Credit/Debit on pullbacks/high-vol', calcSmartAuto)
+  ].sort((a, b) => b.netINR - a.netINR);
+  return { ok: true, slModelId, structures, winner: structures[0] || null };
+}

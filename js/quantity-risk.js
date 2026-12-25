@@ -18,7 +18,7 @@ export const DEFAULT_RISK_CONFIG = Object.freeze({
   strategyOverrides: {},
   instrumentOverrides: {},
   brokeragePerOrder: 20,
-  sttAndTaxesPct: 0.00125,
+  sttAndTaxesPct: 0.0015,
   spreadBps: 5,
   slippageBps: 5
 });
@@ -39,7 +39,7 @@ export function resolveQuantityPolicy(riskCfg, instrument, strategyId) {
 export function estimateTransactionCosts(entryPrice, exitPrice, quantity, riskCfg) {
   const turnover = (entryPrice + exitPrice) * quantity;
   const brokerage = (riskCfg.brokeragePerOrder ?? 20) * 2;
-  const taxes = turnover * (riskCfg.sttAndTaxesPct ?? 0.00125);
+  const taxes = turnover * (riskCfg.sttAndTaxesPct ?? 0.0015);
   return Number((brokerage + taxes).toFixed(2));
 }
 
@@ -200,4 +200,74 @@ export function checkRiskControls({
   }
 
   return { ok: true };
+}
+
+export function estimateSpreadTransactionCosts(legs = [], quantity = 0, riskCfg = {}) {
+  const brokPerOrd = riskCfg.brokeragePerOrder ?? 20;
+  const sttRate = riskCfg.sttAndTaxesPct ?? 0.0015;
+  const legCount = Math.max(1, legs.length);
+  const brokerage = brokPerOrd * legCount * 2;
+  let sellTurnover = 0;
+  let totalTurnover = 0;
+  for (const leg of legs) {
+    const entryPx = Number(leg.entryPrice ?? leg.ltp) || 0;
+    const exitPx = Number(leg.exitPrice ?? leg.lastLtp ?? entryPx) || 0;
+    totalTurnover += (entryPx + exitPx) * quantity;
+    sellTurnover += (leg.side === 'SELL' ? entryPx : exitPx) * quantity;
+  }
+  const stt = sellTurnover * sttRate;
+  const exchAndGst = (totalTurnover * 0.00053) + (brokerage * 0.18);
+  return Number((brokerage + stt + exchAndGst).toFixed(2));
+}
+
+export function calculateSpreadLots({ spreadPlan, riskCfg = {}, budgetSharePct = 100 }) {
+  const cfg = { ...DEFAULT_RISK_CONFIG, ...riskCfg };
+  if (!spreadPlan || !spreadPlan.ok) return { ok: false, reason: 'Invalid spread plan.' };
+  const lotSize = spreadPlan.lotSize || 65;
+  const marginPerLot = Math.max(5000, Number(spreadPlan.estHedgedMarginPerLot) || 35000);
+  const maxLossPerLot = Math.max(500, Number(spreadPlan.maxLossPerLot) || 5000);
+
+  const share = Math.max(10, Math.min(100, Number(budgetSharePct) || 100)) / 100;
+  const maxAllocValue = cfg.availableCapital * ((cfg.maxCapitalAllocationPct || 50) / 100) * share;
+  const effectiveMargin = Math.min(cfg.availableMargin * share, maxAllocValue);
+
+  let lots = 1;
+  if (cfg.quantityMode === 'FIXED') {
+    lots = Math.max(1, Math.floor(Number(cfg.globalFixedLots) || 1));
+  } else {
+    const maxRiskINR = cfg.availableCapital * ((cfg.maxRiskPerTradePct || 1.5) / 100) * share;
+    const byRisk = Math.floor(maxRiskINR / maxLossPerLot);
+    const byMargin = Math.floor(effectiveMargin / marginPerLot);
+    lots = Math.max(0, Math.min(byRisk, byMargin));
+    if (lots < 1 && effectiveMargin >= marginPerLot && maxLossPerLot <= (cfg.maxDailyLoss || 6000) * 1.5) {
+      lots = 1;
+    }
+  }
+
+  if (lots < 1) {
+    return {
+      ok: false,
+      reason: `Spread risk/margin exceeds allocation (Need ₹${Math.round(marginPerLot).toLocaleString('en-IN')} hedged margin; max loss/lot ₹${Math.round(maxLossPerLot).toLocaleString('en-IN')}).`
+    };
+  }
+
+  const requiredCapital = Number((lots * marginPerLot).toFixed(2));
+  if (requiredCapital > cfg.availableMargin) {
+    const affordable = Math.floor(cfg.availableMargin / marginPerLot);
+    if (affordable < 1) {
+      return { ok: false, reason: `Insufficient margin for 1 hedged spread lot (Need ₹${Math.round(marginPerLot).toLocaleString('en-IN')}).` };
+    }
+    lots = affordable;
+  }
+
+  return {
+    ok: true,
+    mode: cfg.quantityMode || 'RISK_BASED',
+    lots,
+    quantity: lots * lotSize,
+    lotSize,
+    requiredCapital: Number((lots * marginPerLot).toFixed(2)),
+    estMaxLoss: Number((lots * maxLossPerLot).toFixed(2)),
+    estMaxProfit: Number((lots * (spreadPlan.maxProfitPerLot || 0)).toFixed(2))
+  };
 }

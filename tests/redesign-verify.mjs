@@ -8,7 +8,8 @@ import { DemoTradingEngine, generateScenarioBars } from '../js/demo-engine.js';
 import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js/market-data.js';
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
-import { runMultiModelBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
+import { runMultiModelBacktest, runStructureComparisonBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
+import { buildSpreadFromChain, selectBestBenefitExecutionPlan } from '../js/spread-engine.js';
 import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks, OC_COLUMN_DEFS, DEFAULT_OC_CUSTOMISE } from '../js/option-chain-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
@@ -191,7 +192,49 @@ const atmRow = estChain.rows.find((r) => r.isATM);
 assert.ok(Number.isFinite(atmRow.ce.breakeven) && atmRow.ce.breakeven > atmRow.strike, 'CE breakeven must be Strike + LTP');
 assert.ok(Number.isFinite(atmRow.ce.timeValue) && atmRow.ce.timeValue >= 0, 'CE time value must be computed');
 
-console.log('ALL v2.9.0 REDESIGN TESTS PASSED');
+// 15. Verify v3.0.0 Option Spreads, Buy-First/Sell-First Hedge Sequencing, Single+Spread Co-Execution & Structure Backtester
+const nifInst = getInstrumentBySymbol('NIFTY');
+const bullPut = buildSpreadFromChain({ chain: estChain, instrument: nifInst, presetType: 'BULL_PUT_CREDIT' });
+assert.equal(bullPut.ok, true, 'Bull Put Credit Spread must build cleanly');
+assert.equal(bullPut.legs[0].side, 'BUY', 'BUY protective hedge MUST execute first');
+assert.equal(bullPut.legs[1].side, 'SELL', 'SELL short leg MUST execute second');
+assert.equal(bullPut.isCredit, true);
+
+const icPlan = buildSpreadFromChain({ chain: estChain, instrument: nifInst, presetType: 'IRON_CONDOR' });
+assert.equal(icPlan.ok, true);
+assert.equal(icPlan.legs.length, 4);
+assert.ok(icPlan.legs[0].side === 'BUY' && icPlan.legs[1].side === 'BUY');
+
+const sigDemoLong = { id: 'COEX_1', strategyId: 'SUPERTREND_PRO_V2', instrument: 'NIFTY', direction: 'LONG', tier: 'NORMAL', confirmed: true, timestamp: Date.now(), entry: 25800, sl: 25730, t1: 25870, t2: 25940, t3: 26010, refStrike: 25800 };
+const smartPlan = selectBestBenefitExecutionPlan({ chain: estChain, instrument: nifInst, signal: sigDemoLong, regime: { adx: 21, atmIV: 18.5, dteDays: 2 }, spreadCfg: { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'SMART_AUTO' } });
+assert.equal(smartPlan.ok, true);
+assert.equal(smartPlan.decisions[0].structureType, 'SPREAD');
+assert.equal(smartPlan.decisions[0].spreadPlan.isCredit, true);
+
+const parPlan = selectBestBenefitExecutionPlan({ chain: estChain, instrument: nifInst, signal: sigDemoLong, regime: { adx: 25, atmIV: 15, dteDays: 3 }, spreadCfg: { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'PARALLEL' } });
+assert.equal(parPlan.ok, true);
+assert.equal(parPlan.decisions.length, 2);
+
+const tmCo = new CentralTradeManager({ modeTag: 'PAPER' });
+const exCo = new UnifiedExecutionEngine(tmCo, { riskCfg: { quantityMode: 'FIXED', globalFixedLots: 1, availableCapital: 300000, availableMargin: 300000 } });
+const spExec = await exCo.executeSpreadPlan(bullPut, nifInst, { isManual: true });
+assert.equal(spExec.ok, true);
+assert.equal(spExec.trade.structureType, 'SPREAD');
+const sglExec = await exCo.processConfirmedSignal(sigDemoLong, nifInst, { contractSymbol: 'NIFTY_25800CE', premium: 155, sl: 125, lotSize: 65 }, Date.now(), { isManual: true });
+assert.equal(sglExec.ok, true);
+assert.equal(tmCo.getOpenTrades().length, 2);
+
+const spExit = await exCo.exitSpreadPosition(spExec.trade.tradeId, 'TEST_SPREAD_EXIT');
+assert.equal(spExit.ok, true);
+assert.equal(tmCo.getOpenTrades().length, 1);
+assert.equal(tmCo.getOpenTrades()[0].structureType, 'SINGLE_OPT');
+
+const structBt = runStructureComparisonBacktest({ instrument: nifInst, bars5m: gen.bars, slModelId: 'ATR_BASELINE' });
+assert.equal(structBt.ok, true);
+assert.equal(structBt.structures.length, 4);
+
+console.log('ALL v3.0.0 REDESIGN TESTS PASSED');
+
 
 
 

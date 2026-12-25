@@ -1,4 +1,4 @@
-const CACHE_NAME = 'st-pro-workstation-v2.9.0';
+const CACHE_NAME = 'st-pro-workstation-v3.0.0';
 const ASSETS = [
   './', './index.html', './manifest.json', './assets/favicon-32.png', './assets/icon-192.png', './assets/icon-512.png', './assets/icon-maskable-512.png', './assets/apple-touch-icon.png',
   './css/tokens.css', './css/workstation.css',
@@ -7,7 +7,7 @@ const ASSETS = [
   './js/execution-engine.js', './js/notifications.js',
   './js/chart-engine.js', './js/analytics-engine.js', './js/demo-engine.js',
   './js/sound-engine.js', './js/security-lock.js', './js/backtest-engine.js',
-  './js/option-chain-engine.js'
+  './js/option-chain-engine.js', './js/spread-engine.js', './js/user-manual.js'
 ];
 
 let savedWorkerUrl = '';
