@@ -285,7 +285,25 @@ assert.ok(Number.isFinite(indZeroVol.bbUpper[indZeroVol.bbUpper.length - 1]), 'B
 assert.ok(Number.isFinite(indZeroVol.rsi[indZeroVol.rsi.length - 1]), 'RSI(14) must be finite');
 assert.ok(Number.isFinite(indZeroVol.st[indZeroVol.st.length - 1]), 'Supertrend(10,3) must be finite');
 
-console.log('ALL v3.2.1 REDESIGN TESTS PASSED');
+// 19. Verify v3.3.0 Upstox Free API Instrument Keys & Greeks-Adjusted Option Prediction vs Actual Scorecard
+const niftyInst = getInstrumentBySymbol('NIFTY');
+const sensexInst = getInstrumentBySymbol('SENSEX');
+assert.equal(niftyInst.upstoxKey, 'NSE_INDEX|Nifty 50', 'NIFTY must map to exact Upstox V2/V3 instrument key');
+assert.equal(sensexInst.upstoxKey, 'BSE_INDEX|SENSEX', 'SENSEX must map to exact Upstox BSE_INDEX|SENSEX key');
+
+const scGreeksSingle = evaluateSignalsPredictionVsActual(stDemo.signals, gen.bars, { periodFilter: 'ALL', executionLens: 'SINGLE_OPT', symbol: 'NIFTY', lotSize: 65, strikeStep: 50, ivPct: 14.5, targetDelta: 0.55 });
+assert.ok(scGreeksSingle.periodInfo.fromTime && scGreeksSingle.periodInfo.toTime && scGreeksSingle.periodInfo.tradingDays >= 1, 'Scorecard must expose explicit evaluated Time Period');
+assert.ok(scGreeksSingle.verdict && scGreeksSingle.verdict.grade, 'Scorecard must compute Effectiveness Grade & Verdict');
+if (scGreeksSingle.rows.length) {
+  const row0 = scGreeksSingle.rows[0];
+  assert.ok(row0.optEntryPx > 0 && row0.optExitPx > 0, 'Each signal must compute Greeks-adjusted Option Entry & Exit ₹');
+  assert.ok(Number.isFinite(row0.optDelta) && Number.isFinite(row0.thetaBurnINR) && Number.isFinite(row0.optNetINR), 'Each signal must include Delta, Theta Burn & Net Option ₹');
+}
+const scGreeksCredit = evaluateSignalsPredictionVsActual(stDemo.signals, gen.bars, { periodFilter: 'ALL', executionLens: 'CREDIT_SPREAD', symbol: 'NIFTY', lotSize: 65, strikeStep: 50, ivPct: 14.5 });
+assert.equal(scGreeksCredit.periodInfo.executionLens, 'CREDIT_SPREAD');
+
+console.log('ALL v3.3.0 REDESIGN TESTS PASSED');
+
 
 
 

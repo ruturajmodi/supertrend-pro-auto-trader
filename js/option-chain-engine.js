@@ -1,6 +1,6 @@
 // js/option-chain-engine.js — v2.9.0
 // Broker-Grade Option Chain, Greeks & Customisable Column Engine
-// - Real Angel One SmartAPI Option Chain + Greeks via Worker
+// - Real Upstox Free API V2 Put/Call Option Chain + Live Greeks via Worker
 // - Full Black-Scholes Greeks & IV solver when broker Greeks unavailable
 // - Full Customisable Column Catalogue matching Sahi/modern broker terminal:
 //   LTP, OI (K/Lots), OI Chg, OI Chg%, Delta, Gamma, IV, Theta, Vega,
@@ -17,7 +17,7 @@ export const DEFAULT_GREEKS_ENTRY_CONFIG = Object.freeze({
   maxDelta: 0.72,
   maxIV: 45,
   maxThetaPct: 12,
-  preferAngelLive: true
+  preferUpstoxLive: true
 });
 
 export const OC_COLUMN_DEFS = Object.freeze([
@@ -187,7 +187,7 @@ export function getUpcomingExpiries(symbol = 'NIFTY', count = 5, nowMs = Date.no
     const offsetDays = Math.round((d.getTime() - todayUtc.getTime()) / 86400000);
     const dteDays = Math.max(0.25, offsetDays + (mins < 930 ? (930 - mins) / 1440 : 0.15));
     return {
-      angelExpiry: `${dd}${mmm}${yyyy}`,
+      expiryCode: `${dd}${mmm}${yyyy}`,
       shortExpiry: `${dd}${mmm}${yy}`,
       displayLabel: `${dd} ${mmmTitle}${isMonthly ? ' (M)' : ''}`,
       isoDate: d.toISOString().slice(0, 10),
@@ -239,14 +239,24 @@ export function getUpcomingExpiries(symbol = 'NIFTY', count = 5, nowMs = Date.no
   return list;
 }
 
-export function getDteFromAngelExpiry(angelExpiry, nowMs = Date.now()) {
-  if (!angelExpiry || angelExpiry.length < 9) return 3;
-  const dd = Number(angelExpiry.slice(0, 2));
-  const mmm = angelExpiry.slice(2, 5).toUpperCase();
-  const yyyy = Number(angelExpiry.slice(5, 9));
-  const mIdx = MONTHS_SHORT.indexOf(mmm);
-  if (!Number.isFinite(dd) || mIdx < 0 || !Number.isFinite(yyyy)) return 3;
-  const expUtcMs = Date.UTC(yyyy, mIdx, dd, 10, 0, 0);
+export function expiryCodeToIso(expiryStr) {
+  if (!expiryStr) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expiryStr)) return expiryStr;
+  if (expiryStr.length >= 9) {
+    const dd = expiryStr.slice(0, 2);
+    const mIdx = MONTHS_SHORT.indexOf(expiryStr.slice(2, 5).toUpperCase());
+    const yyyy = expiryStr.slice(5, 9);
+    if (mIdx >= 0) return `${yyyy}-${String(mIdx + 1).padStart(2, '0')}-${dd}`;
+  }
+  return '';
+}
+
+export function getDteFromExpiry(expiryStr, nowMs = Date.now()) {
+  const iso = expiryCodeToIso(expiryStr);
+  if (!iso) return 3;
+  const [yyyy, mm, dd] = iso.split('-').map(Number);
+  if (!Number.isFinite(yyyy) || !Number.isFinite(mm) || !Number.isFinite(dd)) return 3;
+  const expUtcMs = Date.UTC(yyyy, mm - 1, dd, 10, 0, 0);
   return Math.max(0.25, Number(((expUtcMs - nowMs) / 86400000).toFixed(2)));
 }
 
@@ -304,32 +314,33 @@ function enrichLegDerivedMetrics(leg, strike, spot, optType, pairOtherOi = null)
   };
 }
 
-export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol, expiry, spot, strikeStep = 50, strikesEachSide = 10 }) {
+export async function fetchUpstoxOptionChain({ workerUrl, apiSecret = '', symbol, expiry, spot, strikeStep = 50, strikesEachSide = 10 }) {
   const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
   if (!cleanUrl) throw new Error('Cloudflare Worker URL not configured.');
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
 
+  const isoExp = expiryCodeToIso(expiry);
   const qs = new URLSearchParams({
-    symbol, expiry, spot: String(spot || ''), step: String(strikeStep), strikes: String(strikesEachSide), _t: String(Date.now())
+    symbol, expiry: expiry || '', expiry_date: isoExp || '', spot: String(spot || ''), step: String(strikeStep), strikes: String(strikesEachSide), _t: String(Date.now())
   });
-  const res = await fetch(`${cleanUrl}/api/angel/option-chain?${qs.toString()}`, { headers, cache: 'no-store' });
+  const res = await fetch(`${cleanUrl}/api/upstox/option-chain?${qs.toString()}`, { headers, cache: 'no-store' });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || `Angel One Option Chain HTTP ${res.status}`);
+  if (!res.ok || !data.ok) throw new Error(data.error || `Upstox Option Chain HTTP ${res.status}`);
 
   const refSpot = Number(data.spot) || Number(spot);
-  const dteDays = getDteFromAngelExpiry(data.expiry || expiry);
+  const dteDays = getDteFromExpiry(data.expiry || expiry);
 
   const rows = (data.rows || []).map((row) => {
     const enrichGreeks = (leg, optType) => {
       if (!leg) return null;
       const hasBrokerGreeks = Number.isFinite(leg.delta) && Math.abs(leg.delta) > 0;
-      if (hasBrokerGreeks) return { ...leg, greeksSource: 'ANGEL_ONE' };
+      if (hasBrokerGreeks) return { ...leg, greeksSource: 'UPSTOX_LIVE' };
       const ltp = Number(leg.ltp);
       if (Number.isFinite(ltp) && ltp > 0 && Number.isFinite(refSpot)) {
         const iv = Number.isFinite(leg.iv) && leg.iv > 0 ? leg.iv : solveImpliedVolatility({ marketPrice: ltp, spot: refSpot, strike: row.strike, dteDays, optionType: optType });
         const bs = calcBlackScholesGreeks({ spot: refSpot, strike: row.strike, dteDays, ivPct: iv, optionType: optType });
-        return { ...leg, iv: bs.iv, delta: bs.delta, gamma: bs.gamma, theta: bs.theta, vega: bs.vega, greeksSource: 'BS_FROM_LIVE_LTP' };
+        return { ...leg, iv: bs.iv, delta: bs.delta, gamma: bs.gamma, theta: bs.theta, vega: bs.vega, greeksSource: 'BS_FROM_UPSTOX_LTP' };
       }
       return leg;
     };
@@ -347,7 +358,8 @@ export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol,
   return {
     ok: true,
     isLiveBrokerData: true,
-    source: data.source || 'LIVE (Angel One SmartAPI)',
+    feedTier: 'UPSTOX_LIVE',
+    source: data.source || 'LIVE (Upstox Free API + Greeks)',
     symbol,
     expiry: data.expiry || expiry,
     dteDays,
@@ -360,19 +372,19 @@ export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol,
 }
 
 /**
- * Transparent Black-Scholes Model Option Chain (strictly labelled ESTIMATED when Angel One is disconnected or in Demo Mode).
+ * Transparent Black-Scholes Model Option Chain (strictly labelled ESTIMATED when Upstox is disconnected or in Demo Mode).
  * Notice: OI & Volume are left `null` outside Demo Mode so zero fake OI numbers are ever fabricated!
  */
 
 /**
  * Fetch REAL live NSE India Option Chain via Worker (`/api/nse/option-chain`) for NSE indices
- * (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY) when Angel One SmartAPI isn't logged in yet.
+ * (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY) when Upstox Free API token isn't configured yet.
  * Solves exact Black-Scholes Delta/Gamma/Theta/Vega from real live NSE LTP & IV!
  */
 export async function fetchNseOptionChain({ workerUrl, apiSecret = '', symbol, expiry = '', spot = null, strikeStep = 50, strikesEachSide = 10 }) {
   const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
   if (!cleanUrl) throw new Error('Cloudflare Worker URL not configured.');
-  if (symbol === 'SENSEX') throw new Error('NSE Option Chain does not cover BSE SENSEX (connect Angel One SmartAPI for live SENSEX chain).');
+  if (symbol === 'SENSEX') throw new Error('NSE Option Chain does not cover BSE SENSEX (connect Upstox Free API for live SENSEX chain).');
 
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
@@ -391,7 +403,7 @@ export async function fetchNseOptionChain({ workerUrl, apiSecret = '', symbol, e
 
   const refSpot = Number(data.spot) || Number(spot);
   const usedExpiry = data.expiry || expiry;
-  const dteDays = getDteFromAngelExpiry(usedExpiry);
+  const dteDays = getDteFromExpiry(usedExpiry);
 
   const rows = data.rows.map((row) => {
     const enrichGreeks = (leg, optType) => {
@@ -484,7 +496,7 @@ export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expir
   const refSpot = Number(spot);
   if (!Number.isFinite(refSpot) || refSpot <= 0) return null;
   const atmStrike = Math.round(refSpot / strikeStep) * strikeStep;
-  const expObj = expiry ? { angelExpiry: expiry, shortExpiry: expiry.slice(0, 5) + expiry.slice(-2), dteDays: getDteFromAngelExpiry(expiry) } : getUpcomingExpiries(symbol, 1)[0];
+  const expObj = expiry ? { expiryCode: expiry, shortExpiry: expiry.slice(0, 5) + expiry.slice(-2), dteDays: getDteFromExpiry(expiry) } : getUpcomingExpiries(symbol, 1)[0];
   const baseIV = Math.max(8.5, Math.min(38, Number(vix) || 14.5));
   const dteDays = expObj.dteDays;
   const prevSpot = refSpot - (Number(spotChange) || 0);
@@ -558,9 +570,9 @@ export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expir
   return {
     ok: true,
     isLiveBrokerData: false,
-    source: isDemo ? 'DEMO (Simulated Option Chain + BS Greeks)' : 'MODEL ESTIMATE (Connect Angel One for Live OI & LTP)',
+    source: isDemo ? 'DEMO (Simulated Option Chain + BS Greeks)' : 'MODEL ESTIMATE (Add Upstox Analytics Token for Live OI & Greeks)',
     symbol,
-    expiry: expObj.angelExpiry,
+    expiry: expObj.expiryCode,
     dteDays,
     spot: refSpot,
     atmStrike,

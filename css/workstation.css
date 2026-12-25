@@ -2513,3 +2513,63 @@ tbody tr:last-child td { border-bottom: none; }
   .scorecard-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ticker-strip { padding: 4px 6px; gap: 5px; }
 }
+
+
+/* ========== v3.3.0 Greeks-Aware Signal Effectiveness Scorecard & Upstox API ========== */
+.sc-period-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  margin-bottom: 10px;
+}
+.sc-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sc-verdict-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  margin-bottom: 10px;
+}
+.sc-grade-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+.sc-breakdown-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.sc-kpi-grid-8 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+@media (max-width: 1100px) {
+  .sc-kpi-grid-8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sc-breakdown-grid { grid-template-columns: 1fr; }
+}

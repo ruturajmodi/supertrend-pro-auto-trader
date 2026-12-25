@@ -1,14 +1,14 @@
-// Cloudflare Worker (Production v2.8.0):
+// Cloudflare Worker (Production v3.3.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
 //   and dispatches closed-app notifications (Telegram + ntfy Push + Web Push VAPID + Email)!
 // - Timestamp-guarded D1 trade sync so stale browser tabs NEVER overwrite Cloud Cron exits.
-// - Real Angel One SmartAPI Option Chain + Greeks + Daily TOTP Login + Fast Batch Quotes.
+// - Real Upstox Free API (v2/v3 Analytics Token): Live Quotes V3, Historical+Intraday Candles V3, and Put/Call Option Chain + Greeks.
 // - Sahi Trade API v1 Read-Only Direct + Mandatory Static-IP Execution Gateway.
 
 const SAHI_DIRECT_BASE = 'https://direct.sahi.com/v1';
-const ANGEL_BASE = 'https://apiconnect.angelone.in';
+const UPSTOX_BASE = 'https://api.upstox.com';
 
 const INDEX_META = {
   NIFTY:      { yahoo: '^NSEI',                exchange: 'NSE', fnoExch: 'NFO', lotSize: 65,  strikeStep: 50 },
@@ -34,21 +34,29 @@ const INDIAN_MARKET_HOLIDAYS = {
 };
 const SYMBOL_QUOTE_CACHE = new Map(); // yahooSym -> { ts, data }
 const SYMBOL_CACHE_TTL_MS = 900;
-const YAHOO_TO_ANGEL = {
-  '^NSEI': { ex: 'NSE', tok: '99926000' },
-  '^NSEBANK': { ex: 'NSE', tok: '99926009' },
-  'NIFTY_FIN_SERVICE.NS': { ex: 'NSE', tok: '99926037' },
-  '^BSESN': { ex: 'BSE', tok: '99919000' },
-  'NIFTY_MID_SELECT.NS': { ex: 'NSE', tok: '99926074' },
-  '^INDIAVIX': { ex: 'NSE', tok: '99926017' },
-  'RELIANCE.NS': { ex: 'NSE', tok: '2885' },
-  'HDFCBANK.NS': { ex: 'NSE', tok: '1333' },
-  'ICICIBANK.NS': { ex: 'NSE', tok: '4963' },
-  'INFY.NS': { ex: 'NSE', tok: '1594' },
-  'TCS.NS': { ex: 'NSE', tok: '11536' },
-  'SBIN.NS': { ex: 'NSE', tok: '3045' },
-  'AXISBANK.NS': { ex: 'NSE', tok: '5900' },
-  'LT.NS': { ex: 'NSE', tok: '11483' }
+const YAHOO_TO_UPSTOX = {
+  '^NSEI': 'NSE_INDEX|Nifty 50',
+  '^NSEBANK': 'NSE_INDEX|Nifty Bank',
+  'NIFTY_FIN_SERVICE.NS': 'NSE_INDEX|Nifty Fin Service',
+  '^BSESN': 'BSE_INDEX|SENSEX',
+  'NIFTY_MID_SELECT.NS': 'NSE_INDEX|NIFTY MID SELECT',
+  '^INDIAVIX': 'NSE_INDEX|India VIX',
+  'RELIANCE.NS': 'NSE_EQ|INE002A01018',
+  'HDFCBANK.NS': 'NSE_EQ|INE040A01034',
+  'ICICIBANK.NS': 'NSE_EQ|INE090A01021',
+  'INFY.NS': 'NSE_EQ|INE009A01021',
+  'TCS.NS': 'NSE_EQ|INE467B01029',
+  'SBIN.NS': 'NSE_EQ|INE062A01020',
+  'AXISBANK.NS': 'NSE_EQ|INE238A01034',
+  'LT.NS': 'NSE_EQ|INE018A01030'
+};
+const SYMBOL_TO_UPSTOX_INDEX = {
+  NIFTY: 'NSE_INDEX|Nifty 50',
+  BANKNIFTY: 'NSE_INDEX|Nifty Bank',
+  FINNIFTY: 'NSE_INDEX|Nifty Fin Service',
+  SENSEX: 'BSE_INDEX|SENSEX',
+  MIDCPNIFTY: 'NSE_INDEX|NIFTY MID SELECT',
+  INDIAVIX: 'NSE_INDEX|India VIX'
 };
 
 const QUOTE_CACHE = new Map();
@@ -58,7 +66,7 @@ const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
 const OI_BASE_CACHE = new Map();
 const NSE_OC_CACHE = new Map(); // key -> { ts, payload }
 const NSE_OC_CACHE_TTL_MS = 8000;
-let runtimeAngelSession = null;
+let runtimeUpstoxToken = null;
 
 export class TradeCoordinator {
   constructor(state) { this.state = state; }
@@ -113,30 +121,20 @@ async function logAudit(env, source, message) {
   } catch (_) {}
 }
 
-async function getAngelJwt(env) {
-  if (runtimeAngelSession?.jwtToken && runtimeAngelSession.expiresAt > Date.now()) {
-    return runtimeAngelSession.jwtToken;
+async function getUpstoxToken(env) {
+  if (runtimeUpstoxToken?.token && (!runtimeUpstoxToken.expiresAt || runtimeUpstoxToken.expiresAt > Date.now())) {
+    return runtimeUpstoxToken.token;
   }
-  const saved = await kvGet(env, 'angel_session', null);
-  if (saved?.jwtToken && saved.expiresAt > Date.now()) {
-    runtimeAngelSession = saved;
-    return saved.jwtToken;
+  const saved = await kvGet(env, 'upstox_token_store', null);
+  if (saved?.token && (!saved.expiresAt || saved.expiresAt > Date.now())) {
+    runtimeUpstoxToken = saved;
+    return saved.token;
   }
-  return env?.ANGEL_JWT_TOKEN || '';
+  return (env?.UPSTOX_ANALYTICS_TOKEN || env?.UPSTOX_ACCESS_TOKEN || '').trim();
 }
 
-function angelHeaders(env, jwt) {
-  return {
-    'Authorization': `Bearer ${jwt}`,
-    'X-PrivateKey': env.ANGEL_API_KEY,
-    'X-UserType': 'USER',
-    'X-SourceID': 'WEB',
-    'X-ClientLocalIP': '127.0.0.1',
-    'X-ClientPublicIP': '127.0.0.1',
-    'X-MACAddress': '00:00:00:00:00:00',
-    'Content-Type': 'application/json',
-    'Accept': 'application/json'
-  };
+function upstoxHeaders(token) {
+  return { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json', 'Content-Type': 'application/json' };
 }
 
 /* ---------- Closed-App Multi-Channel Notifications (Telegram + ntfy + VAPID Web Push + Email) ---------- */
@@ -391,17 +389,77 @@ async function fetchYahooFastQuote(ySym, bypassCache = false) {
   return out;
 }
 
-async function fetchAngelBatchQuotes(env, exchangeTokens) {
-  const jwt = await getAngelJwt(env);
-  if (!env?.ANGEL_API_KEY || !jwt) return null;
-  const res = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/market/v1/quote/`, {
-    method: 'POST',
-    headers: angelHeaders(env, jwt),
-    body: JSON.stringify({ mode: 'FULL', exchangeTokens })
-  });
+async function fetchUpstoxBatchLtp(env, instrumentKeys = []) {
+  const token = await getUpstoxToken(env);
+  if (!token || !instrumentKeys.length) return null;
+  const uniqueKeys = Array.from(new Set(instrumentKeys.filter(Boolean)));
+  const url = `${UPSTOX_BASE}/v3/market-quote/ltp?instrument_key=${encodeURIComponent(uniqueKeys.join(','))}`;
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 2500);
+  let res;
+  try {
+    res = await fetch(url, { headers: upstoxHeaders(token), signal: ctrl.signal });
+  } finally {
+    clearTimeout(tid);
+  }
   const d = await res.json().catch(() => ({}));
-  if (!res.ok || !d.status || !Array.isArray(d.data?.fetched)) return null;
-  return d.data.fetched;
+  if (!res.ok || d.status !== 'success' || !d.data) return null;
+  const byKey = {};
+  for (const [respKey, item] of Object.entries(d.data)) {
+    const ikey = item?.instrument_token || respKey.replace(':', '|');
+    const ltp = Number(item?.last_price);
+    if (!Number.isFinite(ltp)) continue;
+    const prevClose = Number.isFinite(Number(item?.cp)) && Number(item.cp) > 0 ? Number(item.cp) : ltp;
+    const change = Number((ltp - prevClose).toFixed(2));
+    const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+    byKey[ikey] = { instrumentKey: ikey, ltp, prevClose, change, changePct, volume: Number(item?.volume) || 0, ltq: Number(item?.ltq) || 0, marketTime: Date.now() };
+  }
+  return byKey;
+}
+
+async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days = null }) {
+  const token = await getUpstoxToken(env);
+  if (!token) return { ok: false, status: 503, error: 'Upstox token not configured. Add your free Analytics Token in Settings -> 2. Upstox Free API.' };
+  if (!instrumentKey) return { ok: false, status: 400, error: 'Missing instrument_key.' };
+
+  const iv = String(interval || '5m').toLowerCase();
+  let unit = 'minutes', step = 5, defDays = 25, includeIntraday = true;
+  if (iv === '1m') { unit = 'minutes'; step = 1; defDays = 7; }
+  else if (iv === '5m') { unit = 'minutes'; step = 5; defDays = 25; }
+  else if (iv === '15m') { unit = 'minutes'; step = 15; defDays = 60; }
+  else if (iv === '60m' || iv === '1h') { unit = 'hours'; step = 1; defDays = 180; }
+  else if (iv === '1d' || iv === 'day') { unit = 'days'; step = 1; defDays = 500; includeIntraday = false; }
+
+  const reqDays = Math.max(3, Math.min(730, Number(days) || defDays));
+  const istNow = new Date(Date.now() + 19800000);
+  const toDate = istNow.toISOString().slice(0, 10);
+  const fromDate = new Date(istNow.getTime() - reqDays * 86400000).toISOString().slice(0, 10);
+  const encKey = encodeURIComponent(instrumentKey);
+  const hdrs = upstoxHeaders(token);
+
+  const histUrl = `${UPSTOX_BASE}/v3/historical-candle/${encKey}/${unit}/${step}/${toDate}/${fromDate}`;
+  const intraUrl = `${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`;
+  const [histRes, intraRes] = await Promise.all([
+    fetch(histUrl, { headers: hdrs }).then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d }))).catch((e) => ({ ok: false, status: 502, d: { errors: [{ message: e.message }] } })),
+    includeIntraday
+      ? fetch(intraUrl, { headers: hdrs }).then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d }))).catch(() => ({ ok: false, status: 0, d: null }))
+      : Promise.resolve({ ok: false, status: 0, d: null })
+  ]);
+
+  const rawHist = (histRes.ok && histRes.d?.status === 'success' && Array.isArray(histRes.d?.data?.candles)) ? histRes.d.data.candles : [];
+  const rawIntra = (intraRes.ok && intraRes.d?.status === 'success' && Array.isArray(intraRes.d?.data?.candles)) ? intraRes.d.data.candles : [];
+  if (!rawHist.length && !rawIntra.length) {
+    return { ok: false, status: histRes.status || 502, error: histRes.d?.errors?.[0]?.message || histRes.d?.message || `Upstox Candles HTTP ${histRes.status}` };
+  }
+
+  const byTs = new Map();
+  for (const row of [...rawHist, ...rawIntra]) {
+    const ts = Date.parse(row[0]);
+    if (!Number.isFinite(ts)) continue;
+    byTs.set(ts, { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, oi: Number(row[6]) || 0 });
+  }
+  const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({ ...b, confirmed: idx < arr.length - 1 }));
+  return { ok: true, status: 200, source: 'LIVE (Upstox Free API)', bars, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
 }
 
 /* ---------- Server-Side Supertrend Pro V2 Engine (Exact Pine V2 Rules for Closed-App Cron Trading) ---------- */
@@ -971,191 +1029,113 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   return report;
 }
 
-/* ---------- Angel One Option Chain Builder ---------- */
-async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep = 50, strikesEachSide = 8 }) {
-  const jwt = await getAngelJwt(env);
-  if (!env?.ANGEL_API_KEY || !jwt) {
-    return { ok: false, status: 503, error: 'Angel One SmartAPI not authenticated. Sign in via Settings -> Angel One TOTP Login.' };
+/* ---------- Upstox Free API V2 Put/Call Option Chain + Live Greeks Builder ---------- */
+const UPSTOX_MONTHS = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
+
+function normalizeUpstoxIsoExpiry(expiryStr) {
+  if (!expiryStr) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expiryStr)) return expiryStr;
+  if (expiryStr.length >= 9) {
+    const dd = expiryStr.slice(0, 2);
+    const mm = UPSTOX_MONTHS[expiryStr.slice(2, 5).toUpperCase()];
+    const yyyy = expiryStr.slice(5, 9);
+    if (mm) return `${yyyy}-${mm}-${dd}`;
   }
-  const headers = angelHeaders(env, jwt);
-  const fnoExch = symbol === 'SENSEX' ? 'BFO' : 'NFO';
-  const spotMap = {
-    NIFTY: { ex: 'NSE', tok: '99926000' }, BANKNIFTY: { ex: 'NSE', tok: '99926009' },
-    FINNIFTY: { ex: 'NSE', tok: '99926037' }, MIDCPNIFTY: { ex: 'NSE', tok: '99926074' },
-    SENSEX: { ex: 'BSE', tok: '99919000' }
-  };
-
-  let spot = Number(spotHint) || 0;
-  const sm = spotMap[symbol];
-  if (sm) {
-    try {
-      const sq = await fetchAngelBatchQuotes(env, { [sm.ex]: [sm.tok] });
-      if (sq?.[0]?.ltp) spot = Number(sq[0].ltp);
-    } catch (_) {}
-  }
-  if (!Number.isFinite(spot) || spot <= 0) return { ok: false, status: 400, error: `Unable to determine live Spot for ${symbol}.` };
-
-  const atmStrike = Math.round(spot / strikeStep) * strikeStep;
-  const targetStrikes = [];
-  const half = Math.max(4, Math.min(10, Number(strikesEachSide) || 8));
-  for (let k = -half; k <= half; k++) targetStrikes.push(atmStrike + k * strikeStep);
-
-  const greeksByKey = new Map();
-  let greeksFromAngel = false;
-  try {
-    const grRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/marketData/v1/optionGreek`, {
-      method: 'POST', headers, body: JSON.stringify({ name: symbol, expirydate: expiry })
-    });
-    const grJson = await grRes.json().catch(() => ({}));
-    if (grRes.ok && grJson.status && Array.isArray(grJson.data)) {
-      greeksFromAngel = true;
-      for (const item of grJson.data) {
-        const st = Math.round(Number(item.strikePrice));
-        const ot = String(item.optionType || '').toUpperCase();
-        if (!Number.isFinite(st) || (ot !== 'CE' && ot !== 'PE')) continue;
-        greeksByKey.set(`${st}_${ot}`, {
-          delta: Number(item.delta), gamma: Number(item.gamma), theta: Number(item.theta),
-          vega: Number(item.vega), iv: Number(item.impliedVolatility), tradeVolume: Number(item.tradeVolume) || 0
-        });
-      }
-    }
-  } catch (_) {}
-
-  const shortExp = expiry.slice(0, 5) + expiry.slice(-2); // e.g. 29DEC26
-  const ddStr = expiry.slice(0, 2);
-  const mmmStr = expiry.slice(2, 5);
-  const yyStr = expiry.slice(-2);
-  const bseMonthMap = { JAN: '1', FEB: '2', MAR: '3', APR: '4', MAY: '5', JUN: '6', JUL: '7', AUG: '8', SEP: '9', OCT: 'O', NOV: 'N', DEC: 'D' };
-  const bseWeeklyTag = `${yyStr}${bseMonthMap[mmmStr] || mmmStr[0]}${ddStr}`; // e.g. 26D31
-  const scripKey = `${fnoExch}:${symbol}${shortExp}`;
-  let scripList = SCRIP_CACHE.get(scripKey);
-  if (!scripList || (Date.now() - scripList.ts) > SCRIP_CACHE_TTL_MS) {
-    const queries = fnoExch === 'BFO'
-      ? [`${symbol}${bseWeeklyTag}`, `${symbol}${yyStr}${mmmStr}`, `${symbol}${shortExp}`]
-      : [`${symbol}${shortExp}`];
-    const merged = [];
-    const seenTok = new Set();
-    for (const qStr of queries) {
-      try {
-        const srRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/order/v1/searchScrip`, {
-          method: 'POST', headers, body: JSON.stringify({ exchange: fnoExch, searchscrip: qStr })
-        });
-        const srJson = await srRes.json().catch(() => ({}));
-        if (srRes.ok && srJson.status && Array.isArray(srJson.data)) {
-          for (const it of srJson.data) {
-            if (it?.symboltoken && !seenTok.has(it.symboltoken)) { seenTok.add(it.symboltoken); merged.push(it); }
-          }
-        }
-      } catch (_) {}
-      if (merged.length >= 20) break;
-    }
-    scripList = { ts: Date.now(), items: merged };
-    SCRIP_CACHE.set(scripKey, scripList);
-  }
-
-  const tokenByKey = new Map(), symByToken = new Map(), batchTokens = [];
-  for (const st of targetStrikes) {
-    for (const ot of ['CE', 'PE']) {
-      const exactTsym = `${symbol}${shortExp}${st}${ot}`;
-      const found = scripList.items.find((x) => String(x.tradingsymbol || '').toUpperCase() === exactTsym)
-        || scripList.items.find((x) => { const ts = String(x.tradingsymbol || '').toUpperCase(); return ts.startsWith(symbol) && ts.endsWith(`${st}${ot}`); });
-      if (found?.symboltoken) {
-        const tok = String(found.symboltoken);
-        tokenByKey.set(`${st}_${ot}`, { token: tok, tradingSymbol: found.tradingsymbol });
-        symByToken.set(tok, { strike: st, optionType: ot, tradingSymbol: found.tradingsymbol });
-        if (batchTokens.length < 50) batchTokens.push(tok);
-      }
-    }
-  }
-
-  const quoteByKey = new Map();
-  if (batchTokens.length) {
-    const fetched = await fetchAngelBatchQuotes(env, { [fnoExch]: batchTokens });
-    if (Array.isArray(fetched)) {
-      for (const q of fetched) {
-        const meta = symByToken.get(String(q.symbolToken));
-        if (!meta) continue;
-        const tokStr = String(q.symbolToken);
-        const curOi = Number(q.opnInterest) || 0;
-        const dayKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
-        let oiTrack = OI_BASE_CACHE.get(tokStr);
-        if (!oiTrack || oiTrack.day !== dayKey) {
-          oiTrack = { day: dayKey, openOi: curOi, prev5mOi: curOi, prev15mOi: curOi, last5mTs: Date.now(), last15mTs: Date.now() };
-          OI_BASE_CACHE.set(tokStr, oiTrack);
-        } else {
-          if (Date.now() - oiTrack.last5mTs >= 5 * 60 * 1000) { oiTrack.prev5mOi = curOi; oiTrack.last5mTs = Date.now(); }
-          if (Date.now() - oiTrack.last15mTs >= 15 * 60 * 1000) { oiTrack.prev15mOi = curOi; oiTrack.last15mTs = Date.now(); }
-        }
-        const oiChg = Number.isFinite(Number(q.oiChange)) ? Number(q.oiChange) : (curOi - oiTrack.openOi);
-        const oiChgPct = oiTrack.openOi > 0 ? Number(((oiChg / oiTrack.openOi) * 100).toFixed(1)) : null;
-
-        quoteByKey.set(`${meta.strike}_${meta.optionType}`, {
-          tradingSymbol: meta.tradingSymbol,
-          symbolToken: tokStr,
-          ltp: Number(q.ltp),
-          ltpChg: Number.isFinite(Number(q.netChange)) ? Number(q.netChange) : null,
-          ltpChgPct: Number.isFinite(Number(q.percentChange)) ? Number(q.percentChange) : null,
-          open: Number.isFinite(Number(q.open)) ? Number(q.open) : null,
-          high: Number.isFinite(Number(q.high)) ? Number(q.high) : null,
-          low: Number.isFinite(Number(q.low)) ? Number(q.low) : null,
-          prevClose: Number.isFinite(Number(q.close)) ? Number(q.close) : null,
-          bid: Number(q.depth?.buy?.[0]?.price) || null,
-          bidSize: Number(q.depth?.buy?.[0]?.quantity) || null,
-          ask: Number(q.depth?.sell?.[0]?.price) || null,
-          askSize: Number(q.depth?.sell?.[0]?.quantity) || null,
-          oi: curOi,
-          oiChg,
-          oiChgPct,
-          oiChg5m: curOi - oiTrack.prev5mOi,
-          oiChg15m: curOi - oiTrack.prev15mOi,
-          volume: Number(q.tradeVolume) || 0
-        });
-      }
-    }
-  }
-
-  if (!quoteByKey.size && !greeksByKey.size) {
-    return { ok: false, status: 404, error: `No live Angel One option contracts returned for ${symbol} expiry ${expiry}.` };
-  }
-
-  const rows = targetStrikes.map((st) => {
-    const buildLeg = (ot) => {
-      const k = `${st}_${ot}`, q = quoteByKey.get(k), g = greeksByKey.get(k), tk = tokenByKey.get(k);
-      return {
-        tradingSymbol: q?.tradingSymbol || tk?.tradingSymbol || `${symbol}${shortExp}${st}${ot}`,
-        symbolToken: q?.symbolToken || tk?.token || null, strike: st, optionType: ot,
-        ltp: q?.ltp ?? null, ltpChg: q?.ltpChg ?? null, ltpChgPct: q?.ltpChgPct ?? null,
-        open: q?.open ?? null, high: q?.high ?? null, low: q?.low ?? null, prevClose: q?.prevClose ?? null,
-        bid: q?.bid ?? null, bidSize: q?.bidSize ?? null, ask: q?.ask ?? null, askSize: q?.askSize ?? null,
-        oi: q?.oi ?? null, oiChg: q?.oiChg ?? null, oiChgPct: q?.oiChgPct ?? null,
-        oiChg5m: q?.oiChg5m ?? null, oiChg15m: q?.oiChg15m ?? null,
-        volume: q?.volume ?? g?.tradeVolume ?? null,
-        iv: g?.iv ?? null, delta: g?.delta ?? null, gamma: g?.gamma ?? null, theta: g?.theta ?? null, vega: g?.vega ?? null
-      };
-    };
-    return { strike: st, ce: buildLeg('CE'), pe: buildLeg('PE') };
-  });
-
-  return {
-    ok: true, status: 200,
-    source: greeksFromAngel ? 'LIVE (Angel One SmartAPI + Greeks)' : 'LIVE LTP (Angel One + BS Greeks)',
-    symbol, expiry, spot, atmStrike, rows, timestamp: Date.now()
-  };
+  return '';
 }
 
+function isoToExpiryCode(isoDate) {
+  const parts = String(isoDate || '').split('-');
+  if (parts.length !== 3) return String(isoDate || '').toUpperCase();
+  const mNames = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+  return `${parts[2].padStart(2, '0')}${mNames[Number(parts[1]) - 1] || 'JAN'}${parts[0]}`;
+}
+
+async function buildUpstoxOptionChain(env, { symbol, expiry, expiryDateIso = '', spotHint = 0, strikeStep = 50, strikesEachSide = 10 }) {
+  const token = await getUpstoxToken(env);
+  if (!token) return { ok: false, status: 503, error: 'Upstox Free API token not configured. Paste your free 1-year Analytics Token in Settings -> 2. Upstox Free API.' };
+  const sym = String(symbol || 'NIFTY').toUpperCase();
+  const instKey = SYMBOL_TO_UPSTOX_INDEX[sym];
+  if (!instKey) return { ok: false, status: 400, error: `Unsupported Upstox Option Chain index: ${sym}` };
+  const isoExp = normalizeUpstoxIsoExpiry(expiryDateIso || expiry);
+  if (!isoExp) return { ok: false, status: 400, error: `Invalid expiry date: ${expiryDateIso || expiry}` };
+
+  const url = `${UPSTOX_BASE}/v2/option/chain?instrument_key=${encodeURIComponent(instKey)}&expiry_date=${encodeURIComponent(isoExp)}`;
+  const res = await fetch(url, { headers: upstoxHeaders(token) });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.status !== 'success' || !Array.isArray(json.data) || !json.data.length) {
+    return { ok: false, status: res.status || 502, error: json?.errors?.[0]?.message || json?.message || `Upstox Option Chain HTTP ${res.status}` };
+  }
+
+  const rawRows = json.data;
+  const spot = Number(rawRows[0]?.underlying_spot_price) || Number(spotHint) || Number(rawRows[Math.floor(rawRows.length / 2)]?.strike_price);
+  const atmStrike = Math.round(spot / strikeStep) * strikeStep;
+  const half = Math.max(4, Math.min(12, Number(strikesEachSide) || 10));
+  const minK = atmStrike - half * strikeStep, maxK = atmStrike + half * strikeStep;
+  const usedExpiryCode = isoToExpiryCode(rawRows[0]?.expiry || isoExp);
+  const shortExp = usedExpiryCode.slice(0, 5) + usedExpiryCode.slice(-2);
+  const dayKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+
+  const mapLeg = (optNode, strike, ot) => {
+    if (!optNode) return null;
+    const md = optNode.market_data || {}, gr = optNode.option_greeks || {};
+    const ikey = optNode.instrument_key || null;
+    const ltp = Number.isFinite(Number(md.ltp)) ? Number(md.ltp) : null;
+    const prevClose = Number.isFinite(Number(md.close_price)) && Number(md.close_price) > 0 ? Number(md.close_price) : null;
+    const ltpChg = (ltp !== null && prevClose !== null) ? Number((ltp - prevClose).toFixed(2)) : null;
+    const ltpChgPct = (ltpChg !== null && prevClose > 0) ? Number(((ltpChg / prevClose) * 100).toFixed(1)) : null;
+    const curOi = Number.isFinite(Number(md.oi)) ? Number(md.oi) : 0;
+    const prevOi = Number.isFinite(Number(md.prev_oi)) && Number(md.prev_oi) > 0 ? Number(md.prev_oi) : null;
+
+    const trackKey = ikey || `${sym}_${strike}_${ot}`;
+    let oiTrack = OI_BASE_CACHE.get(trackKey);
+    if (!oiTrack || oiTrack.day !== dayKey) {
+      oiTrack = { day: dayKey, openOi: prevOi ?? curOi, prev5mOi: curOi, prev15mOi: curOi, last5mTs: Date.now(), last15mTs: Date.now() };
+      OI_BASE_CACHE.set(trackKey, oiTrack);
+    } else {
+      if (Date.now() - oiTrack.last5mTs >= 300000) { oiTrack.prev5mOi = curOi; oiTrack.last5mTs = Date.now(); }
+      if (Date.now() - oiTrack.last15mTs >= 900000) { oiTrack.prev15mOi = curOi; oiTrack.last15mTs = Date.now(); }
+    }
+    const oiChg = prevOi !== null ? (curOi - prevOi) : (curOi - oiTrack.openOi);
+    const oiBase = prevOi ?? oiTrack.openOi;
+    const oiChgPct = oiBase > 0 ? Number(((oiChg / oiBase) * 100).toFixed(1)) : null;
+
+    return {
+      tradingSymbol: `${sym}${shortExp}${strike}${ot}`, symbolToken: ikey, strike, optionType: ot,
+      ltp, ltpChg, ltpChgPct, prevClose,
+      bid: Number(md.bid_price) || null, bidSize: Number(md.bid_qty) || null,
+      ask: Number(md.ask_price) || null, askSize: Number(md.ask_qty) || null,
+      oi: curOi, oiChg, oiChgPct, oiChg5m: curOi - oiTrack.prev5mOi, oiChg15m: curOi - oiTrack.prev15mOi,
+      volume: Number(md.volume) || 0,
+      iv: Number.isFinite(Number(gr.iv)) && Number(gr.iv) > 0 ? Number(Number(gr.iv).toFixed(2)) : null,
+      delta: Number.isFinite(Number(gr.delta)) ? Number(Number(gr.delta).toFixed(4)) : null,
+      gamma: Number.isFinite(Number(gr.gamma)) ? Number(Number(gr.gamma).toFixed(6)) : null,
+      theta: Number.isFinite(Number(gr.theta)) ? Number(Number(gr.theta).toFixed(2)) : null,
+      vega: Number.isFinite(Number(gr.vega)) ? Number(Number(gr.vega).toFixed(2)) : null
+    };
+  };
+
+  const rows = rawRows
+    .filter((r) => Number(r.strike_price) >= minK && Number(r.strike_price) <= maxK)
+    .sort((a, b) => Number(a.strike_price) - Number(b.strike_price))
+    .map((r) => { const st = Number(r.strike_price); return { strike: st, ce: mapLeg(r.call_options, st, 'CE'), pe: mapLeg(r.put_options, st, 'PE') }; });
+
+  if (!rows.length) return { ok: false, status: 404, error: `No Upstox option strikes near Spot ${spot} for ${sym} (${isoExp}).` };
+  return { ok: true, status: 200, source: 'LIVE (Upstox Free API + Greeks)', symbol: sym, expiry: usedExpiryCode, isoExpiry: isoExp, spot, atmStrike, rows, timestamp: Date.now() };
+}
 
 /* ---------- Real Live NSE India Option Chain Fallback (Cookie Handshake + 8s Cache) ---------- */
 const NSE_MONTH_MAP = { JAN: 'Jan', FEB: 'Feb', MAR: 'Mar', APR: 'Apr', MAY: 'May', JUN: 'Jun', JUL: 'Jul', AUG: 'Aug', SEP: 'Sep', OCT: 'Oct', NOV: 'Nov', DEC: 'Dec' };
 
-function angelToNseExpiry(angelExp) {
-  if (!angelExp || angelExp.length < 9) return '';
-  const dd = angelExp.slice(0, 2);
-  const mmm = NSE_MONTH_MAP[angelExp.slice(2, 5).toUpperCase()] || angelExp.slice(2, 5);
-  const yyyy = angelExp.slice(5, 9);
+function codeToNseExpiry(expCode) {
+  if (!expCode || expCode.length < 9) return '';
+  const dd = expCode.slice(0, 2);
+  const mmm = NSE_MONTH_MAP[expCode.slice(2, 5).toUpperCase()] || expCode.slice(2, 5);
+  const yyyy = expCode.slice(5, 9);
   return `${dd}-${mmm}-${yyyy}`;
 }
 
-function nseToAngelExpiry(nseExp) {
+function nseToExpiryCode(nseExp) {
   const parts = String(nseExp || '').split('-');
   if (parts.length !== 3) return String(nseExp || '').toUpperCase();
   return `${parts[0].padStart(2, '0')}${parts[1].slice(0, 3).toUpperCase()}${parts[2]}`;
@@ -1205,10 +1185,10 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 
     const spot = Number(records.underlyingValue);
     const expiryDates = Array.isArray(records.expiryDates) ? records.expiryDates : [];
-    const reqNseExp = angelToNseExpiry(expiry);
+    const reqNseExp = codeToNseExpiry(expiry);
     const chosenNseExp = (reqNseExp && expiryDates.includes(reqNseExp)) ? reqNseExp : expiryDates[0];
-    const usedAngelExp = nseToAngelExpiry(chosenNseExp);
-    const shortExp = usedAngelExp.slice(0, 5) + usedAngelExp.slice(-2);
+    const usedExpCode = nseToExpiryCode(chosenNseExp);
+    const shortExp = usedExpCode.slice(0, 5) + usedExpCode.slice(-2);
 
     const atmStrike = Math.round(spot / strikeStep) * strikeStep;
     const half = Math.max(4, Math.min(12, Number(strikesEachSide) || 10));
@@ -1261,8 +1241,8 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
       status: 200,
       source: 'LIVE (NSE India Option Chain)',
       symbol: sym,
-      expiry: usedAngelExp,
-      availableExpiries: expiryDates.slice(0, 6).map(nseToAngelExpiry),
+      expiry: usedExpCode,
+      availableExpiries: expiryDates.slice(0, 6).map(nseToExpiryCode),
       spot,
       atmStrike,
       rows,
@@ -1289,18 +1269,18 @@ export default {
 
     // Health check
     if (u.pathname === '/api/health') {
-      const jwt = await getAngelJwt(env);
+      const upstoxTok = await getUpstoxToken(env);
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.2.1',
+        version: '3.3.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
         emailConfigured: Boolean(env?.RESEND_API_KEY),
         webPushConfigured: Boolean(env?.VAPID_PUBLIC_KEY && env?.VAPID_PRIVATE_KEY),
         brokerConfigured: Boolean(getSahiToken(env)),
-        angelConfigured: Boolean(env?.ANGEL_API_KEY && jwt),
+        upstoxConfigured: Boolean(upstoxTok),
         sahiConfigured: Boolean(getSahiToken(env)),
         sahiStaticIpGatewayConfigured: Boolean(env?.SAHI_EXECUTION_GATEWAY_URL),
         sahiStaticIpVerified: env?.SAHI_STATIC_IP_VERIFIED === 'true',
@@ -1310,7 +1290,7 @@ export default {
       }), { status: 200, headers: cors });
     }
 
-    // Ultra-Fast Scoped Batch Quotes (1-call Angel One if authenticated, else cached parallel Yahoo with 2.2s timeout)
+    // Ultra-Fast Scoped Batch Quotes (1-call Upstox V3 if configured, else cached parallel Yahoo with 2.2s timeout)
     if (u.pathname === '/api/quotes' && request.method === 'GET') {
       const tStart = Date.now();
       const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^BSESN')
@@ -1324,42 +1304,30 @@ export default {
         }
       }
 
-      // Fast Path 1: Single HTTP POST via Angel One SmartAPI if authenticated & all symbols mapped
+      // Fast Path 1: Single GET via Upstox Free API V3 Batch LTP if token is configured
       const quotes = {};
-      const missingSyms = [];
-      const jwt = await getAngelJwt(env);
-      if (env?.ANGEL_API_KEY && jwt) {
-        const exchTokens = {};
-        const tokToYahoo = new Map();
+      const upstoxTok = await getUpstoxToken(env);
+      if (upstoxTok) {
+        const keyToYahoo = new Map(), keysToFetch = [];
         for (const ySym of rawSyms) {
-          const m = YAHOO_TO_ANGEL[ySym];
-          if (m) {
-            if (!exchTokens[m.ex]) exchTokens[m.ex] = [];
-            exchTokens[m.ex].push(m.tok);
-            tokToYahoo.set(m.tok, ySym);
-          } else {
-            missingSyms.push(ySym);
-          }
+          const ikey = YAHOO_TO_UPSTOX[ySym];
+          if (ikey) { keysToFetch.push(ikey); keyToYahoo.set(ikey, ySym); }
         }
-        if (tokToYahoo.size > 0) {
+        if (keysToFetch.length > 0) {
           try {
-            const fetched = await fetchAngelBatchQuotes(env, exchTokens);
-            if (Array.isArray(fetched) && fetched.length) {
-              for (const q of fetched) {
-                const ySym = tokToYahoo.get(String(q.symbolToken));
+            const byKey = await fetchUpstoxBatchLtp(env, keysToFetch);
+            if (byKey) {
+              for (const [ikey, q] of Object.entries(byKey)) {
+                const ySym = keyToYahoo.get(ikey);
                 if (!ySym) continue;
-                const ltp = Number(q.ltp);
-                const prevClose = Number(q.close || ltp);
-                const change = Number((ltp - prevClose).toFixed(2));
-                const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
-                quotes[ySym] = { yahoo: ySym, ltp, prevClose, change, changePct, volume: Number(q.tradeVolume) || 0, marketTime: Date.now() };
+                quotes[ySym] = { yahoo: ySym, ltp: q.ltp, prevClose: q.prevClose, change: q.change, changePct: q.changePct, volume: q.volume, marketTime: q.marketTime };
               }
             }
           } catch (_) {}
         }
       }
 
-      // Fast Path 2: Parallel Yahoo fallback ONLY for symbols not already filled by Angel One
+      // Fast Path 2: Parallel Yahoo fallback ONLY for symbols not already filled by Upstox
       const toFetchYahoo = rawSyms.filter((s) => !quotes[s]);
       if (toFetchYahoo.length) {
         const settled = await Promise.allSettled(toFetchYahoo.map((s) => fetchYahooFastQuote(s, force)));
@@ -1367,7 +1335,7 @@ export default {
       }
 
       const srcLabel = (toFetchYahoo.length === 0 && Object.keys(quotes).length > 0)
-        ? 'WORKER (Angel One 1-Shot)'
+        ? 'WORKER (Upstox 1-Shot)'
         : 'WORKER (Fast Scoped)';
       const payload = {
         ok: true,
@@ -1424,104 +1392,81 @@ export default {
       return new Response(JSON.stringify({ ok: true, report }), { status: 200, headers: cors });
     }
 
-    // Angel One TOTP Login, Option Chain, Quotes, Status, Candles
-    if (u.pathname === '/api/angel/login' && request.method === 'POST') {
-      if (!env?.ANGEL_API_KEY) return new Response(JSON.stringify({ ok: false, error: 'ANGEL_API_KEY secret not configured.' }), { status: 503, headers: cors });
-      const { clientcode, password, totp } = await request.json().catch(() => ({}));
-      if (!clientcode || !password || !totp) return new Response(JSON.stringify({ ok: false, error: 'Provide clientcode, MPIN, and TOTP.' }), { status: 400, headers: cors });
+    // Upstox Free API (1-Year Analytics Token / Access Token): Save Token, Status, Quotes V3, Candles V3, Option Chain V2
+    if (u.pathname === '/api/upstox/token' && request.method === 'POST') {
+      const { token, clear } = await request.json().catch(() => ({}));
+      if (clear) {
+        runtimeUpstoxToken = null;
+        await kvSet(env, 'upstox_token_store', null);
+        return new Response(JSON.stringify({ ok: true, state: 'DISCONNECTED', message: 'Saved Upstox token cleared.' }), { status: 200, headers: cors });
+      }
+      const cleanTok = String(token || '').trim();
+      if (!cleanTok || cleanTok.length < 20) {
+        return new Response(JSON.stringify({ ok: false, error: 'Paste a valid Upstox Analytics Token or Access Token.' }), { status: 400, headers: cors });
+      }
       try {
-        const res = await fetch(`${ANGEL_BASE}/rest/auth/angelbroking/user/v1/loginByPassword`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json', 'Accept': 'application/json',
-            'X-UserType': 'USER', 'X-SourceID': 'WEB',
-            'X-ClientLocalIP': '127.0.0.1', 'X-ClientPublicIP': '127.0.0.1', 'X-MACAddress': '00:00:00:00:00:00',
-            'X-PrivateKey': env.ANGEL_API_KEY
-          },
-          body: JSON.stringify({ clientcode, password, totp })
-        });
-        const d = await res.json().catch(() => ({}));
-        if (!res.ok || !d.status || !d.data?.jwtToken) return new Response(JSON.stringify({ ok: false, error: d.message || `HTTP ${res.status}` }), { status: 401, headers: cors });
-        const ist = new Date(Date.now() + 19800000);
-        const midnightUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + 1, 0, 0, 0) - 19800000;
-        const sess = { jwtToken: d.data.jwtToken, feedToken: d.data.feedToken || '', clientcode, expiresAt: midnightUtc };
-        runtimeAngelSession = sess;
-        await kvSet(env, 'angel_session', sess);
-        return new Response(JSON.stringify({ ok: true, state: 'CONNECTED', message: 'Angel One authenticated until midnight IST.' }), { status: 200, headers: cors });
+        const testRes = await fetch(`${UPSTOX_BASE}/v3/market-quote/ltp?instrument_key=${encodeURIComponent('NSE_INDEX|Nifty 50')}`, { headers: upstoxHeaders(cleanTok) });
+        const td = await testRes.json().catch(() => ({}));
+        if (!testRes.ok || td.status !== 'success') {
+          return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: td?.errors?.[0]?.message || td?.message || `Upstox rejected token (HTTP ${testRes.status})` }), { status: 401, headers: cors });
+        }
+        const entry = { token: cleanTok, savedAt: Date.now(), expiresAt: Date.now() + 365 * 86400000 };
+        runtimeUpstoxToken = entry;
+        await kvSet(env, 'upstox_token_store', entry);
+        const firstVal = Object.values(td.data || {})[0];
+        return new Response(JSON.stringify({ ok: true, state: 'CONNECTED', niftyLtp: firstVal?.last_price ?? null, message: 'Upstox Free API token verified & saved in Worker D1.' }), { status: 200, headers: cors });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
       }
     }
 
-    if (u.pathname === '/api/angel/option-chain' && request.method === 'GET') {
-      const symbol = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
-      const expiry = (u.searchParams.get('expiry') || '').toUpperCase();
-      const spotHint = Number(u.searchParams.get('spot') || 0);
-      const strikeStep = Number(u.searchParams.get('step') || 50);
-      const strikesEachSide = Number(u.searchParams.get('strikes') || 8);
-      if (!expiry) return new Response(JSON.stringify({ ok: false, error: 'Missing expiry.' }), { status: 400, headers: cors });
-      const out = await buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep, strikesEachSide });
-      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/nse/option-chain' && request.method === 'GET') {
-      const symbol = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
-      const expiry = (u.searchParams.get('expiry') || '').toUpperCase();
-      const strikeStep = Number(u.searchParams.get('step') || 50);
-      const strikesEachSide = Number(u.searchParams.get('strikes') || 10);
-      const out = await buildNseOptionChain(symbol, { expiry, strikeStep, strikesEachSide });
-      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
-    }
-
-
-    if (u.pathname === '/api/angel/quotes' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({}));
-      const fetched = await fetchAngelBatchQuotes(env, body.exchangeTokens || {});
-      if (!fetched) return new Response(JSON.stringify({ ok: false, error: 'Angel One batch quote unavailable' }), { status: 503, headers: cors });
-      return new Response(JSON.stringify({ ok: true, source: 'LIVE (Angel One)', fetched, timestamp: Date.now() }), { status: 200, headers: cors });
-    }
-
-    if (u.pathname === '/api/angel/status') {
-      const jwt = await getAngelJwt(env);
-      if (!env?.ANGEL_API_KEY || !jwt) return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Angel One not authenticated.' }), { status: 200, headers: cors });
+    if (u.pathname === '/api/upstox/status') {
+      const token = await getUpstoxToken(env);
+      if (!token) return new Response(JSON.stringify({ ok: false, state: 'DISCONNECTED', error: 'Upstox token not configured.' }), { status: 200, headers: cors });
       try {
-        const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/user/v1/getProfile`, { headers: angelHeaders(env, jwt) });
+        const r = await fetch(`${UPSTOX_BASE}/v3/market-quote/ltp?instrument_key=${encodeURIComponent('NSE_INDEX|Nifty 50')}`, { headers: upstoxHeaders(token) });
         const d = await r.json().catch(() => ({}));
-        if (r.status === 401 || d.errorcode === 'AG8001' || d.errorcode === 'AG8002') {
-          return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d.message || 'Angel One JWT expired.' }), { status: 200, headers: cors });
-        }
-        return new Response(JSON.stringify({ ok: Boolean(r.ok && d.status), state: (r.ok && d.status) ? 'CONNECTED' : 'ERROR', clientName: d.data?.name || null, error: (r.ok && d.status) ? null : (d.message || `HTTP ${r.status}`) }), { status: 200, headers: cors });
+        if (r.status === 401 || r.status === 403) return new Response(JSON.stringify({ ok: false, state: 'AUTH_EXPIRED', error: d?.errors?.[0]?.message || 'Upstox token expired or invalid.' }), { status: 200, headers: cors });
+        const ok = Boolean(r.ok && d.status === 'success');
+        const firstVal = Object.values(d.data || {})[0];
+        return new Response(JSON.stringify({ ok, state: ok ? 'CONNECTED' : 'ERROR', niftyLtp: firstVal?.last_price ?? null, error: ok ? null : (d?.errors?.[0]?.message || `HTTP ${r.status}`) }), { status: 200, headers: cors });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, state: 'ERROR', error: err.message }), { status: 200, headers: cors });
       }
     }
 
-    if (u.pathname === '/api/angel/candles') {
-      const jwt = await getAngelJwt(env);
-      if (!env?.ANGEL_API_KEY || !jwt) return new Response(JSON.stringify({ ok: false, error: 'Angel One not authenticated.' }), { status: 503, headers: cors });
-      const exchange = u.searchParams.get('exchange') || 'NSE';
-      const symboltoken = u.searchParams.get('symboltoken') || '';
-      const interval = u.searchParams.get('interval') || 'FIVE_MINUTE';
-      if (!symboltoken) return new Response(JSON.stringify({ ok: false, error: 'Missing symboltoken.' }), { status: 400, headers: cors });
-      const defaultDays = interval === 'ONE_DAY' ? 500 : interval === 'ONE_HOUR' ? 180 : 25;
-      const reqDays = Math.max(3, Math.min(730, Number(u.searchParams.get('days')) || defaultDays));
-      const now = new Date(), from = new Date(now.getTime() - reqDays * 86400000);
-      const fmt = (d) => { const ist = new Date(d.getTime() + 19800000); return `${ist.toISOString().slice(0, 10)} ${ist.toISOString().slice(11, 16)}`; };
-      try {
-        const r = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
-          method: 'POST', headers: angelHeaders(env, jwt),
-          body: JSON.stringify({ exchange, symboltoken, interval, fromdate: fmt(from), todate: fmt(now) })
-        });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok || !d.status || !Array.isArray(d.data)) return new Response(JSON.stringify({ ok: false, error: d.message || `HTTP ${r.status}` }), { status: r.status || 502, headers: cors });
-        const bars = d.data.map((row, idx, arr) => {
-          const ts = Date.parse(row[0]);
-          return { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, confirmed: idx < arr.length - 1 };
-        });
-        return new Response(JSON.stringify({ ok: true, bars, ltp: bars[bars.length - 1]?.close ?? null }), { status: 200, headers: cors });
-      } catch (err) {
-        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
-      }
+    if (u.pathname === '/api/upstox/quotes' && request.method === 'GET') {
+      const tStart = Date.now();
+      const keys = (u.searchParams.get('keys') || 'NSE_INDEX|Nifty 50,BSE_INDEX|SENSEX').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 25);
+      const quotes = await fetchUpstoxBatchLtp(env, keys);
+      if (!quotes) return new Response(JSON.stringify({ ok: false, error: 'Upstox batch LTP unavailable or token not configured.' }), { status: 503, headers: cors });
+      return new Response(JSON.stringify({ ok: true, source: 'LIVE (Upstox Free API)', quotes, workerLatencyMs: Date.now() - tStart, timestamp: Date.now() }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/upstox/candles' && request.method === 'GET') {
+      const out = await fetchUpstoxCandlesV3(env, { instrumentKey: u.searchParams.get('instrument_key') || '', interval: u.searchParams.get('interval') || '5m', days: u.searchParams.get('days') ? Number(u.searchParams.get('days')) : null });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/upstox/option-chain' && request.method === 'GET') {
+      const out = await buildUpstoxOptionChain(env, {
+        symbol: (u.searchParams.get('symbol') || 'NIFTY').toUpperCase(),
+        expiry: (u.searchParams.get('expiry') || '').toUpperCase(),
+        expiryDateIso: u.searchParams.get('expiry_date') || '',
+        spotHint: Number(u.searchParams.get('spot') || 0),
+        strikeStep: Number(u.searchParams.get('step') || 50),
+        strikesEachSide: Number(u.searchParams.get('strikes') || 10)
+      });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/nse/option-chain' && request.method === 'GET') {
+      const out = await buildNseOptionChain((u.searchParams.get('symbol') || 'NIFTY').toUpperCase(), {
+        expiry: (u.searchParams.get('expiry') || '').toUpperCase(),
+        strikeStep: Number(u.searchParams.get('step') || 50),
+        strikesEachSide: Number(u.searchParams.get('strikes') || 10)
+      });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
 
     if (u.pathname === '/api/notify' && request.method === 'POST') {

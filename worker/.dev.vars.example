@@ -5,9 +5,10 @@ TELEGRAM_CHAT_ID=
 RESEND_API_KEY=
 EMAIL_FROM=alerts@yourdomain.com
 
-# Angel One SmartAPI (Market Data)
-ANGEL_API_KEY=
-ANGEL_JWT_TOKEN=
+# Upstox Free Market Data API (1-Year Read-Only Analytics Token — No Daily Login Needed!)
+UPSTOX_ANALYTICS_TOKEN=
+# Optional standard daily Upstox OAuth Access Token
+UPSTOX_ACCESS_TOKEN=
 
 # Sahi Trade API v1 (Execution)
 SAHI_ACCESS_TOKEN=

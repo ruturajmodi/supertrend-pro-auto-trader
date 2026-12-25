@@ -1,24 +1,24 @@
 // js/market-data.js — v2.2.0
 // Unified Instrument Master & Multi-Tier Live Market Data Adapters
-// Supports Angel One SmartAPI via Worker, Cloudflare Worker Batch /api/quotes,
+// Supports Upstox Free API (v2/v3 Analytics Token) via Worker, Cloudflare Worker Batch /api/quotes,
 // Worker Legacy Proxy, Zero-Config Public Proxy fallback (never fake prices), and CSV.
 
 export const INSTRUMENT_MASTER = [
-  { symbol: 'NIFTY', yahoo: '^NSEI', angelToken: '99926000', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', angelToken: '99926009', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', angelToken: '99926037', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'SENSEX', yahoo: '^BSESN', angelToken: '99919000', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'THU (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'MIDCPNIFTY', yahoo: 'NIFTY_MID_SELECT.NS', angelToken: '99926074', name: 'MIDCAP NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 120, strikeStep: 25, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'INDIAVIX', yahoo: '^INDIAVIX', angelToken: '99926017', name: 'India VIX', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 1, strikeStep: 1, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: [], status: 'ACTIVE' },
+  { symbol: 'NIFTY', yahoo: '^NSEI', upstoxKey: 'NSE_INDEX|Nifty 50', name: 'NIFTY 50', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 65, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'BANKNIFTY', yahoo: '^NSEBANK', upstoxKey: 'NSE_INDEX|Nifty Bank', name: 'BANK NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 30, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', upstoxKey: 'NSE_INDEX|Nifty Fin Service', name: 'FIN NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 60, strikeStep: 50, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'SENSEX', yahoo: '^BSESN', upstoxKey: 'BSE_INDEX|SENSEX', name: 'BSE SENSEX', category: 'INDEX', type: 'INDEX', exchange: 'BSE', lotSize: 20, strikeStep: 100, precision: 2, levelDecimals: 0, expiry: 'THU (Weekly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'MIDCPNIFTY', yahoo: 'NIFTY_MID_SELECT.NS', upstoxKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'MIDCAP NIFTY', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 120, strikeStep: 25, precision: 2, levelDecimals: 0, expiry: 'TUE (Monthly)', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'INDIAVIX', yahoo: '^INDIAVIX', upstoxKey: 'NSE_INDEX|India VIX', name: 'India VIX', category: 'INDEX', type: 'INDEX', exchange: 'NSE', lotSize: 1, strikeStep: 1, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: [], status: 'ACTIVE' },
 
-  { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', angelToken: '2885', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'HDFCBANK', yahoo: 'HDFCBANK.NS', angelToken: '1333', name: 'HDFC Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 650, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'ICICIBANK', yahoo: 'ICICIBANK.NS', angelToken: '4963', name: 'ICICI Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 700, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'INFY', yahoo: 'INFY.NS', angelToken: '1594', name: 'Infosys', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 400, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'TCS', yahoo: 'TCS.NS', angelToken: '11536', name: 'TCS', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 225, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'SBIN', yahoo: 'SBIN.NS', angelToken: '3045', name: 'State Bank of India', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 750, strikeStep: 10, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'AXISBANK', yahoo: 'AXISBANK.NS', angelToken: '5900', name: 'Axis Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 625, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
-  { symbol: 'LT', yahoo: 'LT.NS', angelToken: '11483', name: 'Larsen & Toubro', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 150, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'RELIANCE', yahoo: 'RELIANCE.NS', upstoxKey: 'NSE_EQ|INE002A01018', name: 'Reliance Industries', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 500, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'HDFCBANK', yahoo: 'HDFCBANK.NS', upstoxKey: 'NSE_EQ|INE040A01034', name: 'HDFC Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 650, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'ICICIBANK', yahoo: 'ICICIBANK.NS', upstoxKey: 'NSE_EQ|INE090A01021', name: 'ICICI Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 700, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'INFY', yahoo: 'INFY.NS', upstoxKey: 'NSE_EQ|INE009A01021', name: 'Infosys', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 400, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'TCS', yahoo: 'TCS.NS', upstoxKey: 'NSE_EQ|INE467B01029', name: 'TCS', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 225, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'SBIN', yahoo: 'SBIN.NS', upstoxKey: 'NSE_EQ|INE062A01020', name: 'State Bank of India', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 750, strikeStep: 10, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'AXISBANK', yahoo: 'AXISBANK.NS', upstoxKey: 'NSE_EQ|INE238A01034', name: 'Axis Bank', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 625, strikeStep: 20, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
+  { symbol: 'LT', yahoo: 'LT.NS', upstoxKey: 'NSE_EQ|INE018A01030', name: 'Larsen & Toubro', category: 'STOCK', type: 'EQ', exchange: 'NSE', lotSize: 1, foLotSize: 150, strikeStep: 50, precision: 2, levelDecimals: 2, expiry: 'N/A', strategies: ['SUPERTREND_PRO_V2', 'CLEAN_LEVELS_INTRADAY', 'CLEAN_LEVELS_SWING'], status: 'ACTIVE' },
 
   { symbol: 'NIFTY29DEC26FUT', underlying: 'NIFTY', name: 'NIFTY DEC FUT', category: 'INDEX_FUT', type: 'FUTIDX', exchange: 'NFO', expiry: '2026-12-29', lotSize: 65, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
   { symbol: 'BANKNIFTY29DEC26FUT', underlying: 'BANKNIFTY', name: 'BANKNIFTY DEC FUT', category: 'INDEX_FUT', type: 'FUTIDX', exchange: 'NFO', expiry: '2026-12-29', lotSize: 30, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' },
@@ -341,19 +341,22 @@ export async function fetchHistorical5mRange(workerUrl, yahooSymbol, days = 30) 
   return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '1mo');
 }
 
-export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MINUTE', apiSecret = '', days = null) {
-  const cleanUrl = workerUrl.replace(/\/+$/, '');
+export async function fetchUpstoxOHLC(workerUrl, instrument, interval = '5m', apiSecret = '', days = null) {
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl || !instrument?.upstoxKey) throw new Error('Upstox Worker URL or instrument key missing.');
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
   const daysQs = Number.isFinite(days) && days > 0 ? `&days=${Math.round(days)}` : '';
-  const url = `${cleanUrl}/api/angel/candles?exchange=${encodeURIComponent(instrument.exchange)}&symboltoken=${encodeURIComponent(instrument.angelToken || '')}&interval=${encodeURIComponent(interval)}${daysQs}`;
-  const res = await fetchWithTimeout(url, { headers }, 6000);
+  const url = `${cleanUrl}/api/upstox/candles?instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=${encodeURIComponent(interval)}${daysQs}&_t=${Date.now()}`;
+  const res = await fetchWithTimeout(url, { headers }, 7500);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || `Angel One proxy HTTP ${res.status}`);
+  if (!res.ok || !data.ok || !Array.isArray(data.bars) || !data.bars.length) {
+    throw new Error(data.error || `Upstox Candles HTTP ${res.status}`);
+  }
   return {
-    source: 'LIVE (Angel One)',
-    bars: data.bars || [],
-    ltp: data.ltp ?? data.bars?.[data.bars.length - 1]?.close ?? null,
+    source: 'LIVE (Upstox Free API)',
+    bars: data.bars,
+    ltp: data.ltp ?? data.bars[data.bars.length - 1]?.close ?? null,
     prevClose: data.prevClose ?? null,
     change: data.change ?? null,
     changePct: data.changePct ?? null,
@@ -364,55 +367,49 @@ export async function fetchAngelOHLC(workerUrl, instrument, interval = 'FIVE_MIN
 /**
  * Ultra-fast batch live quote fetcher for 0.5s / 1s broker-like live streaming.
  * Priority:
- * 1. Angel One SmartAPI batch quote via Worker (when connected & selected)
- * 2. Cloudflare Worker v2.2 `/api/quotes` single-call batch endpoint
+ * 1. Upstox Free API V3 Batch LTP Quote via Worker (1-shot real-time feed)
+ * 2. Cloudflare Worker `/api/quotes` fast scoped batch endpoint
  * 3. Cloudflare Worker legacy `/?symbol=...&fast=1` parallel fallback
  * 4. Public read-only CORS proxy fallback when Worker URL is not configured yet (never fake prices)
  */
 export async function fetchBatchQuotes(workerUrl, symbols = MARKET_OVERVIEW_SYMBOLS, options = {}) {
   const t0 = performance.now();
-  const insts = symbols.map((s) => getInstrumentBySymbol(s)).filter((i) => i && (i.yahoo || i.angelToken));
+  const insts = symbols.map((s) => getInstrumentBySymbol(s)).filter((i) => i && (i.yahoo || i.upstoxKey));
   if (!insts.length) return { ok: false, quotes: {}, source: 'NONE', latencyMs: 0 };
 
   const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
   const apiSecret = options.apiSecret || '';
 
-  // 1. Angel One SmartAPI Batch Quote (True real-time broker LTP)
-  if (cleanUrl && options.useAngel && options.angelConnected) {
+  // 1. Upstox Free API V3 1-Shot Batch LTP Quote
+  if (cleanUrl && options.useUpstox && options.upstoxConnected) {
     try {
-      const exchangeTokens = {};
-      const tokenToSym = new Map();
+      const keyToSym = new Map();
+      const keys = [];
       insts.forEach((i) => {
-        if (!i.angelToken) return;
-        const ex = i.exchange === 'BSE' ? 'BSE' : 'NSE';
-        if (!exchangeTokens[ex]) exchangeTokens[ex] = [];
-        exchangeTokens[ex].push(i.angelToken);
-        tokenToSym.set(String(i.angelToken), i.symbol);
+        if (!i.upstoxKey) return;
+        keys.push(i.upstoxKey);
+        keyToSym.set(i.upstoxKey, i.symbol);
       });
-      if (tokenToSym.size > 0) {
-        const headers = { 'Content-Type': 'application/json' };
+      if (keys.length > 0) {
+        const headers = {};
         if (apiSecret) headers['X-API-Key'] = apiSecret;
-        const res = await fetchWithTimeout(`${cleanUrl}/api/angel/quotes`, {
-          method: 'POST', headers, body: JSON.stringify({ exchangeTokens })
-        }, 3000);
+        const url = `${cleanUrl}/api/upstox/quotes?keys=${encodeURIComponent(keys.join(','))}&_t=${Date.now()}`;
+        const res = await fetchWithTimeout(url, { headers }, 3000);
         if (res.ok) {
           const data = await res.json();
-          if (data.ok && Array.isArray(data.fetched) && data.fetched.length) {
+          if (data.ok && data.quotes && Object.keys(data.quotes).length) {
             const quotes = {};
-            data.fetched.forEach((f) => {
-              const sym = tokenToSym.get(String(f.symbolToken));
-              if (!sym) return;
-              const ltp = Number(f.ltp);
-              const prevClose = Number(f.close || ltp);
-              const change = Number((ltp - prevClose).toFixed(2));
-              const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+            for (const [ikey, q] of Object.entries(data.quotes)) {
+              const sym = keyToSym.get(ikey);
+              if (!sym || !Number.isFinite(q?.ltp)) continue;
               quotes[sym] = {
-                ltp, prevClose, change, changePct,
-                volume: Number(f.tradeVolume) || 0,
-                updatedAt: Date.now(), source: 'LIVE (Angel One)'
+                ltp: q.ltp, prevClose: q.prevClose ?? q.ltp, change: q.change ?? 0, changePct: q.changePct ?? 0,
+                volume: Number(q.volume) || 0, updatedAt: Date.now(), source: 'LIVE (Upstox Free API)'
               };
-            });
-            return { ok: true, quotes, source: 'LIVE (Angel One)', latencyMs: Math.round(performance.now() - t0) };
+            }
+            if (Object.keys(quotes).length) {
+              return { ok: true, quotes, source: 'LIVE (Upstox Free API)', latencyMs: Math.round(performance.now() - t0), workerLatencyMs: data.workerLatencyMs ?? null, symbolCount: Object.keys(quotes).length };
+            }
           }
         }
       }

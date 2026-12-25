@@ -784,30 +784,179 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   };
 }
 
+// Lightweight Black-Scholes Greeks helper for exact Prediction vs. Actual Option Valuation
+const _SQRT_2PI = Math.sqrt(2 * Math.PI);
+function _bsNormPDF(x) { return Math.exp(-0.5 * x * x) / _SQRT_2PI; }
+function _bsNormCDF(x) {
+  const s = x < 0 ? -1 : 1;
+  const ax = Math.abs(x) / Math.sqrt(2);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return 0.5 * (1 + s * y);
+}
+
+function _bsOptionPriceAndGreeks(spot, strike, dteDays, ivPct, optType = 'CE', r = 0.068) {
+  const S = Math.max(1, Number(spot) || 1);
+  const K = Math.max(1, Number(strike) || 1);
+  const T = Math.max(0.0004, (Number(dteDays) || 0.25) / 365);
+  const sig = Math.max(0.05, Math.min(2.0, (Number(ivPct) || 14.5) / 100));
+  const isCall = optType === 'CE';
+  const sqT = Math.sqrt(T);
+  const d1 = (Math.log(S / K) + (r + 0.5 * sig * sig) * T) / (sig * sqT);
+  const d2 = d1 - sig * sqT;
+  const pdf = _bsNormPDF(d1);
+  const disc = Math.exp(-r * T);
+  const price = isCall
+    ? Math.max(0.5, S * _bsNormCDF(d1) - K * disc * _bsNormCDF(d2))
+    : Math.max(0.5, K * disc * _bsNormCDF(-d2) - S * _bsNormCDF(-d1));
+  const delta = isCall ? _bsNormCDF(d1) : (_bsNormCDF(d1) - 1);
+  const gamma = pdf / (S * sig * sqT);
+  const thetaAnnual = isCall
+    ? (-(S * pdf * sig) / (2 * sqT) - r * K * disc * _bsNormCDF(d2))
+    : (-(S * pdf * sig) / (2 * sqT) + r * K * disc * _bsNormCDF(-d2));
+  const thetaPerDay = thetaAnnual / 365;
+  const vega = (S * pdf * sqT) / 100;
+  return {
+    price: Number(price.toFixed(2)),
+    delta: Number(delta.toFixed(3)),
+    gamma: Number(gamma.toFixed(5)),
+    thetaPerDay: Number(thetaPerDay.toFixed(2)),
+    vega: Number(vega.toFixed(2))
+  };
+}
+
 /**
- * Evaluate EVERY confirmed signal's Prediction vs. Actual Market Outcome strictly AFTER signal bar `i`
- * (zero lookahead, conservative SL-first intra-bar tie-breaking, exact T1->Cost / T2->T1 / T3 trailing rules).
+ * Compute realistic DTE (in trading-calendar days) at a historical signal timestamp
+ * following SEBI 2026 expiry weekdays (NIFTY Tue weekly, SENSEX Thu weekly, others Monthly Last Tue).
+ */
+function _estimateDteAtTimestamp(tsMs, symbol = 'NIFTY') {
+  const sym = String(symbol || 'NIFTY').toUpperCase();
+  const ist = new Date(tsMs + 19800000);
+  const dow = ist.getUTCDay(); // 0 Sun..6 Sat
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const remToday = Math.max(0.05, Math.min(1, (930 - mins) / 375));
+  const targetDow = sym === 'SENSEX' ? 4 : 2;
+  const isWeekly = sym === 'NIFTY' || sym === 'SENSEX';
+
+  if (isWeekly) {
+    let diff = (targetDow - dow + 7) % 7;
+    if (diff === 0) return Number(Math.max(0.18, remToday * 0.75).toFixed(2));
+    return Number((diff - 1 + remToday).toFixed(2));
+  }
+  // Monthly-only NSE indices: days until last Tuesday of the current/next month
+  const y = ist.getUTCFullYear(), m = ist.getUTCMonth();
+  let lastD = new Date(Date.UTC(y, m + 1, 0));
+  while (lastD.getUTCDay() !== 2) lastD = new Date(lastD.getTime() - 86400000);
+  let days = Math.round((lastD.getTime() - Date.UTC(y, m, ist.getUTCDate())) / 86400000);
+  if (days < 0) days += 28;
+  return Number(Math.max(0.35, days + remToday).toFixed(2));
+}
+
+function _pickStrikeForDelta(spot, dteDays, ivPct, optType, targetAbsDelta, step = 50) {
+  const atm = Math.round(spot / step) * step;
+  let bestK = atm, bestDiff = Infinity;
+  for (let k = -8; k <= 8; k++) {
+    const strike = atm + k * step;
+    const bs = _bsOptionPriceAndGreeks(spot, strike, dteDays, ivPct, optType);
+    const diff = Math.abs(Math.abs(bs.delta) - targetAbsDelta);
+    if (diff < bestDiff) { bestDiff = diff; bestK = strike; }
+  }
+  return bestK;
+}
+
+/**
+ * Evaluate EVERY confirmed signal's Prediction vs. Actual Market Outcome with:
+ * - Explicit Time Period windowing (`ALL`, `TODAY`, `5D`, `15D`, `30D`) and exact date/bar metadata
+ * - Real Black-Scholes Greeks-Adjusted Option Valuation (Delta + Gamma + Theta Decay + IV shift + 2026 0.15% STT & brokerage)
+ * - 3 Execution Lenses: `SINGLE_OPT` (Option Buyer), `DEBIT_SPREAD`, and `CREDIT_SPREAD`
+ * - "Spot Won, Option Lost" (`THETA_TRAP`) detection & Setup/Session Effectiveness Verdict
  */
 export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], options = {}) {
   const eodSquareOff = options.eodSquareOff !== false;
   const eodMinutes = 15 * 60 + 15;
-  if (!Array.isArray(signals) || !signals.length || !Array.isArray(bars5m) || bars5m.length < 2) {
-    return {
-      rows: [],
-      summary: { total: 0, resolved: 0, active: 0, t1PlusHits: 0, t2PlusHits: 0, t3Hits: 0, slHits: 0, accuracyPct: 0, dirWinPct: 0, avgMfePts: 0, avgMaePts: 0, netActualPts: 0 }
-    };
-  }
+  const periodFilter = String(options.periodFilter || 'ALL').toUpperCase();
+  const executionLens = String(options.executionLens || 'SINGLE_OPT').toUpperCase(); // SINGLE_OPT | DEBIT_SPREAD | CREDIT_SPREAD
+  const symbol = String(options.symbol || signals[0]?.instrument || 'NIFTY').toUpperCase();
+  const lotSize = Math.max(1, Number(options.lotSize) || (symbol === 'SENSEX' ? 20 : symbol === 'BANKNIFTY' ? 30 : symbol === 'FINNIFTY' ? 60 : symbol === 'MIDCPNIFTY' ? 120 : 65));
+  const strikeStep = Math.max(1, Number(options.strikeStep) || (symbol === 'SENSEX' || symbol === 'BANKNIFTY' ? 100 : symbol === 'MIDCPNIFTY' ? 25 : 50));
+  const lots = Math.max(1, Number(options.lots) || 1);
+  const qty = lots * lotSize;
+  const baseIvPct = Math.max(7, Math.min(60, Number(options.ivPct) || 14.5));
+  const targetDelta = Math.max(0.25, Math.min(0.80, Number(options.targetDelta) || 0.55));
+  const brokeragePerOrder = Number(options.brokeragePerOrder ?? 20);
+  const sttRate = Number(options.sttAndTaxesPct ?? 0.0015);
+
+  const emptyOut = {
+    periodInfo: {
+      symbol, periodFilter, executionLens, lots, lotSize, qty, targetDelta, ivPct: baseIvPct,
+      fromTime: null, toTime: null, tradingDays: 0, barsCount: 0, totalLoadedBars: Array.isArray(bars5m) ? bars5m.length : 0
+    },
+    rows: [],
+    bySetup: [],
+    bySession: [],
+    verdict: { grade: '--', badgeCls: 'b-neutral', title: 'Awaiting Signals', detail: 'Fetch 5m candles to evaluate Spot & Greeks-adjusted Option effectiveness.' },
+    summary: {
+      total: 0, resolved: 0, active: 0, t1PlusHits: 0, t2PlusHits: 0, t3Hits: 0, slHits: 0,
+      accuracyPct: 0, dirWinPct: 0, avgMfePts: 0, avgMaePts: 0, netActualPts: 0,
+      optionWins: 0, optionLosses: 0, optionNetWinPct: 0, optionProfitFactor: 0,
+      totalOptionGrossINR: 0, totalOptionNetINR: 0, totalThetaBurnINR: 0, totalCostsINR: 0,
+      avgOptionRoiPct: 0, thetaTrapCount: 0
+    }
+  };
+
+  if (!Array.isArray(bars5m) || bars5m.length < 2) return emptyOut;
 
   const getIST = (ts) => {
     const d = new Date(ts + 19800000);
     return { day: d.toISOString().slice(0, 10), mins: d.getUTCHours() * 60 + d.getUTCMinutes() };
   };
 
+  // Determine exact unique trading days in loaded bars & filter time window
+  const allDays = Array.from(new Set(bars5m.map((b) => getIST(b.time).day))).sort();
+  let allowedDays = new Set(allDays);
+  if (periodFilter === 'TODAY' && allDays.length) {
+    allowedDays = new Set([allDays[allDays.length - 1]]);
+  } else if (periodFilter === '5D') {
+    allowedDays = new Set(allDays.slice(-5));
+  } else if (periodFilter === '15D') {
+    allowedDays = new Set(allDays.slice(-15));
+  } else if (periodFilter === '30D') {
+    allowedDays = new Set(allDays.slice(-30));
+  }
+
+  const windowBars = bars5m.filter((b) => allowedDays.has(getIST(b.time).day));
+  const periodInfo = {
+    symbol, periodFilter, executionLens, lots, lotSize, qty, targetDelta, ivPct: baseIvPct,
+    fromTime: windowBars[0]?.time ?? bars5m[0].time,
+    toTime: windowBars[windowBars.length - 1]?.time ?? bars5m[bars5m.length - 1].time,
+    tradingDays: allowedDays.size,
+    barsCount: windowBars.length,
+    totalLoadedBars: bars5m.length
+  };
+
+  if (!Array.isArray(signals) || !signals.length) {
+    return { ...emptyOut, periodInfo };
+  }
+
   const rows = [];
   let resolved = 0, active = 0, t1Plus = 0, t2Plus = 0, t3Hits = 0, slHits = 0, dirCorrect = 0;
   let sumMfe = 0, sumMae = 0, sumNetPts = 0;
+  let optionWins = 0, optionLosses = 0, optWinSum = 0, optLossSum = 0;
+  let totalOptionGrossINR = 0, totalOptionNetINR = 0, totalThetaBurnINR = 0, totalCostsINR = 0, sumOptRoi = 0, thetaTrapCount = 0;
+
+  const setupMap = new Map();
+  const sessMap = new Map([
+    ['Opening (09:30–11:15)', { key: 'Opening (09:30–11:15)', count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 }],
+    ['Midday (11:15–13:30)',  { key: 'Midday (11:15–13:30)',  count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 }],
+    ['Closing (13:30–15:15)', { key: 'Closing (13:30–15:15)', count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 }]
+  ]);
+
+  const widthPts = (symbol === 'SENSEX' || symbol === 'BANKNIFTY') ? (strikeStep * 4) : (strikeStep * 3);
 
   for (const sig of signals) {
+    const sigDay = getIST(sig.timestamp).day;
+    if (!allowedDays.has(sigDay)) continue;
+
     const i = Number.isInteger(sig.barIndex) ? sig.barIndex : bars5m.findIndex((b) => b.time === sig.timestamp);
     if (i < 0 || i >= bars5m.length) continue;
 
@@ -821,13 +970,13 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     let exitPrice = bars5m[bars5m.length - 1].close;
     let exitBarIdx = bars5m.length - 1;
     let timeToT1Min = null;
-    const entryDay = getIST(bars5m[i].time).day;
+    const entryIST = getIST(bars5m[i].time);
 
     for (let j = i + 1; j < bars5m.length; j++) {
       const b = bars5m[j];
       const { day, mins } = getIST(b.time);
 
-      if (eodSquareOff && day !== entryDay) {
+      if (eodSquareOff && day !== entryIST.day) {
         outcome = 'EOD';
         exitPrice = bars5m[j - 1].close;
         exitBarIdx = j - 1;
@@ -839,7 +988,6 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
       if (favMove > mfe) mfe = favMove;
       if (advMove > mae) mae = advMove;
 
-      // Conservative tie-breaker: check SL first
       if (isLong ? b.low <= curSL : b.high >= curSL) {
         outcome = hitT2 ? 'HIT T2 (TRAIL T1)' : hitT1 ? 'HIT T1 (TRAIL BE)' : 'SL HIT';
         exitPrice = curSL;
@@ -879,6 +1027,114 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     const highestTarget = hitT3 ? 'T3' : hitT2 ? 'T2' : hitT1 ? 'T1' : 'NONE';
     const isResolved = outcome !== 'ACTIVE';
     const predictedCorrect = hitT1 || actualPts > 0 || mfePts >= riskPts * 0.6;
+    const durationMin = Math.max(5, Math.round(((bars5m[exitBarIdx]?.time || sig.timestamp) - sig.timestamp) / 60000));
+
+    // ---- REAL BLACK-SCHOLES GREEKS OPTION REPRICING (Entry -> Actual Exit) ----
+    const dteEntry = _estimateDteAtTimestamp(sig.timestamp, symbol);
+    // Elapsed trading-day fraction (375 market mins = 1 full day of Theta decay)
+    const elapsedDayFrac = Math.min(dteEntry * 0.85, durationMin / 375);
+    const dteExit = Math.max(0.04, dteEntry - elapsedDayFrac);
+    // Realistic intraday IV behavior: slight IV expansion on fast breakdown/panic, slight IV crush on slow drift
+    const ivExit = Math.max(7, baseIvPct + (actualPts < 0 && !isLong ? 0.35 : -0.25 * Math.min(1, durationMin / 180)));
+
+    let optContract = '', optEntryPx = 0, optExitPx = 0, optDelta = 0, optGamma = 0, optThetaDay = 0;
+    let optGrossPts = 0, optThetaBurnPts = 0, optCostsINR = 0, optCapitalINR = 0, optNetINR = 0, optGrossINR = 0, optRoiPct = 0;
+
+    if (executionLens === 'CREDIT_SPREAD') {
+      const ot = isLong ? 'PE' : 'CE';
+      const shortK = _pickStrikeForDelta(entry, dteEntry, baseIvPct, ot, 0.40, strikeStep);
+      const hedgeK = isLong ? (shortK - widthPts) : (shortK + widthPts);
+      const sIn = _bsOptionPriceAndGreeks(entry, shortK, dteEntry, baseIvPct, ot);
+      const hIn = _bsOptionPriceAndGreeks(entry, hedgeK, dteEntry, baseIvPct, ot);
+      const sOut = _bsOptionPriceAndGreeks(exitPrice, shortK, dteExit, ivExit, ot);
+      const hOut = _bsOptionPriceAndGreeks(exitPrice, hedgeK, dteExit, ivExit, ot);
+      const sNoDecay = _bsOptionPriceAndGreeks(exitPrice, shortK, dteEntry, baseIvPct, ot);
+      const hNoDecay = _bsOptionPriceAndGreeks(exitPrice, hedgeK, dteEntry, baseIvPct, ot);
+
+      const creditIn = Math.max(2, Number((sIn.price - hIn.price).toFixed(2)));
+      const debitOut = Math.max(0.5, Number((sOut.price - hOut.price).toFixed(2)));
+      const rawSpreadPts = Number((creditIn - debitOut).toFixed(2));
+      // Honor Credit Spread Virtual Bracket caps (book at 60% Max Profit, stop at 1.5x Credit)
+      const cappedPts = Math.max(-(creditIn * 1.5), Math.min(creditIn * 0.60, rawSpreadPts));
+      const noDecayPts = creditIn - (sNoDecay.price - hNoDecay.price);
+
+      optContract = `${isLong ? 'Bull Put' : 'Bear Call'} ${shortK}/${hedgeK}${ot}`;
+      optEntryPx = creditIn;
+      optExitPx = Number(Math.max(0.5, creditIn - cappedPts).toFixed(2));
+      optDelta = Number((-(sIn.delta) + hIn.delta).toFixed(2));
+      optGamma = Number((-(sIn.gamma) + hIn.gamma).toFixed(5));
+      optThetaDay = Number((-(sIn.thetaPerDay) + hIn.thetaPerDay).toFixed(2)); // Positive! Theta pays credit spread
+      optThetaBurnPts = Number((rawSpreadPts - noDecayPts).toFixed(2)); // Positive = Theta gain!
+      const slipPts = 0.75;
+      optGrossPts = Number((cappedPts - slipPts).toFixed(2));
+      optGrossINR = Number((optGrossPts * qty).toFixed(2));
+      const sellTurn = (sIn.price + hOut.price) * qty;
+      optCostsINR = Number(((brokeragePerOrder * 4) + (sellTurn * sttRate) + ((sIn.price + hIn.price + sOut.price + hOut.price) * qty * 0.00053) + (brokeragePerOrder * 4 * 0.18)).toFixed(2));
+      optNetINR = Number((optGrossINR - optCostsINR).toFixed(2));
+      optCapitalINR = Math.max(15000, (widthPts - creditIn) * qty * 1.35);
+      optRoiPct = Number(((optNetINR / optCapitalINR) * 100).toFixed(1));
+    } else if (executionLens === 'DEBIT_SPREAD') {
+      const ot = isLong ? 'CE' : 'PE';
+      const longK = _pickStrikeForDelta(entry, dteEntry, baseIvPct, ot, targetDelta, strikeStep);
+      const shortK = isLong ? (longK + widthPts) : (longK - widthPts);
+      const lIn = _bsOptionPriceAndGreeks(entry, longK, dteEntry, baseIvPct, ot);
+      const sIn = _bsOptionPriceAndGreeks(entry, shortK, dteEntry, baseIvPct, ot);
+      const lOut = _bsOptionPriceAndGreeks(exitPrice, longK, dteExit, ivExit, ot);
+      const sOut = _bsOptionPriceAndGreeks(exitPrice, shortK, dteExit, ivExit, ot);
+      const lNoDecay = _bsOptionPriceAndGreeks(exitPrice, longK, dteEntry, baseIvPct, ot);
+      const sNoDecay = _bsOptionPriceAndGreeks(exitPrice, shortK, dteEntry, baseIvPct, ot);
+
+      const debitIn = Math.max(2, Number((lIn.price - sIn.price).toFixed(2)));
+      const debitOut = Math.max(0.5, Number((lOut.price - sOut.price).toFixed(2)));
+      const rawPts = Number((debitOut - debitIn).toFixed(2));
+      const noDecayPts = (lNoDecay.price - sNoDecay.price) - debitIn;
+
+      optContract = `${isLong ? 'Bull Call' : 'Bear Put'} ${longK}/${shortK}${ot}`;
+      optEntryPx = debitIn;
+      optExitPx = debitOut;
+      optDelta = Number((lIn.delta - sIn.delta).toFixed(2));
+      optGamma = Number((lIn.gamma - sIn.gamma).toFixed(5));
+      optThetaDay = Number((lIn.thetaPerDay - sIn.thetaPerDay).toFixed(2));
+      optThetaBurnPts = Number((rawPts - noDecayPts).toFixed(2));
+      const slipPts = 0.70;
+      optGrossPts = Number((rawPts - slipPts).toFixed(2));
+      optGrossINR = Number((optGrossPts * qty).toFixed(2));
+      const sellTurn = (sIn.price + lOut.price) * qty;
+      optCostsINR = Number(((brokeragePerOrder * 4) + (sellTurn * sttRate) + ((lIn.price + sIn.price + lOut.price + sOut.price) * qty * 0.00053) + (brokeragePerOrder * 4 * 0.18)).toFixed(2));
+      optNetINR = Number((optGrossINR - optCostsINR).toFixed(2));
+      optCapitalINR = Math.max(8000, debitIn * qty * 1.25);
+      optRoiPct = Number(((optNetINR / optCapitalINR) * 100).toFixed(1));
+    } else {
+      // SINGLE_OPT (Option Buyer @ targetDelta)
+      const ot = isLong ? 'CE' : 'PE';
+      const strikeK = _pickStrikeForDelta(entry, dteEntry, baseIvPct, ot, targetDelta, strikeStep);
+      const bIn = _bsOptionPriceAndGreeks(entry, strikeK, dteEntry, baseIvPct, ot);
+      const bOut = _bsOptionPriceAndGreeks(exitPrice, strikeK, dteExit, ivExit, ot);
+      const bNoDecay = _bsOptionPriceAndGreeks(exitPrice, strikeK, dteEntry, baseIvPct, ot);
+
+      const slipPts = Math.max(0.45, Number((bIn.price * 0.004).toFixed(2)));
+      const rawPts = Number((bOut.price - bIn.price).toFixed(2));
+      const noDecayPts = bNoDecay.price - bIn.price;
+
+      optContract = `${strikeK} ${ot}`;
+      optEntryPx = bIn.price;
+      optExitPx = bOut.price;
+      optDelta = Number(bIn.delta.toFixed(2));
+      optGamma = Number(bIn.gamma.toFixed(5));
+      optThetaDay = bIn.thetaPerDay;
+      optThetaBurnPts = Number((rawPts - noDecayPts).toFixed(2)); // Negative = Theta + IV decay cost
+      optGrossPts = Number((rawPts - slipPts).toFixed(2));
+      optGrossINR = Number((optGrossPts * qty).toFixed(2));
+      const sellTurn = bOut.price * qty;
+      optCostsINR = Number(((brokeragePerOrder * 2) + (sellTurn * sttRate) + ((bIn.price + bOut.price) * qty * 0.00053) + (brokeragePerOrder * 2 * 0.18)).toFixed(2));
+      optNetINR = Number((optGrossINR - optCostsINR).toFixed(2));
+      optCapitalINR = Math.max(2000, bIn.price * qty);
+      optRoiPct = Number(((optNetINR / optCapitalINR) * 100).toFixed(1));
+    }
+
+    const thetaBurnINR = Number((optThetaBurnPts * qty).toFixed(2));
+    const isThetaTrap = (actualPts > 0 || hitT1) && optNetINR < 0;
+    if (isThetaTrap) thetaTrapCount++;
 
     if (isResolved) resolved++; else active++;
     if (hitT1) t1Plus++;
@@ -889,6 +1145,24 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
     sumMfe += mfePts;
     sumMae += maePts;
     sumNetPts += actualPts;
+
+    totalOptionGrossINR += optGrossINR;
+    totalOptionNetINR += optNetINR;
+    totalThetaBurnINR += thetaBurnINR;
+    totalCostsINR += optCostsINR;
+    sumOptRoi += optRoiPct;
+    if (optNetINR > 0) { optionWins++; optWinSum += optNetINR; }
+    else if (optNetINR < 0) { optionLosses++; optLossSum += Math.abs(optNetINR); }
+
+    // Aggregate by Setup & Session Hour
+    const sKey = sig.setup || 'OTHER';
+    if (!setupMap.has(sKey)) setupMap.set(sKey, { key: sKey, count: 0, t1Hits: 0, optWins: 0, optNetINR: 0, spotPts: 0 });
+    const sAgg = setupMap.get(sKey);
+    sAgg.count++; if (hitT1) sAgg.t1Hits++; if (optNetINR > 0) sAgg.optWins++; sAgg.optNetINR += optNetINR; sAgg.spotPts += actualPts;
+
+    const sessKey = entryIST.mins < (11 * 60 + 15) ? 'Opening (09:30–11:15)' : entryIST.mins < (13 * 60 + 30) ? 'Midday (11:15–13:30)' : 'Closing (13:30–15:15)';
+    const hAgg = sessMap.get(sessKey);
+    if (hAgg) { hAgg.count++; if (hitT1) hAgg.t1Hits++; if (optNetINR > 0) hAgg.optWins++; hAgg.optNetINR += optNetINR; hAgg.spotPts += actualPts; }
 
     let badgeCls = 'b-neutral';
     if (outcome.startsWith('HIT T3') || outcome.startsWith('HIT T2')) badgeCls = 'b-bull';
@@ -920,28 +1194,88 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
       mfePts,
       maePts,
       barsHeld: Math.max(0, exitBarIdx - i),
-      durationMin: Math.max(0, Math.round(((bars5m[exitBarIdx]?.time || sig.timestamp) - sig.timestamp) / 60000)),
+      durationMin,
       timeToT1Min,
-      predictedCorrect
+      predictedCorrect,
+      // Real Greeks-Adjusted Option Reality Fields
+      optContract,
+      dteEntry,
+      optEntryPx,
+      optExitPx,
+      optDelta,
+      optGamma,
+      optThetaDay,
+      optThetaBurnPts,
+      thetaBurnINR,
+      optGrossPts,
+      optGrossINR,
+      optCostsINR,
+      optNetINR,
+      optRoiPct,
+      isThetaTrap
     });
   }
 
   const total = rows.length;
+  const accuracyPct = total ? Number(((t1Plus / total) * 100).toFixed(1)) : 0;
+  const optionNetWinPct = total ? Number(((optionWins / total) * 100).toFixed(1)) : 0;
+  const optionProfitFactor = optLossSum > 0 ? Number((optWinSum / optLossSum).toFixed(2)) : (optWinSum > 0 ? 99.9 : 0);
+
+  // Strategy Effectiveness Grade & Plain-English Verdict
+  let grade = 'C', verdictBadge = 'b-warn', verdictTitle = 'Marginal After Greeks & Costs', verdictDetail = '';
+  if (total === 0) {
+    grade = '--'; verdictBadge = 'b-neutral'; verdictTitle = 'No Signals in Selected Period';
+    verdictDetail = `0 confirmed signals found in ${periodInfo.tradingDays} trading day(s). Try expanding Time Period to 15D / 30D.`;
+  } else if (totalOptionNetINR > 0 && optionProfitFactor >= 1.6 && optionNetWinPct >= 50) {
+    grade = optionProfitFactor >= 2.2 ? 'A+' : 'A';
+    verdictBadge = 'b-bull';
+    verdictTitle = `Strong Real Option Edge (${executionLens.replace('_', ' ')})`;
+    verdictDetail = `Effective after Delta, Gamma, Theta decay & 0.15% STT: ${optionNetWinPct}% net option wins (PF ${optionProfitFactor}) · Net ₹${Math.round(totalOptionNetINR).toLocaleString('en-IN')}.`;
+  } else if (totalOptionNetINR > 0 && optionProfitFactor >= 1.15) {
+    grade = 'B';
+    verdictBadge = 'b-accent';
+    verdictTitle = `Profitable After Greeks (${executionLens.replace('_', ' ')})`;
+    verdictDetail = `Positive net option expectancy (PF ${optionProfitFactor}). ${thetaTrapCount > 0 ? `${thetaTrapCount} signal(s) suffered Theta Drag — consider Credit/Debit Spreads or higher Delta.` : 'Clean Greeks capture.'}`;
+  } else if (sumNetPts > 0 && totalOptionNetINR <= 0) {
+    grade = 'C';
+    verdictBadge = 'b-warn';
+    verdictTitle = 'Spot Strategy Works, But Theta / Costs Erode Option Buyers';
+    verdictDetail = `Spot gained +${sumNetPts.toFixed(1)} pts (${accuracyPct}% T1+ hit), yet ${thetaTrapCount} Theta Trap(s) + ₹${Math.round(totalCostsINR)} costs turned option net to ₹${Math.round(totalOptionNetINR).toLocaleString('en-IN')}. Switch lens to Credit Spread or Debit Spread to compare!`;
+  } else {
+    grade = 'D';
+    verdictBadge = 'b-bear';
+    verdictTitle = 'Negative Option Expectancy in Selected Window';
+    verdictDetail = `Weak performance over ${periodInfo.tradingDays} trading day(s) (Option Net ₹${Math.round(totalOptionNetINR).toLocaleString('en-IN')}, PF ${optionProfitFactor}). Test a tighter SL model in SL Backtester or switch to Credit Spreads.`;
+  }
+
+  const fmtAgg = (list) => list.map((x) => ({
+    ...x,
+    t1Pct: x.count ? Number(((x.t1Hits / x.count) * 100).toFixed(1)) : 0,
+    optWinPct: x.count ? Number(((x.optWins / x.count) * 100).toFixed(1)) : 0,
+    optNetINR: Number(x.optNetINR.toFixed(2)),
+    spotPts: Number(x.spotPts.toFixed(1))
+  }));
+
   return {
-    rows: rows.reverse(), // Most recent signals first
+    periodInfo,
+    rows: rows.reverse(),
+    bySetup: fmtAgg(Array.from(setupMap.values())).sort((a, b) => b.optNetINR - a.optNetINR),
+    bySession: fmtAgg(Array.from(sessMap.values())),
+    verdict: { grade, badgeCls: verdictBadge, title: verdictTitle, detail: verdictDetail },
     summary: {
-      total,
-      resolved,
-      active,
-      t1PlusHits: t1Plus,
-      t2PlusHits: t2Plus,
-      t3Hits,
-      slHits,
-      accuracyPct: total ? Number(((t1Plus / total) * 100).toFixed(1)) : 0,
+      total, resolved, active, t1PlusHits: t1Plus, t2PlusHits: t2Plus, t3Hits, slHits,
+      accuracyPct,
       dirWinPct: total ? Number(((dirCorrect / total) * 100).toFixed(1)) : 0,
       avgMfePts: total ? Number((sumMfe / total).toFixed(1)) : 0,
       avgMaePts: total ? Number((sumMae / total).toFixed(1)) : 0,
-      netActualPts: Number(sumNetPts.toFixed(1))
+      netActualPts: Number(sumNetPts.toFixed(1)),
+      optionWins, optionLosses, optionNetWinPct, optionProfitFactor,
+      totalOptionGrossINR: Number(totalOptionGrossINR.toFixed(2)),
+      totalOptionNetINR: Number(totalOptionNetINR.toFixed(2)),
+      totalThetaBurnINR: Number(totalThetaBurnINR.toFixed(2)),
+      totalCostsINR: Number(totalCostsINR.toFixed(2)),
+      avgOptionRoiPct: total ? Number((sumOptRoi / total).toFixed(1)) : 0,
+      thetaTrapCount
     }
   };
 }

@@ -43,9 +43,9 @@ wrangler secret put TELEGRAM_CHAT_ID
 wrangler secret put RESEND_API_KEY
 wrangler secret put EMAIL_FROM
 
-# Angel One SmartAPI (Market Data)
-wrangler secret put ANGEL_API_KEY
-wrangler secret put ANGEL_JWT_TOKEN
+# Upstox Free API (v2/v3) (Market Data)
+wrangler secret put UPSTOX_ANALYTICS_TOKEN
+wrangler secret put UPSTOX_ACCESS_TOKEN
 
 # Sahi Trade API v1 (Read-Only + Execution)
 wrangler secret put SAHI_ACCESS_TOKEN

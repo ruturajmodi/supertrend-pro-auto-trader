@@ -11,7 +11,7 @@ Desktop-first, Android-responsive institutional trading workstation PWA built on
 
 ## Redesigned Workstation Architecture (v2.0.0)
 - **10 Dedicated Views**: Dashboard, Market Scanner, Live Signals, Open Trades, Trade History, Analytics, Strategy Centre, Demo Trading (100% isolated), Paper Trading, and 13-Section Settings.
-- **Institutional Light-First UI**: Collapsible desktop sidebar, real-time IST market status bar, verified 6-state Angel One / Sahi / Worker indicators, HTML5 Canvas candlestick chart with overlays/crosshair/zoom/pan/fullscreen, and Android bottom navigation.
-- **Broker Compliance**: Angel One SmartAPI market-data proxy + Sahi Trade API v1 read-only endpoints directly on Worker and order mutations strictly gated behind a Static-IP VPS execution proxy (`worker/sahi-static-ip-gateway/server.mjs`).
+- **Institutional Light-First UI**: Collapsible desktop sidebar, real-time IST market status bar, verified 6-state Upstox / Sahi / Worker indicators, HTML5 Canvas candlestick chart with overlays/crosshair/zoom/pan/fullscreen, and Android bottom navigation.
+- **Broker Compliance**: Upstox Free API (v2/v3) market-data proxy + Sahi Trade API v1 read-only endpoints directly on Worker and order mutations strictly gated behind a Static-IP VPS execution proxy (`worker/sahi-static-ip-gateway/server.mjs`).
 
 See `DEPLOYMENT.md` for local testing, GitHub Desktop publishing, Cloudflare Worker deployment, and Sahi Static IP setup.

@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.2</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.3</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.2.1" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.2.1" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.3.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.3.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.2.1) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.3.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.2.1</div>
+        <div class="splash-sub">AUTO TRADER · v3.3.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -65,8 +65,8 @@
     </div>
 
     <div class="topbar-center">
-      <button id="pill-angel" class="status-pill st-disconnected" title="Angel One SmartAPI Market Data Status">
-        <span class="status-dot"></span><span>Angel One: Disconnected</span>
+      <button id="pill-upstox" class="status-pill st-disconnected" title="Upstox Free API Market Data Status">
+        <span class="status-dot"></span><span>Upstox: Disconnected</span>
       </button>
       <button id="pill-sahi" class="status-pill st-disconnected" title="Sahi Trade API Execution Status">
         <span class="status-dot"></span><span>Sahi: Disconnected</span>
@@ -112,7 +112,7 @@
       <div class="mob-row">
         <div class="mob-pills-scroll">
           <button id="mob-pill-worker" class="status-pill st-disconnected"><span class="status-dot"></span><span>Worker</span></button>
-          <button id="mob-pill-angel" class="status-pill st-disconnected"><span class="status-dot"></span><span>Angel</span></button>
+          <button id="mob-pill-upstox" class="status-pill st-disconnected"><span class="status-dot"></span><span>Upstox</span></button>
           <button id="mob-pill-sahi" class="status-pill st-disconnected"><span class="status-dot"></span><span>Sahi</span></button>
         </div>
         <button id="mob-btn-fetch" class="btn btn-sm">Sync Live</button>
@@ -183,7 +183,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.2.1</span>
+          <span class="num">v3.3.0</span>
         </div>
       </div>
     </aside>
@@ -477,7 +477,7 @@
                   <span class="pill-slider"></span>
                 </label>
               </div>
-              <button id="btn-oc-refresh" class="icon-btn" title="Refresh Angel One Option Chain">
+              <button id="btn-oc-refresh" class="icon-btn" title="Refresh Upstox Option Chain">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
               <button id="btn-oc-customise" class="icon-btn" title="Customise Option Chain Columns &amp; View">
@@ -614,27 +614,72 @@
             <div id="signals-cards-wrap" class="cards-grid hidden"></div>
           </div>
 
-          <!-- Subtab 1B: Signal Prediction vs. Actual Outcome Scorecard -->
+          <!-- Subtab 1B: Signal Prediction vs. Actual Outcome & Greeks Effectiveness Scorecard -->
           <div id="sig-pane-scorecard" class="signals-scroll-area hidden" style="padding:10px;">
-            <div id="sig-scorecard-kpis" class="scorecard-kpi-grid"></div>
+            <!-- Explicit Time Period & Controls Bar -->
+            <div class="sc-period-bar">
+              <div>
+                <div style="font-size:11px;font-weight:800;color:var(--text-muted);text-transform:uppercase;">Evaluated Time Period &amp; Data Scope</div>
+                <div id="sc-period-banner" class="num" style="font-size:12.5px;font-weight:800;margin-top:2px;">Awaiting 5m historical data…</div>
+              </div>
+              <div class="sc-controls-row">
+                <select id="sc-period-filter" class="sel sel-sm" title="Select evaluation time window">
+                  <option value="ALL" selected>Period: All Loaded</option>
+                  <option value="TODAY">Period: Today / Last Day</option>
+                  <option value="5D">Period: Last 5 Trading Days</option>
+                  <option value="15D">Period: Last 15 Trading Days</option>
+                  <option value="30D">Period: Last 30 Trading Days</option>
+                </select>
+                <select id="sc-exec-lens" class="sel sel-sm" title="Choose Option Strategy Lens (Greeks Adjusted)">
+                  <option value="SINGLE_OPT" selected>Lens: Single Option Buyer</option>
+                  <option value="DEBIT_SPREAD">Lens: Debit Spread (Hedged)</option>
+                  <option value="CREDIT_SPREAD">Lens: Credit Spread (+Theta)</option>
+                </select>
+                <select id="sc-target-delta" class="sel sel-sm" title="Target Option Delta for Buyer/Debit Lens">
+                  <option value="0.45">0.45Δ (OTM)</option>
+                  <option value="0.50">0.50Δ (ATM)</option>
+                  <option value="0.55" selected>0.55Δ (ITM)</option>
+                  <option value="0.65">0.65Δ (Deep ITM)</option>
+                </select>
+                <input id="sc-iv-input" type="number" min="7" max="60" step="0.5" value="14.5" class="inp inp-sm num" style="width:68px;" title="Assumed ATM IV % (Auto-uses India VIX if live)" />
+                <select id="sc-lots-input" class="sel sel-sm" title="Number of Lots">
+                  <option value="1" selected>1 Lot</option>
+                  <option value="2">2 Lots</option>
+                  <option value="3">3 Lots</option>
+                  <option value="5">5 Lots</option>
+                </select>
+                <button id="btn-sc-load-30d" class="btn btn-sm btn-ghost" title="Fetch full 30-day 5m history for deeper effectiveness audit">Load 30D</button>
+              </div>
+            </div>
+
+            <!-- Strategy Effectiveness Grade & Greeks Verdict -->
+            <div id="sc-verdict-banner" class="sc-verdict-banner"></div>
+
+            <!-- 8-Card Dual Spot vs. Greeks Option KPI Grid -->
+            <div id="sig-scorecard-kpis" class="sc-kpi-grid-8"></div>
+
+            <!-- Setup Type & Session Hour Effectiveness Breakdown -->
+            <div id="sc-breakdown-grid" class="sc-breakdown-grid"></div>
+
+            <!-- Per-Signal Spot + Greeks-Adjusted Option Outcome Audit Table -->
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>Signal Time (IST)</th>
-                    <th>Instrument</th>
-                    <th>Predicted Setup</th>
-                    <th>Pred Entry / SL / T1–T3</th>
-                    <th>Actual Result</th>
-                    <th>Exit Px</th>
-                    <th>Actual Pts / R</th>
-                    <th>Max Favorable / Drawdown</th>
+                    <th>Setup &amp; Contract (DTE / Greeks)</th>
+                    <th>Spot Pred (E / SL / T1–T3)</th>
+                    <th>Actual Spot Result</th>
+                    <th>Option Entry → Exit (₹)</th>
+                    <th>Theta Decay + Costs</th>
+                    <th>True Net Option P&amp;L</th>
+                    <th>Spot MFE / MAE</th>
                     <th>Duration</th>
                     <th>Chart</th>
                   </tr>
                 </thead>
                 <tbody id="sig-scorecard-tbody">
-                  <tr><td colspan="10" class="muted">Fetch 5m candles to evaluate Signal Predictions vs. Actual Market Outcomes.</td></tr>
+                  <tr><td colspan="10" class="muted">Fetch 5m candles to evaluate Spot &amp; Greeks-adjusted Option Outcomes.</td></tr>
                 </tbody>
               </table>
             </div>
@@ -1075,7 +1120,7 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Paper Trading Desk</h1>
-            <div class="page-sub">Real market data (Worker / Angel One / CSV) + simulated Indian-market fills (spread, slippage, brokerage &amp; STT) · Never submits live orders</div>
+            <div class="page-sub">Real market data (Worker / Upstox Free API / CSV) + simulated Indian-market fills (spread, slippage, brokerage &amp; STT) · Never submits live orders</div>
           </div>
           <div class="flex">
             <span class="badge b-accent">ZERO LIVE ORDERS</span>
@@ -1128,7 +1173,7 @@
         <div class="settings-layout">
           <div class="settings-nav" id="settings-nav">
             <button class="active" data-set="mode">1. Trading Mode</button>
-            <button data-set="angel">2. Angel One API</button>
+            <button data-set="upstox">2. Upstox Free API</button>
             <button data-set="sahi">3. Sahi API &amp; Static IP</button>
             <button data-set="worker">4. Cloudflare Worker</button>
             <button data-set="market">5. Market Data</button>
@@ -1158,23 +1203,28 @@
               <div id="set-live-preflight" class="panel" style="background:var(--bg-subtle);font-size:12px;"></div>
             </div>
 
-            <!-- 2. Angel One API -->
-            <div class="panel set-sec hidden" data-set-panel="angel">
-              <div class="panel-hdr"><span class="panel-title">2. Angel One SmartAPI (Live Candles, Option Chain &amp; Greeks)</span></div>
+            <!-- 2. Upstox Free API (Read-Only 1-Year Analytics Token) -->
+            <div class="panel set-sec hidden" data-set-panel="upstox">
+              <div class="panel-hdr"><span class="panel-title">2. Upstox Free Market Data API (Quotes V3, Candles V3 &amp; Option Chain + Greeks)</span></div>
               <p class="muted" style="margin-bottom:10px;">
-                Set <code>ANGEL_API_KEY</code> once as a Cloudflare Worker secret, then authenticate each morning below using your Client Code, MPIN, and 6-digit TOTP (session stays cached in Worker/D1 until midnight IST — API key never enters browser code).
+                Uses your free <strong>Upstox 1-Year Read-Only Analytics Token</strong> (no daily TOTP login and no static IP required for market data!).
+                Save it either as a Cloudflare Worker secret (<code>UPSTOX_ANALYTICS_TOKEN</code>) OR paste &amp; verify it once below to store in Worker D1.
               </p>
-              <div class="grid-3" style="margin-bottom:10px;">
-                <div><label class="field-lbl">Angel One Client Code</label><input id="angel-client-code" class="inp num" placeholder="e.g. R123456" /></div>
-                <div><label class="field-lbl">MPIN (4-digit PIN)</label><input id="angel-mpin" type="password" inputmode="numeric" maxlength="6" class="inp num" placeholder="••••" /></div>
-                <div><label class="field-lbl">Authenticator 6-Digit TOTP</label><input id="angel-totp" type="text" inputmode="numeric" maxlength="6" class="inp num" placeholder="123456" /></div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div style="grid-column:1/-1;">
+                  <label class="field-lbl">Upstox Free Analytics Token (or Access Token)</label>
+                  <input id="upstox-token-inp" type="password" class="inp num" placeholder="Paste your Upstox Analytics Token (valid 1 year)..." />
+                </div>
               </div>
               <div class="flex" style="margin-bottom:10px;">
-                <button id="btn-angel-login" class="btn btn-sm btn-bull">Login Daily Session (TOTP)</button>
-                <button id="btn-test-angel" class="btn btn-sm btn-ghost">Verify Angel One Connection</button>
-                <span id="angel-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
+                <button id="btn-upstox-save" class="btn btn-sm btn-bull">Verify &amp; Save Token to Worker</button>
+                <button id="btn-test-upstox" class="btn btn-sm btn-ghost">Test Upstox Connection</button>
+                <button id="btn-upstox-clear" class="btn btn-sm btn-ghost">Clear Saved Token</button>
+                <span id="upstox-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
               </div>
-              <div class="muted" style="font-size:11.5px;">Endpoints via Worker: <code>/api/angel/login</code>, <code>/api/angel/option-chain</code> (<code>/marketData/v1/optionGreek</code> + <code>/market/v1/quote/</code> FULL), and <code>/api/angel/candles</code>.</div>
+              <div class="muted" style="font-size:11.5px;">
+                Worker Endpoints: <code>/api/upstox/quotes</code> (V3 1-Shot LTP), <code>/api/upstox/candles</code> (V3 Historical + Intraday), <code>/api/upstox/option-chain</code> (V2 Live OI &amp; Greeks), <code>/api/upstox/status</code>.
+              </div>
             </div>
 
             <!-- 3. Sahi API -->
@@ -1219,7 +1269,7 @@
                   <label class="field-lbl">Primary Market Data Adapter</label>
                   <select id="cfg-data-adapter" class="sel">
                     <option value="YAHOO_WORKER">Yahoo Finance via Cloudflare Worker (Delayed)</option>
-                    <option value="ANGEL_WORKER">Angel One SmartAPI via Worker (Fallback to Yahoo)</option>
+                    <option value="UPSTOX_WORKER">Upstox Free API via Worker (Fallback to Yahoo)</option>
                   </select>
                 </div>
                 <div>
@@ -1671,6 +1721,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.2.1"></script>
+  <script type="module" src="./js/app.js?v=3.3.0"></script>
 </body>
 </html>
