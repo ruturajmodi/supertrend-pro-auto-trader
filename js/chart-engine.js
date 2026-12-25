@@ -102,12 +102,78 @@ export class WorkstationChart {
     this.render();
   }
 
-  updateLiveTick(ltp) {
+  _tfMinutes() {
+    if (this.timeframe === '15m') return 15;
+    if (this.timeframe === '60m') return 60;
+    if (this.timeframe === '1d') return 1440;
+    return 5;
+  }
+
+  _getCurrentISTBucket(tsMs) {
+    const IST_OFFSET = 19800000;
+    const ist = new Date(tsMs + IST_OFFSET);
+    const dayStartUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET;
+    const tfMin = this._tfMinutes();
+    if (tfMin >= 1440) return dayStartUtc + (9 * 60 + 15) * 60000;
+    const anchor = dayStartUtc + (9 * 60 + 15) * 60000;
+    const bucketMs = tfMin * 60000;
+    const idx = Math.floor((tsMs - anchor) / bucketMs);
+    return anchor + idx * bucketMs;
+  }
+
+  _getCandleCountdownText(nowMs = Date.now()) {
+    if (!this.marketOpen) return 'CLOSED';
+    const tfMin = this._tfMinutes();
+    if (tfMin >= 1440) return '1D LIVE';
+    const bucketMs = tfMin * 60000;
+    const curStart = this._getCurrentISTBucket(nowMs);
+    const remSec = Math.max(0, Math.floor((curStart + bucketMs - nowMs) / 1000));
+    const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
+    const ss = String(remSec % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+
+  updateLiveTick(ltp, tsMs = Date.now(), isMarketOpen = true) {
+    this.marketOpen = Boolean(isMarketOpen);
     if (!Number.isFinite(ltp) || !this.bars.length) return;
+    // Never mutate closed historical candles on holidays/after-hours!
+    if (!this.marketOpen) {
+      this.render();
+      return;
+    }
+
     const last = this.bars[this.bars.length - 1];
-    last.close = ltp;
-    if (ltp > last.high) last.high = ltp;
-    if (ltp < last.low) last.low = ltp;
+    const tfMin = this._tfMinutes();
+    const bucketStart = this._getCurrentISTBucket(tsMs);
+    const dateKey = new Date(bucketStart + 19800000).toISOString().slice(0, 10);
+
+    // If live clock rolled into a NEW candle bucket, confirm previous bar & spawn fresh forming candle!
+    const isNewBar = tfMin >= 1440
+      ? (last.date && last.date !== dateKey)
+      : (Number.isFinite(last.time) && bucketStart > last.time);
+
+    if (isNewBar) {
+      last.confirmed = true;
+      const openPx = Number.isFinite(last.close) ? last.close : ltp;
+      this.bars.push({
+        time: bucketStart,
+        date: dateKey,
+        open: openPx,
+        high: Math.max(openPx, ltp),
+        low: Math.min(openPx, ltp),
+        close: ltp,
+        volume: 0,
+        confirmed: false
+      });
+      if (this.endOffset === 0 && this.bars.length > 500) {
+        this.bars.shift();
+      }
+    } else {
+      last.close = ltp;
+      if (ltp > last.high) last.high = ltp;
+      if (ltp < last.low) last.low = ltp;
+      last.confirmed = false;
+    }
     this.render();
   }
 
@@ -394,12 +460,49 @@ export class WorkstationChart {
 
   _fmtTime(ts) {
     if (!Number.isFinite(ts)) return '--';
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const d = new Date(ts + 19800000);
     const dd = String(d.getUTCDate()).padStart(2, '0');
-    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const mon = MONTHS[d.getUTCMonth()];
+    if (this.timeframe === '1d') return `${dd} ${mon} ${String(d.getUTCFullYear()).slice(-2)}`;
     const hh = String(d.getUTCHours()).padStart(2, '0');
     const mi = String(d.getUTCMinutes()).padStart(2, '0');
-    return `${dd}/${mm} ${hh}:${mi}`;
+    return `${dd} ${mon} ${hh}:${mi}`;
+  }
+
+  _fmtAxisTime(ts, prevTs = null) {
+    if (!Number.isFinite(ts)) return '';
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const d = new Date(ts + 19800000);
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mon = MONTHS[d.getUTCMonth()];
+    if (this.timeframe === '1d') return `${dd} ${mon}`;
+    const prevDay = Number.isFinite(prevTs) ? new Date(prevTs + 19800000).getUTCDate() : null;
+    if (prevDay !== null && prevDay !== d.getUTCDate()) {
+      return `${dd} ${mon}`;
+    }
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mi = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${hh}:${mi}`;
+  }
+
+  _calcNicePriceTicks(minP, maxP, targetCount = 6) {
+    const span = maxP - minP;
+    if (!Number.isFinite(span) || span <= 0) return [minP, maxP];
+    const rough = span / Math.max(2, targetCount);
+    const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+    const norm = rough / mag;
+    let step = mag;
+    if (norm >= 7.5) step = 10 * mag;
+    else if (norm >= 3.5) step = 5 * mag;
+    else if (norm >= 1.75) step = 2.5 * mag;
+    else if (norm >= 1.2) step = 2 * mag;
+    const first = Math.ceil(minP / step) * step;
+    const ticks = [];
+    for (let v = first; v <= maxP + step * 0.001 && ticks.length < 16; v += step) {
+      ticks.push(Number(v.toFixed(this.precision)));
+    }
+    return ticks.length >= 2 ? ticks : [minP, (minP + maxP) / 2, maxP];
   }
 
   render() {
@@ -516,16 +619,16 @@ export class WorkstationChart {
     ctx.fillStyle = th.axisText;
     ctx.textAlign = 'left';
 
-    const rows = 6;
-    for (let r = 0; r <= rows; r++) {
-      const y = Math.round(padTop + (priceH / rows) * r) + 0.5;
+    const priceTicks = this._calcNicePriceTicks(minP, maxP, 6);
+    for (const pVal of priceTicks) {
+      const y = Math.round(yOf(pVal)) + 0.5;
+      if (y < padTop + 4 || y > padTop + priceH - 4) continue;
       if (this.overlays.grid) {
         ctx.beginPath();
         ctx.moveTo(padLeft, y);
         ctx.lineTo(padLeft + plotW, y);
         ctx.stroke();
       }
-      const pVal = maxP - ((maxP - minP) / rows) * r;
       ctx.fillText(this._fmtPrice(pVal), padLeft + plotW + 6, y + 3);
     }
 
@@ -538,21 +641,37 @@ export class WorkstationChart {
     ctx.lineTo(padLeft + plotW, padTop + plotH + 0.5);
     ctx.stroke();
 
-    // Time X-Axis labels
-    const labelEvery = Math.max(1, Math.ceil(slice.length / Math.max(4, Math.floor(plotW / 106))));
+    // Smart Non-Clipping IST Time X-Axis Labels (Day boundaries bolded, clean HH:MM intraday)
+    const minLabelGapPx = 76;
+    let lastDrawnX = -999;
+    let prevLabelTs = null;
     ctx.textAlign = 'center';
-    for (let k = 0; k < slice.length; k += labelEvery) {
+    for (let k = 0; k < slice.length; k++) {
       const x = Math.round(xOf(k)) + 0.5;
+      const curTs = slice[k].time;
+      const prevBarTs = k > 0 ? slice[k - 1].time : null;
+      const isDayChange = Number.isFinite(prevBarTs) && this.timeframe !== '1d' &&
+        (new Date(curTs + 19800000).getUTCDate() !== new Date(prevBarTs + 19800000).getUTCDate());
+      const spacedOk = (x - lastDrawnX) >= minLabelGapPx;
+      const withinEdges = x >= padLeft + 26 && x <= padLeft + plotW - 26;
+      if (!withinEdges) continue;
+      if (!spacedOk && !(isDayChange && (x - lastDrawnX) >= 48)) continue;
+
       if (this.overlays.grid) {
-        ctx.strokeStyle = th.grid;
+        ctx.strokeStyle = isDayChange ? th.axisText + '33' : th.grid;
         ctx.beginPath();
         ctx.moveTo(x, padTop);
         ctx.lineTo(x, padTop + plotH);
         ctx.stroke();
       }
-      ctx.fillStyle = th.axisText;
-      ctx.fillText(this._fmtTime(slice[k].time), x, padTop + plotH + 16);
+      const lbl = this._fmtAxisTime(curTs, isDayChange ? prevBarTs : prevLabelTs);
+      ctx.fillStyle = isDayChange ? th.text : th.axisText;
+      ctx.font = isDayChange ? '700 10.5px "JetBrains Mono", monospace' : '500 10.5px "JetBrains Mono", monospace';
+      ctx.fillText(lbl, x, padTop + plotH + 16);
+      lastDrawnX = x;
+      prevLabelTs = curTs;
     }
+    ctx.font = '500 10.5px "JetBrains Mono", monospace';
 
     // Subtle axis drag-cue labels in corner
     ctx.fillStyle = th.axisText;
@@ -850,16 +969,19 @@ export class WorkstationChart {
       ctx.fillText('RSI(14)', padLeft + 4, rsiTopY + 11);
     }
 
-    // Last price pill on Y-axis
+    // Last price pill + live candle countdown timer on Y-axis
     if (lastBar) {
-      const ly = Math.max(padTop + 9, Math.min(padTop + priceH - 9, yOf(lastBar.close)));
+      const ly = Math.max(padTop + 14, Math.min(padTop + priceH - 18, yOf(lastBar.close)));
       const bull = lastBar.close >= lastBar.open;
       ctx.fillStyle = bull ? th.bull : th.bear;
-      ctx.fillRect(padLeft + plotW + 1, ly - 9, padRight - 3, 18);
+      ctx.fillRect(padLeft + plotW + 1, ly - 10, padRight - 3, 28);
       ctx.fillStyle = '#FFFFFF';
       ctx.font = '700 10.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(this._fmtPrice(lastBar.close), padLeft + plotW + 5, ly + 3.5);
+      ctx.fillText(this._fmtPrice(lastBar.close), padLeft + plotW + 5, ly + 1.5);
+      ctx.fillStyle = 'rgba(255,255,255,0.86)';
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.fillText(this._getCandleCountdownText(), padLeft + plotW + 5, ly + 13.5);
     }
 
     // Floating active scale pill while stretching X or Y axis
@@ -906,12 +1028,14 @@ export class WorkstationChart {
       }
 
       const tStr = this._fmtTime(slice[inspectIdx].time);
+      const pillW = 94;
+      const clampedX = Math.max(padLeft + pillW / 2, Math.min(padLeft + plotW - pillW / 2, snapX));
       ctx.fillStyle = th.badgeBg;
-      ctx.fillRect(snapX - 42, padTop + plotH + 4, 84, 18);
+      ctx.fillRect(clampedX - pillW / 2, padTop + plotH + 3, pillW, 18);
       ctx.fillStyle = th.badgeText;
       ctx.font = '600 10px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(tStr, snapX, padTop + plotH + 16);
+      ctx.fillText(tStr, clampedX, padTop + plotH + 15);
       ctx.restore();
     }
 

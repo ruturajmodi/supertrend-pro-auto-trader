@@ -32,6 +32,172 @@ export const INSTRUMENT_MASTER = [
   { symbol: 'RELIANCE29DEC261300CE', underlying: 'RELIANCE', name: 'RELIANCE 1300 CE', category: 'STOCK_OPT', type: 'OPTSTK', exchange: 'NFO', expiry: '2026-12-29', strike: 1300, optionType: 'CE', lotSize: 500, precision: 2, levelDecimals: 2, strategies: ['SUPERTREND_PRO_V2'], status: 'ACTIVE' }
 ];
 
+
+// Official NSE / BSE Equity & Derivatives Trading Holidays (2026–2027)
+export const INDIAN_MARKET_HOLIDAYS = Object.freeze({
+  '2026-01-26': 'Republic Day',
+  '2026-03-03': 'Holi',
+  '2026-03-26': 'Shri Ram Navami',
+  '2026-03-31': 'Shri Mahavir Jayanti',
+  '2026-04-03': 'Good Friday',
+  '2026-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+  '2026-05-01': 'Maharashtra Day',
+  '2026-05-28': 'Bakri Id',
+  '2026-06-26': 'Muharram',
+  '2026-09-14': 'Ganesh Chaturthi',
+  '2026-10-02': 'Mahatma Gandhi Jayanti',
+  '2026-10-20': 'Dussehra',
+  '2026-11-10': 'Diwali-Balipratipada',
+  '2026-11-24': 'Prakash Gurpurb Sri Guru Nanak Dev',
+  '2026-12-25': 'Christmas',
+  '2027-01-26': 'Republic Day',
+  '2027-03-06': 'Mahashivratri',
+  '2027-03-22': 'Holi',
+  '2027-03-26': 'Good Friday',
+  '2027-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+  '2027-04-15': 'Shri Ram Navami',
+  '2027-04-19': 'Shri Mahavir Jayanti',
+  '2027-05-01': 'Maharashtra Day',
+  '2027-05-18': 'Bakri Id',
+  '2027-06-16': 'Muharram',
+  '2027-08-15': 'Independence Day',
+  '2027-09-04': 'Ganesh Chaturthi',
+  '2027-10-02': 'Mahatma Gandhi Jayanti',
+  '2027-10-10': 'Dussehra',
+  '2027-10-29': 'Diwali-Balipratipada',
+  '2027-11-14': 'Guru Nanak Jayanti',
+  '2027-12-25': 'Christmas'
+});
+
+const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function getNextTradingSessionLabel(nowMs = Date.now()) {
+  const ist = new Date(nowMs + 19800000);
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const baseUtc = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()));
+  for (let offset = 0; offset <= 10; offset++) {
+    const d = new Date(baseUtc.getTime() + offset * 86400000);
+    const iso = d.toISOString().slice(0, 10);
+    const dow = d.getUTCDay();
+    if (dow === 0 || dow === 6 || INDIAN_MARKET_HOLIDAYS[iso]) continue;
+    if (offset === 0 && mins >= 930) continue;
+    if (offset === 0) return 'Today 09:15 IST';
+    return `${SHORT_DAYS[dow]} ${d.getUTCDate()} ${SHORT_MONTHS[d.getUTCMonth()]} 09:15 IST`;
+  }
+  return 'Next Trading Day 09:15 IST';
+}
+
+/**
+ * Complete Holiday-Aware NSE/BSE Market Session Inspector (IST).
+ * Auto-fetching pauses when `isAutoFetchAllowed` is false; manual fetches always remain permitted.
+ */
+export function getIndianMarketStatus(nowMs = Date.now()) {
+  const ist = new Date(nowMs + 19800000);
+  const dateKey = ist.toISOString().slice(0, 10);
+  const dow = ist.getUTCDay();
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const holidayName = INDIAN_MARKET_HOLIDAYS[dateKey] || null;
+  const isWeekend = dow === 0 || dow === 6;
+  const isHoliday = Boolean(holidayName);
+  const nextOpen = getNextTradingSessionLabel(nowMs);
+
+  if (isHoliday) {
+    return {
+      code: 'HOLIDAY',
+      label: `HOLIDAY · ${holidayName}`,
+      shortLabel: 'HOLIDAY',
+      badgeCls: 'badge b-warn',
+      isOpen: false,
+      isPreOpen: false,
+      isAutoFetchAllowed: false,
+      isHoliday: true,
+      holidayName,
+      isWeekend,
+      dateKey,
+      nextOpen
+    };
+  }
+  if (isWeekend) {
+    return {
+      code: 'WEEKEND',
+      label: 'NSE CLOSED (WKND)',
+      shortLabel: 'WEEKEND',
+      badgeCls: 'badge b-neutral',
+      isOpen: false,
+      isPreOpen: false,
+      isAutoFetchAllowed: false,
+      isHoliday: false,
+      holidayName: null,
+      isWeekend: true,
+      dateKey,
+      nextOpen
+    };
+  }
+  if (mins >= 540 && mins < 555) {
+    return {
+      code: 'PRE_OPEN',
+      label: 'PRE-OPEN',
+      shortLabel: 'PRE-OPEN',
+      badgeCls: 'badge b-warn',
+      isOpen: false,
+      isPreOpen: true,
+      isAutoFetchAllowed: true,
+      isHoliday: false,
+      holidayName: null,
+      isWeekend: false,
+      dateKey,
+      nextOpen: '09:15 IST'
+    };
+  }
+  if (mins >= 555 && mins <= 930) {
+    return {
+      code: 'LIVE',
+      label: 'NSE LIVE',
+      shortLabel: 'LIVE',
+      badgeCls: 'badge b-bull',
+      isOpen: true,
+      isPreOpen: false,
+      isAutoFetchAllowed: true,
+      isHoliday: false,
+      holidayName: null,
+      isWeekend: false,
+      dateKey,
+      nextOpen: 'Open Now'
+    };
+  }
+  if (mins > 930 && mins <= 960) {
+    return {
+      code: 'POST_CLOSE',
+      label: 'POST-CLOSE',
+      shortLabel: 'POST-CLOSE',
+      badgeCls: 'badge b-neutral',
+      isOpen: false,
+      isPreOpen: false,
+      isAutoFetchAllowed: false,
+      isHoliday: false,
+      holidayName: null,
+      isWeekend: false,
+      dateKey,
+      nextOpen
+    };
+  }
+  return {
+    code: 'CLOSED',
+    label: 'NSE CLOSED',
+    shortLabel: 'CLOSED',
+    badgeCls: 'badge b-neutral',
+    isOpen: false,
+    isPreOpen: false,
+    isAutoFetchAllowed: false,
+    isHoliday: false,
+    holidayName: null,
+    isWeekend: false,
+    dateKey,
+    nextOpen
+  };
+}
+
 export const MARKET_OVERVIEW_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MIDCPNIFTY', 'INDIAVIX'];
 
 // Only Index Spot instruments eligible for execution (Stocks & India VIX strictly excluded)
@@ -365,19 +531,36 @@ export function parseTradingViewCSV(csvText) {
   return { source: 'CSV_VALIDATION', bars };
 }
 
+export function getISTIntradayBucketStart(tsMs, tfMinutes = 60) {
+  const IST_OFFSET = 19800000;
+  const ist = new Date(tsMs + IST_OFFSET);
+  const dayStartUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET;
+  const sessionAnchorUtc = dayStartUtc + (9 * 60 + 15) * 60000; // Exact 09:15 IST market open anchor!
+  const bucketMs = tfMinutes * 60000;
+  const offsetFromAnchor = tsMs - sessionAnchorUtc;
+  const bucketIdx = Math.floor(offsetFromAnchor / bucketMs);
+  return sessionAnchorUtc + bucketIdx * bucketMs;
+}
+
 export function resampleToHTF(bars, htfMinutes = 60) {
-  const bucketMs = htfMinutes * 60 * 1000;
   const map = new Map();
   for (const b of bars) {
-    const bucketStart = Math.floor(b.time / bucketMs) * bucketMs;
+    const bucketStart = getISTIntradayBucketStart(b.time, htfMinutes);
     if (!map.has(bucketStart)) {
-      map.set(bucketStart, { time: bucketStart, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume || 0 });
+      map.set(bucketStart, {
+        time: bucketStart,
+        date: b.date || new Date(bucketStart + 19800000).toISOString().slice(0, 10),
+        open: b.open, high: b.high, low: b.low, close: b.close,
+        volume: b.volume || 0,
+        confirmed: Boolean(b.confirmed)
+      });
     } else {
       const cur = map.get(bucketStart);
       cur.high = Math.max(cur.high, b.high);
       cur.low = Math.min(cur.low, b.low);
       cur.close = b.close;
       cur.volume += (b.volume || 0);
+      cur.confirmed = cur.confirmed && Boolean(b.confirmed);
     }
   }
   return Array.from(map.values()).sort((a, b) => a.time - b.time);

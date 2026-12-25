@@ -2262,3 +2262,254 @@ tbody tr:last-child td { border-bottom: none; }
 @media (max-width: 960px) {
   .oc-hdr-pane-strike { flex: 0 0 84px; width: 84px; }
 }
+
+
+/* ========== v3.2.0 Launch Splash Screen, PC Option Chain Scrollbars, Header Watchlist & Signal Scorecard ========== */
+
+/* 1. Creative Animated Institutional Launch Splash Screen */
+.app-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  background: radial-gradient(circle at 50% 35%, #162B47 0%, #0B1220 68%, #060A13 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: #F8FAFC;
+  transition: opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.42s ease;
+  overflow: hidden;
+  cursor: pointer;
+}
+.app-splash.is-hiding {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.app-splash::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(56, 189, 248, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.055) 1px, transparent 1px);
+  background-size: 38px 38px;
+  mask-image: radial-gradient(circle at 50% 45%, rgba(0, 0, 0, 0.9), transparent 76%);
+}
+.splash-core {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 340px;
+  width: 100%;
+  gap: 12px;
+}
+.splash-emblem-wrap {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.splash-ring {
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  border-top-color: #10B981;
+  border-right-color: #3B82F6;
+  animation: splashSpin 1.8s linear infinite;
+}
+.splash-glow {
+  position: absolute;
+  inset: -14px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.36) 0%, rgba(37, 99, 235, 0.14) 55%, transparent 72%);
+  animation: splashPulse 2s ease-in-out infinite;
+}
+.splash-logo {
+  position: relative;
+  width: 82px;
+  height: 82px;
+  border-radius: 50%;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  animation: splashPop 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.splash-wave-svg {
+  width: 184px;
+  height: 36px;
+  overflow: visible;
+}
+.splash-trend-path {
+  stroke-dasharray: 220;
+  stroke-dashoffset: 220;
+  animation: splashDraw 1.05s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+.splash-title {
+  font-size: 22px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  background: linear-gradient(90deg, #FFFFFF 0%, #A7F3D0 52%, #60A5FA 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  line-height: 1.15;
+}
+.splash-sub {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #94A3B8;
+}
+.splash-progress-track {
+  width: 210px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+  margin-top: 2px;
+}
+.splash-progress-fill {
+  height: 100%;
+  width: 18%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10B981, #3B82F6);
+  transition: width 0.28s ease;
+}
+.splash-status {
+  font-size: 11.5px;
+  color: #CBD5E1;
+  min-height: 16px;
+}
+.splash-skip {
+  font-size: 10.5px;
+  color: #64748B;
+  margin-top: 2px;
+}
+@keyframes splashSpin { to { transform: rotate(360deg); } }
+@keyframes splashPulse { 0%, 100% { transform: scale(0.96); opacity: 0.75; } 50% { transform: scale(1.08); opacity: 1; } }
+@keyframes splashPop { from { transform: scale(0.84); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+@keyframes splashDraw { to { stroke-dashoffset: 0; } }
+
+/* 2. PC Desktop-Friendly Option Chain Scrollbars & Mouse Drag-to-Pan */
+@media (min-width: 961px), (pointer: fine) {
+  .oc-pane-call,
+  .oc-pane-put {
+    scrollbar-width: thin !important;
+    scrollbar-color: var(--border-strong) transparent;
+    cursor: grab;
+  }
+  .oc-pane-call.is-panning,
+  .oc-pane-put.is-panning {
+    cursor: grabbing;
+    user-select: none;
+  }
+  .oc-pane-call::-webkit-scrollbar,
+  .oc-pane-put::-webkit-scrollbar {
+    display: block !important;
+    height: 8px;
+  }
+  .oc-pane-call::-webkit-scrollbar-track,
+  .oc-pane-put::-webkit-scrollbar-track {
+    background: var(--bg-subtle);
+  }
+  .oc-pane-call::-webkit-scrollbar-thumb,
+  .oc-pane-put::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+  .oc-pane-call::-webkit-scrollbar-thumb:hover,
+  .oc-pane-put::-webkit-scrollbar-thumb:hover {
+    background: var(--accent);
+  }
+  .oc-vscroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .oc-vscroll::-webkit-scrollbar {
+    width: 8px;
+  }
+  .oc-vscroll::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+}
+
+/* 3. Interactive Header Watchlist / Tradelist Strip */
+.ticker-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+}
+.hdr-wl-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  -webkit-overflow-scrolling: touch;
+}
+.hdr-wl-scroll::-webkit-scrollbar { display: none; }
+.hdr-wl-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.wl-role-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+.wl-role-dot.is-trade { background: var(--bull-soft); color: var(--bull-text); border: 1px solid var(--bull-border); }
+.wl-role-dot.is-watch { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+
+.hdr-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+.hdr-mini-btn:hover { border-color: var(--accent); color: var(--accent); }
+.hdr-mini-btn.is-on { background: var(--bull-soft); border-color: var(--bull-border); color: var(--bull-text); }
+.hdr-mini-btn.is-holiday { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-text); }
+
+/* 4. Signal Prediction vs Actual Scorecard Strip */
+.scorecard-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+@media (max-width: 1100px) {
+  .scorecard-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .scorecard-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ticker-strip { padding: 4px 6px; gap: 5px; }
+}

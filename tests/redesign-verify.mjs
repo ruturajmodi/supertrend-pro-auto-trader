@@ -250,7 +250,29 @@ const resCustomLots = await exCo.processConfirmedSignal(sigDemoLong, nifInst, { 
 assert.equal(resCustomLots.ok, true);
 assert.equal(resCustomLots.trade.lots, 3, 'Manual broker ticket overrideLots must execute exact chosen lots');
 
-console.log('ALL v3.1.0 REDESIGN TESTS PASSED');
+// 17. Verify v3.2.0 Holiday-Aware Calendar, IST 09:15 Candle Alignment & Signal Prediction vs Actual Scorecard
+const xmas = getIndianMarketStatus(Date.UTC(2026, 11, 25, 6, 0, 0)); // 25 Dec 2026 11:30 IST (Christmas)
+assert.equal(xmas.isHoliday, true, '25 Dec 2026 must be detected as Christmas holiday');
+assert.equal(xmas.isAutoFetchAllowed, false, 'Auto-fetch must pause on trading holidays');
+
+const liveTue = getIndianMarketStatus(Date.UTC(2026, 11, 29, 5, 30, 0)); // 29 Dec 2026 11:00 IST (Live Tue)
+assert.equal(liveTue.isOpen, true);
+assert.equal(liveTue.isAutoFetchAllowed, true);
+
+// Verify 60m IST 09:15 anchor (10:20 IST -> 10:15 IST bucket, NOT 10:30 or 09:30!)
+const ts1020Ist = Date.UTC(2026, 11, 29, 4, 50, 0); // 10:20 IST
+const b60 = getISTIntradayBucketStart(ts1020Ist, 60);
+const b60Ist = new Date(b60 + 19800000);
+assert.equal(b60Ist.getUTCHours(), 10);
+assert.equal(b60Ist.getUTCMinutes(), 15, '60m NSE candles must anchor cleanly to 09:15 / 10:15 / 11:15 IST');
+
+// Verify Signal Prediction vs Actual Scorecard
+const scOut = evaluateSignalsPredictionVsActual(stDemo.signals, gen.bars);
+assert.equal(scOut.summary.total, stDemo.signals.length);
+assert.ok(scOut.summary.accuracyPct >= 0 && scOut.summary.accuracyPct <= 100);
+
+console.log('ALL v3.2.0 REDESIGN TESTS PASSED');
+
 
 
 

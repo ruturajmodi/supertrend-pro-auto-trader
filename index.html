@@ -4,17 +4,52 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.1</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.2</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.1.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.1.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.2.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.2.0" />
 </head>
 <body>
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.2.0) -->
+  <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
+    <div class="splash-core">
+      <div class="splash-emblem-wrap">
+        <div class="splash-glow"></div>
+        <div class="splash-ring"></div>
+        <img src="./assets/icon-192.png" alt="Supertrend Pro" class="splash-logo" />
+      </div>
+      <svg class="splash-wave-svg" viewBox="0 0 184 36" fill="none" aria-hidden="true">
+        <rect x="18" y="18" width="6" height="12" rx="1.5" fill="#EF4444" opacity="0.65"/>
+        <rect x="44" y="14" width="6" height="15" rx="1.5" fill="#10B981" opacity="0.8"/>
+        <rect x="74" y="16" width="6" height="11" rx="1.5" fill="#10B981" opacity="0.85"/>
+        <rect x="106" y="10" width="6" height="16" rx="1.5" fill="#10B981" opacity="0.92"/>
+        <rect x="138" y="6" width="6" height="18" rx="1.5" fill="#34D399"/>
+        <path class="splash-trend-path" d="M8 29 L47 22 L77 24 L109 13 L141 9 L174 4" stroke="url(#spGrad)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <defs>
+          <linearGradient id="spGrad" x1="8" y1="29" x2="174" y2="4" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#3B82F6"/>
+            <stop offset="0.55" stop-color="#10B981"/>
+            <stop offset="1" stop-color="#6EE7B7"/>
+          </linearGradient>
+        </defs>
+      </svg>
+      <div>
+        <div class="splash-title">SUPERTREND PRO</div>
+        <div class="splash-sub">AUTO TRADER · v3.2.0</div>
+      </div>
+      <div class="splash-progress-track">
+        <div id="splash-progress-fill" class="splash-progress-fill"></div>
+      </div>
+      <div id="splash-status-text" class="splash-status">Checking NSE/BSE Calendar &amp; Market Hours…</div>
+      <div class="splash-skip">Tap anywhere to enter</div>
+    </div>
+  </div>
+
   <!-- TOP STATUS BAR -->
   <header class="topbar">
     <div class="topbar-left">
@@ -148,7 +183,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.1.0</span>
+          <span class="num">v3.2.0</span>
         </div>
       </div>
     </aside>
@@ -157,8 +192,16 @@
     <main class="workspace">
       <div id="global-mode-banner" class="mode-banner hidden"></div>
 
-      <!-- GLOBAL LIVE TICKER TAPE -->
-      <div class="ticker-strip" id="live-ticker-strip" aria-label="Live Market Ticker"></div>
+      <!-- INTERACTIVE HEADER WATCHLIST / TRADELIST BAR (Scoped Fast Fetch + Manual Refresh + Auto Toggle) -->
+      <div class="ticker-strip" id="live-ticker-strip" aria-label="Header Watchlist and Tradelist">
+        <div class="hdr-wl-scroll" id="hdr-wl-items"></div>
+        <div class="hdr-wl-controls">
+          <button id="btn-hdr-wl-manage" class="hdr-mini-btn" title="Add or Remove Watchlist &amp; Tradelist Instruments (Controls Fast Fetch)">+ Watch / Trade</button>
+          <button id="btn-hdr-manual-refresh" class="hdr-mini-btn" title="Manual Refresh Now (Works even on Holidays / After Hours)">↻ Fetch</button>
+          <button id="btn-hdr-auto-toggle" class="hdr-mini-btn is-on" title="Toggle Automatic Live Polling On/Off">Auto: ON</button>
+          <span id="hdr-latency-pill" class="badge b-neutral num" title="Scoped Worker Fetch Speed">-- ms</span>
+        </div>
+      </div>
 
       <!-- ==================== PAGE 1: DASHBOARD ==================== -->
       <section id="page-dashboard" class="page-view">
@@ -461,12 +504,18 @@
 
         <!-- Sub-Header Bar: < CALL | Expiry ⌄ · ⊙ ATM | PUT > -->
         <div class="oc-subbar">
-          <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Call Columns Outward">&lt; CALL</button>
+          <div class="flex" style="gap:4px;">
+            <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">&lt; More</button>
+            <button id="btn-oc-scroll-in-call" class="oc-side-pill" title="Scroll Inward back toward LTP">LTP &gt;</button>
+          </div>
           <div class="flex" style="gap:6px;">
             <select id="oc-expiry" class="oc-exp-sel" aria-label="Select Expiry Date"></select>
             <button id="btn-oc-jump-atm" class="oc-side-pill" title="Center vertically on Spot &amp; snap columns to LTP/OI">⊙ ATM</button>
           </div>
-          <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Put Columns Outward">PUT &gt;</button>
+          <div class="flex" style="gap:4px;">
+            <button id="btn-oc-scroll-in-put" class="oc-side-pill" title="Scroll Inward back toward LTP">&lt; LTP</button>
+            <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Outward to Greeks &amp; OI Chg">More &gt;</button>
+          </div>
         </div>
 
         <!-- 3-Pane Synchronized Mirrored Option Chain with Permanently Fixed Column Header -->
@@ -537,6 +586,7 @@
           <div class="panel-hdr" style="flex-shrink:0;">
             <div class="subtab-bar" id="sig-subtabs">
               <button class="chip-toggle on" data-sigtab="confirmed">Confirmed Signals</button>
+              <button class="chip-toggle" data-sigtab="scorecard">Prediction vs Actual</button>
               <button class="chip-toggle" data-sigtab="playbook">5m Intraday Playbook</button>
               <button class="chip-toggle" data-sigtab="swing">Multi-Day Swing Setups</button>
             </div>
@@ -562,6 +612,32 @@
               </table>
             </div>
             <div id="signals-cards-wrap" class="cards-grid hidden"></div>
+          </div>
+
+          <!-- Subtab 1B: Signal Prediction vs. Actual Outcome Scorecard -->
+          <div id="sig-pane-scorecard" class="signals-scroll-area hidden" style="padding:10px;">
+            <div id="sig-scorecard-kpis" class="scorecard-kpi-grid"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Signal Time (IST)</th>
+                    <th>Instrument</th>
+                    <th>Predicted Setup</th>
+                    <th>Pred Entry / SL / T1–T3</th>
+                    <th>Actual Result</th>
+                    <th>Exit Px</th>
+                    <th>Actual Pts / R</th>
+                    <th>Max Favorable / Drawdown</th>
+                    <th>Duration</th>
+                    <th>Chart</th>
+                  </tr>
+                </thead>
+                <tbody id="sig-scorecard-tbody">
+                  <tr><td colspan="10" class="muted">Fetch 5m candles to evaluate Signal Predictions vs. Actual Market Outcomes.</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <!-- Subtab 2: 5m Intraday Playbook -->
@@ -1206,7 +1282,8 @@
             <!-- 9. Automation -->
             <div class="panel set-sec hidden" data-set-panel="automation">
               <div class="panel-hdr"><span class="panel-title">9. Real-Market Automation &amp; Reversal Workflow</span></div>
-              <label class="row" style="padding:6px 0;"><span>Live Auto-Poll Market Data (Active Symbol + Watchlist Ticker)</span><input type="checkbox" id="cfg-auto-poll" /></label>
+              <label class="row" style="padding:6px 0;"><span>Live Auto-Poll Market Data (Scoped ONLY to Active + Added Watchlist/TradeList for &lt;250ms speed)</span><input type="checkbox" id="cfg-auto-poll" /></label>
+              <label class="row" style="padding:6px 0;"><span>Allow Auto-Poll Outside Market Hours / Holidays (OFF = Holiday-Aware Auto-Pause; Manual Refresh always works)</span><input type="checkbox" id="cfg-poll-afterhours" /></label>
               <label class="row" style="padding:6px 0;"><span>Auto-Execute Newly Confirmed Closed-Candle Signals (Paper Stocks &amp; Indices / Live)</span><input type="checkbox" id="cfg-auto-exec" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Auto-Monitor &amp; Trail Open Trades (T1→Cost, T2→T1, T3/SL Exit)</span><input type="checkbox" id="cfg-auto-moni" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Automatic Opposite-Signal Reversal (15-Step Close-First)</span><input type="checkbox" id="cfg-auto-rev" /></label>
@@ -1594,6 +1671,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.1.0"></script>
+  <script type="module" src="./js/app.js?v=3.2.0"></script>
 </body>
 </html>

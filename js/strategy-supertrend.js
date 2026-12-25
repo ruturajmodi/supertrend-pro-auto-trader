@@ -747,3 +747,165 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
     }
   };
 }
+
+/**
+ * Evaluate EVERY confirmed signal's Prediction vs. Actual Market Outcome strictly AFTER signal bar `i`
+ * (zero lookahead, conservative SL-first intra-bar tie-breaking, exact T1->Cost / T2->T1 / T3 trailing rules).
+ */
+export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], options = {}) {
+  const eodSquareOff = options.eodSquareOff !== false;
+  const eodMinutes = 15 * 60 + 15;
+  if (!Array.isArray(signals) || !signals.length || !Array.isArray(bars5m) || bars5m.length < 2) {
+    return {
+      rows: [],
+      summary: { total: 0, resolved: 0, active: 0, t1PlusHits: 0, t2PlusHits: 0, t3Hits: 0, slHits: 0, accuracyPct: 0, dirWinPct: 0, avgMfePts: 0, avgMaePts: 0, netActualPts: 0 }
+    };
+  }
+
+  const getIST = (ts) => {
+    const d = new Date(ts + 19800000);
+    return { day: d.toISOString().slice(0, 10), mins: d.getUTCHours() * 60 + d.getUTCMinutes() };
+  };
+
+  const rows = [];
+  let resolved = 0, active = 0, t1Plus = 0, t2Plus = 0, t3Hits = 0, slHits = 0, dirCorrect = 0;
+  let sumMfe = 0, sumMae = 0, sumNetPts = 0;
+
+  for (const sig of signals) {
+    const i = Number.isInteger(sig.barIndex) ? sig.barIndex : bars5m.findIndex((b) => b.time === sig.timestamp);
+    if (i < 0 || i >= bars5m.length) continue;
+
+    const isLong = sig.direction === 'LONG';
+    const entry = Number(sig.entry);
+    const riskPts = Math.max(0.5, Math.abs(entry - Number(sig.sl)));
+    let curSL = Number(sig.sl);
+    let hitT1 = false, hitT2 = false, hitT3 = false;
+    let mfe = 0, mae = 0;
+    let outcome = 'ACTIVE';
+    let exitPrice = bars5m[bars5m.length - 1].close;
+    let exitBarIdx = bars5m.length - 1;
+    let timeToT1Min = null;
+    const entryDay = getIST(bars5m[i].time).day;
+
+    for (let j = i + 1; j < bars5m.length; j++) {
+      const b = bars5m[j];
+      const { day, mins } = getIST(b.time);
+
+      if (eodSquareOff && day !== entryDay) {
+        outcome = 'EOD';
+        exitPrice = bars5m[j - 1].close;
+        exitBarIdx = j - 1;
+        break;
+      }
+
+      const favMove = isLong ? (b.high - entry) : (entry - b.low);
+      const advMove = isLong ? (entry - b.low) : (b.high - entry);
+      if (favMove > mfe) mfe = favMove;
+      if (advMove > mae) mae = advMove;
+
+      // Conservative tie-breaker: check SL first
+      if (isLong ? b.low <= curSL : b.high >= curSL) {
+        outcome = hitT2 ? 'HIT T2 (TRAIL T1)' : hitT1 ? 'HIT T1 (TRAIL BE)' : 'SL HIT';
+        exitPrice = curSL;
+        exitBarIdx = j;
+        break;
+      }
+      if (isLong ? b.high >= sig.t3 : b.low <= sig.t3) {
+        hitT1 = true; hitT2 = true; hitT3 = true;
+        if (timeToT1Min === null) timeToT1Min = Math.round((b.time - bars5m[i].time) / 60000);
+        outcome = 'HIT T3';
+        exitPrice = sig.t3;
+        exitBarIdx = j;
+        break;
+      }
+      if ((isLong ? b.high >= sig.t2 : b.low <= sig.t2) && !hitT2) {
+        hitT1 = true; hitT2 = true;
+        if (timeToT1Min === null) timeToT1Min = Math.round((b.time - bars5m[i].time) / 60000);
+        curSL = isLong ? Math.max(curSL, sig.t1) : Math.min(curSL, sig.t1);
+      } else if ((isLong ? b.high >= sig.t1 : b.low <= sig.t1) && !hitT1) {
+        hitT1 = true;
+        timeToT1Min = Math.round((b.time - bars5m[i].time) / 60000);
+        curSL = isLong ? Math.max(curSL, entry) : Math.min(curSL, entry);
+      }
+
+      if (eodSquareOff && mins >= eodMinutes) {
+        outcome = hitT2 ? 'HIT T2 (EOD)' : hitT1 ? 'HIT T1 (EOD)' : 'EOD';
+        exitPrice = b.close;
+        exitBarIdx = j;
+        break;
+      }
+    }
+
+    const actualPts = Number((isLong ? (exitPrice - entry) : (entry - exitPrice)).toFixed(2));
+    const actualR = Number((actualPts / riskPts).toFixed(2));
+    const mfePts = Number(Math.max(0, mfe).toFixed(1));
+    const maePts = Number(Math.max(0, mae).toFixed(1));
+    const highestTarget = hitT3 ? 'T3' : hitT2 ? 'T2' : hitT1 ? 'T1' : 'NONE';
+    const isResolved = outcome !== 'ACTIVE';
+    const predictedCorrect = hitT1 || actualPts > 0 || mfePts >= riskPts * 0.6;
+
+    if (isResolved) resolved++; else active++;
+    if (hitT1) t1Plus++;
+    if (hitT2) t2Plus++;
+    if (hitT3) t3Hits++;
+    if (outcome === 'SL HIT') slHits++;
+    if (predictedCorrect) dirCorrect++;
+    sumMfe += mfePts;
+    sumMae += maePts;
+    sumNetPts += actualPts;
+
+    let badgeCls = 'b-neutral';
+    if (outcome.startsWith('HIT T3') || outcome.startsWith('HIT T2')) badgeCls = 'b-bull';
+    else if (outcome.startsWith('HIT T1')) badgeCls = 'b-accent';
+    else if (outcome === 'SL HIT') badgeCls = 'b-bear';
+    else if (outcome === 'ACTIVE') badgeCls = 'b-warn';
+
+    rows.push({
+      signalId: sig.id,
+      timestamp: sig.timestamp,
+      exitTime: bars5m[exitBarIdx]?.time || sig.timestamp,
+      instrument: sig.instrument,
+      direction: sig.direction,
+      optionBias: sig.optionBias,
+      tier: sig.tier,
+      setup: sig.setup,
+      quality: sig.quality?.label || '--',
+      predictedEntry: entry,
+      predictedSL: sig.sl,
+      predictedT1: sig.t1,
+      predictedT2: sig.t2,
+      predictedT3: sig.t3,
+      outcome,
+      badgeCls,
+      highestTarget,
+      actualExitPrice: Number(exitPrice.toFixed(2)),
+      actualPts,
+      actualR,
+      mfePts,
+      maePts,
+      barsHeld: Math.max(0, exitBarIdx - i),
+      durationMin: Math.max(0, Math.round(((bars5m[exitBarIdx]?.time || sig.timestamp) - sig.timestamp) / 60000)),
+      timeToT1Min,
+      predictedCorrect
+    });
+  }
+
+  const total = rows.length;
+  return {
+    rows: rows.reverse(), // Most recent signals first
+    summary: {
+      total,
+      resolved,
+      active,
+      t1PlusHits: t1Plus,
+      t2PlusHits: t2Plus,
+      t3Hits,
+      slHits,
+      accuracyPct: total ? Number(((t1Plus / total) * 100).toFixed(1)) : 0,
+      dirWinPct: total ? Number(((dirCorrect / total) * 100).toFixed(1)) : 0,
+      avgMfePts: total ? Number((sumMfe / total).toFixed(1)) : 0,
+      avgMaePts: total ? Number((sumMae / total).toFixed(1)) : 0,
+      netActualPts: Number(sumNetPts.toFixed(1))
+    }
+  };
+}

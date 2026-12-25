@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.1.0)
+// js/app.js — Institutional Workstation Controller (v3.2.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -6,7 +6,7 @@
 import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
-import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, computeChartIndicators } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateSignalsPredictionVsActual, computeChartIndicators } from './strategy-supertrend.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_SPREAD_CONFIG,
@@ -44,6 +44,7 @@ import { calculateTradeQuantity } from './quantity-risk.js';
 import {
   INSTRUMENT_MASTER,
   MARKET_OVERVIEW_SYMBOLS,
+  getIndianMarketStatus,
   TRADABLE_INDEX_SPOTS,
   TRADABLE_INDEX_SPOT_SYMBOLS,
   isTradableIndexSpot,
@@ -97,6 +98,7 @@ const uiPrefs = {
   spreadCfg: { ...DEFAULT_SPREAD_CONFIG, fixedWidthBySymbol: { ...DEFAULT_SPREAD_CONFIG.fixedWidthBySymbol }, perIndexMode: { ...DEFAULT_SPREAD_CONFIG.perIndexMode } },
   sigTradeListOnly: false,
   enforceStaticIpGate: true,
+  allowAfterHoursAutoPoll: false,
   ...loadJSON(PREFS_KEY, {})
 };
 
@@ -134,7 +136,7 @@ const state = {
   workspaceMode: 'PAPER',
   workerUrl: localStorage.getItem('st_worker_url') || '',
   workerApiKey: localStorage.getItem('st_worker_api_key') || '',
-  watchlist: loadJSON('st_watchlist', ['NIFTY', 'BANKNIFTY', 'HDFCBANK', 'RELIANCE']),
+  watchlist: loadJSON('st_watchlist', ['NIFTY', 'SENSEX']),
   activeSymbol: 'NIFTY',
   activeTimeframe: '5m',
   engines: loadJSON('st_engines', { supertrend: true, cleanLevelsIntraday: true, cleanLevelsSwing: true }),
@@ -415,6 +417,37 @@ function cycleTheme() {
 document.getElementById('btn-theme-cycle')?.addEventListener('click', cycleTheme);
 
 // ---------- IST Clock & Market Session Status ----------
+// ---------- Launch Splash Screen Controller (Non-Blocking, Tap-to-Skip) ----------
+const splashCtrl = (() => {
+  let dismissed = false;
+  const setProgress = (pct, msg) => {
+    const fill = document.getElementById('splash-progress-fill');
+    const txt = document.getElementById('splash-status-text');
+    if (fill) fill.style.width = `${Math.min(100, Math.max(8, pct))}%`;
+    if (txt && msg) txt.textContent = msg;
+  };
+  const hide = () => {
+    if (dismissed) return;
+    dismissed = true;
+    const el = document.getElementById('app-splash-screen');
+    if (el) {
+      el.classList.add('is-hiding');
+      setTimeout(() => { try { el.remove(); } catch (_) {} }, 460);
+    }
+  };
+  document.getElementById('app-splash-screen')?.addEventListener('click', hide);
+  setTimeout(hide, 2800); // Hard safety auto-dismiss
+  return { setProgress, hide };
+})();
+
+let lastMarketOpenFlag = null;
+
+function isAutoPollPermittedNow() {
+  if (isDemoActive()) return false;
+  if (uiPrefs.allowAfterHoursAutoPoll) return true;
+  return getIndianMarketStatus().isAutoFetchAllowed;
+}
+
 function updateMarketClock() {
   const ist = new Date(Date.now() + 19800000);
   const hh = String(ist.getUTCHours()).padStart(2, '0');
@@ -425,21 +458,29 @@ function updateMarketClock() {
   const mobClock = document.getElementById('mob-ist-clock');
   if (mobClock) mobClock.textContent = `${hh}:${mi}:${ss} IST`;
 
-  const dow = ist.getUTCDay();
-  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const mkt = getIndianMarketStatus();
   const targets = [document.getElementById('hdr-market-status'), document.getElementById('mob-market-status')].filter(Boolean);
-  let htmlBadge = 'NSE CLOSED', clsBadge = 'badge b-neutral';
+  const htmlBadge = mkt.isOpen ? '<span class="pulse-dot"></span> NSE LIVE' : mkt.label;
+  targets.forEach((el) => {
+    el.innerHTML = htmlBadge;
+    el.className = mkt.badgeCls;
+    el.title = mkt.isOpen ? 'NSE/BSE Live Session (09:15–15:30 IST)' : `Auto-fetch paused · Next open: ${mkt.nextOpen} · Manual Fetch still works`;
+  });
 
-  if (dow === 0 || dow === 6) {
-    htmlBadge = 'NSE CLOSED (WKND)';
-  } else if (mins >= 540 && mins < 555) {
-    htmlBadge = 'PRE-OPEN'; clsBadge = 'badge b-warn';
-  } else if (mins >= 555 && mins <= 930) {
-    htmlBadge = '<span class="pulse-dot"></span> NSE LIVE'; clsBadge = 'badge b-bull';
-  } else if (mins > 930 && mins <= 960) {
-    htmlBadge = 'POST-CLOSE';
+  // Update chart countdown timer cleanly every second while on Dashboard
+  if (mainChart) {
+    mainChart.marketOpen = Boolean(mkt.isOpen || isDemoActive());
+    if (state.activePage === 'dashboard' && mainChart.bars.length && mkt.isOpen) {
+      mainChart.render();
+    }
   }
-  targets.forEach((el) => { el.innerHTML = htmlBadge; el.className = clsBadge; });
+
+  // Automatically wake up or pause polling when crossing 09:00 / 15:30 IST market boundaries
+  const nowAllowed = isAutoPollPermittedNow();
+  if (lastMarketOpenFlag !== null && lastMarketOpenFlag !== nowAllowed) {
+    configurePolling();
+  }
+  lastMarketOpenFlag = nowAllowed;
 }
 updateMarketClock();
 setInterval(updateMarketClock, 1000);
@@ -771,6 +812,39 @@ function syncAutomationControlsUI() {
   setVal('cfg-peridx-sensex', spc.perIndexMode?.SENSEX || 'SINGLE_OPT');
   setChk('cfg-spread-ic-on', Boolean(spc.ironCondorEnabled));
   syncTradingListBadges();
+
+  setChk('cfg-poll-afterhours', Boolean(uiPrefs.allowAfterHoursAutoPoll));
+
+  const mkt = getIndianMarketStatus();
+  const permitted = isAutoPollPermittedNow();
+  const hdrAuto = document.getElementById('btn-hdr-auto-toggle');
+  if (hdrAuto) {
+    if (!uiPrefs.autoPollEnabled || execEngine.automationPaused) {
+      hdrAuto.textContent = 'Auto: OFF';
+      hdrAuto.className = 'hdr-mini-btn';
+    } else if (!permitted) {
+      hdrAuto.textContent = mkt.isHoliday ? 'Holiday Pause' : 'Closed Pause';
+      hdrAuto.className = 'hdr-mini-btn is-holiday';
+      hdrAuto.title = `${mkt.label} — Auto-Fetch paused automatically. Tap ↻ Fetch for manual refresh.`;
+    } else {
+      hdrAuto.textContent = `Auto: ${uiPrefs.pollSeconds}s`;
+      hdrAuto.className = 'hdr-mini-btn is-on';
+      hdrAuto.title = `Streaming ${getScopedFastFetchSymbols().length} symbol(s) every ${uiPrefs.pollSeconds}s`;
+    }
+  }
+
+  const latPill = document.getElementById('hdr-latency-pill');
+  if (latPill) {
+    if (Number.isFinite(state.lastLatencyMs)) {
+      const symsCnt = getScopedFastFetchSymbols().length;
+      latPill.textContent = `${state.lastLatencyMs}ms · ${symsCnt}s`;
+      latPill.className = `badge num ${state.lastLatencyMs <= 350 ? 'b-bull' : state.lastLatencyMs <= 700 ? 'b-warn' : 'b-bear'}`;
+      latPill.title = `Scoped Fetch: ${symsCnt} symbol(s) · Total ${state.lastLatencyMs}ms`;
+    } else {
+      latPill.textContent = `${getScopedFastFetchSymbols().length} syms`;
+      latPill.className = 'badge b-neutral num';
+    }
+  }
 
   const ind = document.getElementById('auto-live-indicator');
   const stTxt = document.getElementById('auto-poll-status');
@@ -1366,29 +1440,134 @@ function syncMainChart(resetView = false) {
 }
 
 // ---------- Global Live Ticker Strip ----------
-function renderLiveTicker() {
-  const strip = document.getElementById('live-ticker-strip');
-  if (!strip) return;
-  const symbols = Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, ...state.watchlist]));
-  const streaming = isDemoActive() ? demoEngine.playing : (uiPrefs.autoPollEnabled && !execEngine.automationPaused);
-  const tagHtml = `<span id="ticker-live-tag" class="ticker-live-tag ${streaming ? '' : 'is-paused'}">${streaming ? '<span class="pulse-dot"></span>' : ''}<span>${isDemoActive() ? 'DEMO' : (streaming ? `LIVE ${uiPrefs.pollSeconds}s` : 'PAUSED')}</span></span>`;
+/**
+ * Returns ONLY the exact set of symbols the user actively tracks (Active Chart + TradeList + Header Watchlist + Open Trade Underlyings).
+ * Eliminates fetching 14+ unused symbols every second so Worker latency drops below 250ms!
+ */
+function getScopedFastFetchSymbols() {
+  const openUnderlyings = activeTM().getOpenTrades().map((t) => t.underlying || t.instrument).filter((s) => Boolean(getInstrumentBySymbol(s)));
+  const combined = Array.from(new Set([
+    ...(uiPrefs.tradingInstruments || []),
+    ...(state.watchlist || []),
+    state.activeSymbol,
+    ...openUnderlyings
+  ])).filter((s) => Boolean(getInstrumentBySymbol(s)));
+  return combined.length ? combined : ['NIFTY', 'SENSEX'];
+}
 
-  strip.innerHTML = tagHtml + symbols.map((sym) => {
+function renderLiveTicker() {
+  const itemsEl = document.getElementById('hdr-wl-items');
+  if (!itemsEl) return;
+  const symbols = getScopedFastFetchSymbols();
+  const tradeSet = new Set(uiPrefs.tradingInstruments || []);
+  const mkt = getIndianMarketStatus();
+  const streaming = isDemoActive() ? demoEngine.playing : (uiPrefs.autoPollEnabled && !execEngine.automationPaused && isAutoPollPermittedNow());
+
+  const tagLabel = isDemoActive()
+    ? 'DEMO'
+    : (streaming ? `LIVE ${uiPrefs.pollSeconds}s` : (mkt.isHoliday ? 'HOLIDAY' : (!mkt.isAutoFetchAllowed && uiPrefs.autoPollEnabled ? 'CLOSED' : 'PAUSED')));
+  const tagHtml = `<span id="ticker-live-tag" class="ticker-live-tag ${streaming ? '' : 'is-paused'}">${streaming ? '<span class="pulse-dot"></span>' : ''}<span>${tagLabel}</span></span>`;
+
+  itemsEl.innerHTML = tagHtml + symbols.map((sym) => {
     const q = (isDemoActive() && sym === demoEngine.symbol)
       ? demoEngine.getQuoteSnapshot()
       : state.marketQuotes.get(sym);
     const chgCls = (q?.change ?? 0) >= 0 ? 'bull' : 'bear';
     const activeCls = sym === state.activeSymbol ? 'active' : '';
+    const isTrade = tradeSet.has(sym);
     return `
-      <button class="ticker-item ${activeCls}" data-ticker-sym="${sym}">
+      <button class="ticker-item ${activeCls}" data-ticker-sym="${sym}" title="${isTrade ? 'Active TradeList Index Spot' : 'Header Watchlist'} — Click to view chart">
+        <span class="wl-role-dot ${isTrade ? 'is-trade' : 'is-watch'}">${isTrade ? 'T' : 'W'}</span>
         <strong>${sym}</strong>
         <span class="num" data-tk-px style="font-weight:700;">${Number.isFinite(q?.ltp) ? q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</span>
         <span class="num ${q?.changePct != null ? chgCls : 'muted'}" data-tk-chg style="font-size:10.5px;">${q?.changePct != null ? `${q.changePct >= 0 ? '+' : ''}${q.changePct}%` : '--'}</span>
       </button>`;
   }).join('');
 
-  strip.querySelectorAll('[data-ticker-sym]').forEach((b) => {
+  itemsEl.querySelectorAll('[data-ticker-sym]').forEach((b) => {
     b.onclick = () => selectActiveSymbol(b.dataset.tickerSym, { autoFetch: true });
+  });
+}
+
+/**
+ * 1-Tap Header Watchlist & Tradelist Manager Modal:
+ * Add or remove Stocks/Indices from Header Watchlist AND toggle TradeList Index Spots in one screen.
+ * Keeps Worker fetch scoped ONLY to your chosen symbols for maximum speed!
+ */
+function openHeaderWatchlistManager() {
+  const renderListHtml = (filter = '') => {
+    const q = filter.trim().toUpperCase();
+    const list = INSTRUMENT_MASTER.filter((i) => i.yahoo && (!q || i.symbol.includes(q) || i.name.toUpperCase().includes(q)));
+    return list.map((inst) => {
+      const inWL = state.watchlist.includes(inst.symbol);
+      const isIdx = isTradableIndexSpot(inst.symbol);
+      const inTL = (uiPrefs.tradingInstruments || []).includes(inst.symbol);
+      return `
+        <div class="row" style="padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
+          <div>
+            <strong>${inst.symbol}</strong>
+            <span class="badge b-neutral" style="margin-left:4px;">${inst.category}</span>
+            <div class="muted" style="font-size:10.5px;">${inst.name} · ${inst.exchange}</div>
+          </div>
+          <div class="flex" style="gap:5px;">
+            ${isIdx ? `<button class="btn btn-sm ${inTL ? 'btn-bull' : 'btn-ghost'}" data-hwl-trade="${inst.symbol}">${inTL ? '✓ TradeList' : '+ Trade'}</button>` : ''}
+            <button class="btn btn-sm ${inWL ? '' : 'btn-ghost'}" data-hwl-watch="${inst.symbol}">${inWL ? '★ Watching' : '+ Watch'}</button>
+          </div>
+        </div>`;
+    }).join('');
+  };
+
+  openModal('Header Watchlist & Tradelist (Fast Scoped Fetch)', `
+    <p class="muted" style="font-size:11.5px;margin-bottom:6px;">
+      Only instruments checked in your <strong>TradeList (T)</strong> or <strong>Header Watchlist (W)</strong> are polled by the Worker — keeping latency ultra-fast (&lt;250ms). Currently fetching <strong class="num" id="hwl-count-lbl">${getScopedFastFetchSymbols().length}</strong> symbol(s).
+    </p>
+    <input id="hwl-search-inp" class="inp" placeholder="Search NIFTY, SENSEX, RELIANCE, HDFCBANK..." style="margin-bottom:8px;" />
+    <div id="hwl-list-wrap" style="max-height:330px;overflow-y:auto;">${renderListHtml('')}</div>
+  `, `
+    <button class="btn btn-sm btn-ghost" id="btn-hwl-fetch-now">↻ Fetch Selected Now</button>
+    <button class="btn btn-sm" data-close-modal="modal-generic">Done</button>
+  `);
+
+  const bindButtons = () => {
+    const wrap = document.getElementById('hwl-list-wrap');
+    if (!wrap) return;
+    wrap.querySelectorAll('[data-hwl-watch]').forEach((b) => {
+      b.onclick = () => {
+        const sym = b.dataset.hwlWatch;
+        state.watchlist = state.watchlist.includes(sym) ? state.watchlist.filter((s) => s !== sym) : [...state.watchlist, sym];
+        localStorage.setItem('st_watchlist', JSON.stringify(state.watchlist));
+        wrap.innerHTML = renderListHtml(document.getElementById('hwl-search-inp')?.value || '');
+        const cEl = document.getElementById('hwl-count-lbl');
+        if (cEl) cEl.textContent = String(getScopedFastFetchSymbols().length);
+        bindButtons();
+        renderLiveTicker();
+        syncAutomationControlsUI();
+      };
+    });
+    wrap.querySelectorAll('[data-hwl-trade]').forEach((b) => {
+      b.onclick = () => {
+        const sym = b.dataset.hwlTrade;
+        const cur = uiPrefs.tradingInstruments || [];
+        const next = cur.includes(sym) ? cur.filter((s) => s !== sym) : [...cur, sym];
+        updateTradingInstruments(next);
+        wrap.innerHTML = renderListHtml(document.getElementById('hwl-search-inp')?.value || '');
+        const cEl = document.getElementById('hwl-count-lbl');
+        if (cEl) cEl.textContent = String(getScopedFastFetchSymbols().length);
+        bindButtons();
+        renderLiveTicker();
+      };
+    });
+  };
+  bindButtons();
+
+  document.getElementById('hwl-search-inp')?.addEventListener('input', (e) => {
+    const wrap = document.getElementById('hwl-list-wrap');
+    if (wrap) { wrap.innerHTML = renderListHtml(e.target.value); bindButtons(); }
+  });
+  document.getElementById('btn-hwl-fetch-now')?.addEventListener('click', async () => {
+    closeModal('modal-generic');
+    await runLiveQuoteTick({ manual: true });
+    showToast({ type: 'NEW_SIGNAL', title: 'Watchlist Refreshed', body: `Fetched ${getScopedFastFetchSymbols().length} symbol(s) in ${state.lastLatencyMs ?? '--'}ms.` });
   });
 }
 
@@ -1445,7 +1624,7 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
   if (actQ && Number.isFinite(actQ.ltp) && !isDemoActive()) {
     state.ltp = actQ.ltp;
     if (state.activePage === 'dashboard') {
-      mainChart.updateLiveTick(actQ.ltp);
+      mainChart.updateLiveTick(actQ.ltp, actQ.updatedAt || Date.now(), getIndianMarketStatus().isOpen);
       renderCleanLevelsPanel();
     } else if (state.activePage === 'signals') {
       const ltpPill = document.getElementById('sig-live-ltp-pill');
@@ -1582,7 +1761,7 @@ async function reconcileFromCloudOnResume() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     reconcileFromCloudOnResume();
-    if (uiPrefs.autoPollEnabled && !isDemoActive()) runLiveQuoteTick(true);
+    if (uiPrefs.autoPollEnabled && !isDemoActive() && isAutoPollPermittedNow()) runLiveQuoteTick({ manual: false });
   }
 });
 window.addEventListener('focus', () => {
@@ -2043,6 +2222,63 @@ function renderDashboard() {
     rejEl.textContent = `No evaluated bars for ${state.activeSymbol}. Click Fetch & Evaluate, Import CSV, or switch to Demo Mode.`;
   }
 
+
+  // Subtab 1B: Signal Prediction vs. Actual Outcome Scorecard
+  const scKpis = document.getElementById('sig-scorecard-kpis');
+  const scTbody = document.getElementById('sig-scorecard-tbody');
+  if (scKpis && scTbody) {
+    const evalBars = isDemoActive() ? demoEngine.getVisibleBars() : (state.barsBySymbol.get(state.activeSymbol)?.bars5m || []);
+    const allRawSigs = state.engines.supertrend ? (stRes?.signals || []) : [];
+    const scRes = evaluateSignalsPredictionVsActual(allRawSigs, evalBars, { eodSquareOff: true });
+    const sm = scRes.summary;
+
+    scKpis.innerHTML = [
+      { lbl: 'Signals Evaluated', val: String(sm.total), sub: `${sm.resolved} resolved · ${sm.active} active` },
+      { lbl: 'T1+ Target Hit %', val: `${sm.accuracyPct}%`, cls: sm.accuracyPct >= 50 ? 'bull' : 'warn', sub: `${sm.t1PlusHits} reached T1+` },
+      { lbl: 'Direction Accuracy', val: `${sm.dirWinPct}%`, cls: sm.dirWinPct >= 55 ? 'bull' : 'warn', sub: 'Favorable move ≥ 0.6R' },
+      { lbl: 'T1 / T2 / T3 / SL', val: `${sm.t1PlusHits} / ${sm.t2PlusHits} / ${sm.t3Hits} / ${sm.slHits}`, sub: 'Milestone counts' },
+      { lbl: 'Avg MFE / MAE', val: `+${sm.avgMfePts} / -${sm.avgMaePts}`, cls: sm.avgMfePts > sm.avgMaePts ? 'bull' : 'bear', sub: 'Avg favorable vs drawdown' },
+      { lbl: 'Actual Net Pts', val: `${sm.netActualPts >= 0 ? '+' : ''}${sm.netActualPts}`, cls: sm.netActualPts >= 0 ? 'bull' : 'bear', sub: 'Spot pts (T1→BE, T2→T1)' }
+    ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+
+    if (!scRes.rows.length) {
+      scTbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals in loaded 5m dataset yet. Tap <strong>Fetch &amp; Evaluate</strong> or upload a CSV to compare Predictions vs. Actual Outcomes.</td></tr>';
+    } else {
+      scTbody.innerHTML = scRes.rows.map((r) => `
+        <tr>
+          <td class="num"><strong>${fmtISTDateTime(r.timestamp)}</strong></td>
+          <td><strong>${r.instrument}</strong></td>
+          <td>
+            <span class="badge ${r.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${r.tier} ${r.direction} (${r.optionBias})</span>
+            <div class="muted" style="font-size:10px;">${r.setup} · ${escapeHtml(r.quality)}</div>
+          </td>
+          <td class="num">
+            E <strong>${r.predictedEntry}</strong> · SL <span class="bear">${r.predictedSL}</span>
+            <div class="bull" style="font-size:10px;">T1 ${r.predictedT1} / T2 ${r.predictedT2} / T3 ${r.predictedT3}</div>
+          </td>
+          <td><span class="badge ${r.badgeCls}">${r.outcome}</span><div class="muted" style="font-size:10px;">Peak: ${r.highestTarget}</div></td>
+          <td class="num">${r.actualExitPrice}</td>
+          <td class="num ${r.actualPts >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">
+            ${r.actualPts >= 0 ? '+' : ''}${r.actualPts} pts
+            <div style="font-size:10px;">${r.actualR >= 0 ? '+' : ''}${r.actualR}R</div>
+          </td>
+          <td class="num">
+            <span class="bull">+${r.mfePts}</span> / <span class="bear">-${r.maePts}</span>
+          </td>
+          <td class="num muted">${r.durationMin}m${r.timeToT1Min != null ? `<div class="bull" style="font-size:10px;">T1 in ${r.timeToT1Min}m</div>` : ''}</td>
+          <td><button class="btn btn-sm btn-ghost" data-sc-chart="${r.timestamp}" data-sc-sym="${r.instrument}">Chart</button></td>
+        </tr>`).join('');
+
+      scTbody.querySelectorAll('[data-sc-chart]').forEach((b) => {
+        b.onclick = async () => {
+          navigateTo('dashboard');
+          await selectActiveSymbol(b.dataset.scSym, { autoFetch: false });
+          mainChart.focusTimestamp(Number(b.dataset.scChart));
+        };
+      });
+    }
+  }
+
   const pb = isDemoActive() ? demoEngine.playbook : state.playbook;
   const sw = isDemoActive() ? demoEngine.swings : state.swings;
   const clData = isDemoActive() ? demoEngine.cleanLevels : state.cleanLevels;
@@ -2430,6 +2666,43 @@ function bindOcMirroredScroll() {
   hdrCall.addEventListener('scroll', () => syncFromCall(hdrCall), { passive: true });
   putPane.addEventListener('scroll', () => syncFromPut(putPane), { passive: true });
   hdrPut.addEventListener('scroll', () => syncFromPut(hdrPut), { passive: true });
+
+  // PC Mouse Drag-to-Pan Horizontally + Shift+MouseWheel on Call/Put Panes!
+  const attachDesktopPan = (pane, isCall) => {
+    let dragging = false, startX = 0, startScroll = 0, moved = false;
+    pane.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      dragging = true; moved = false; startX = e.clientX; startScroll = pane.scrollLeft;
+      pane.classList.add('is-panning');
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      if (Math.abs(dx) > 4) moved = true;
+      if (moved) pane.scrollLeft = startScroll - dx;
+    });
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      pane.classList.remove('is-panning');
+      if (moved) {
+        // Suppress accidental click right after dragging on PC
+        const blockClick = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+        pane.addEventListener('click', blockClick, { capture: true, once: true });
+        setTimeout(() => pane.removeEventListener('click', blockClick, { capture: true }), 50);
+      }
+    });
+    pane.addEventListener('wheel', (e) => {
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaX) > 0 ? e.deltaX : e.deltaY;
+        const stepDelta = isCall ? -delta : delta;
+        setOcMirrorOffset(state.ocScrollOffset + stepDelta, false);
+      }
+    }, { passive: false });
+  };
+  attachDesktopPan(callPane, true);
+  attachDesktopPan(putPane, false);
 }
 
 function setOcMirrorOffset(offsetPx, smooth = false) {
@@ -3449,7 +3722,7 @@ function renderSignals() {
   if (ltpPill) ltpPill.textContent = `${state.activeSymbol} LTP: ${Number.isFinite(curLtp) ? curLtp.toFixed(2) : '--'}`;
 
   // Sub-tab visibility
-  ['confirmed', 'playbook', 'swing'].forEach((tab) => {
+  ['confirmed', 'scorecard', 'playbook', 'swing'].forEach((tab) => {
     document.getElementById(`sig-pane-${tab}`)?.classList.toggle('hidden', state.activeSignalSubtab !== tab);
     document.querySelector(`[data-sigtab="${tab}"]`)?.classList.toggle('on', state.activeSignalSubtab === tab);
   });
@@ -4727,7 +5000,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.1.0)',
+    'Complete Operations & User Manual (v3.2.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -4737,7 +5010,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.1.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.2.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -4820,13 +5093,23 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
 let quoteTimer = null;
 let candleTimer = null;
 
-async function runLiveQuoteTick(forceAll = false) {
+async function runLiveQuoteTick(arg = false) {
+  const opts = typeof arg === 'object' && arg !== null
+    ? arg
+    : { manual: Boolean(arg), includeOverview: false };
+  const isManual = Boolean(opts.manual);
   if (isDemoActive() || state.quoteInFlight) return;
-  if (!forceAll && document.visibilityState !== 'visible') return;
+  if (!isManual && document.visibilityState !== 'visible') return;
+  // Holiday & Market-Hours Guard: automatic background ticks NEVER fire outside market hours or on holidays!
+  if (!isManual && !isAutoPollPermittedNow()) return;
 
   state.quoteInFlight = true;
   try {
-    const syms = Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, state.activeSymbol, ...state.watchlist]));
+    // Ultra-Fast Scoped Fetch: ONLY fetch added Watchlist + TradeList + Active Symbol (unless user clicked Refresh All Overview)
+    const syms = opts.includeOverview
+      ? Array.from(new Set([...MARKET_OVERVIEW_SYMBOLS, ...getScopedFastFetchSymbols()]))
+      : getScopedFastFetchSymbols();
+
     const res = await fetchBatchQuotes(state.workerUrl, syms, {
       apiSecret: state.workerApiKey,
       useAngel: uiPrefs.dataAdapter === 'ANGEL_WORKER',
@@ -4841,6 +5124,7 @@ async function runLiveQuoteTick(forceAll = false) {
 
       const updated = [];
       let tradeStateChanged = false;
+      const mktOpen = getIndianMarketStatus().isOpen;
 
       for (const [sym, q] of Object.entries(res.quotes)) {
         const prev = state.marketQuotes.get(sym);
@@ -4850,8 +5134,7 @@ async function runLiveQuoteTick(forceAll = false) {
         state.marketQuotes.set(sym, { ...q, tickDir });
         updated.push(sym);
 
-        // Live-evaluate open positions (Stocks & Paper Index Options) on every 0.5s/1s tick
-        if (uiPrefs.autoMonitorTrades && Number.isFinite(q.ltp)) {
+        if (uiPrefs.autoMonitorTrades && Number.isFinite(q.ltp) && (mktOpen || isManual)) {
           if (markAndTrailOpenTrades(sym, q.ltp)) tradeStateChanged = true;
         }
       }
@@ -4869,10 +5152,10 @@ async function runLiveQuoteTick(forceAll = false) {
 
 function scheduleNextQuoteTick() {
   if (quoteTimer) { clearTimeout(quoteTimer); quoteTimer = null; }
-  if (!uiPrefs.autoPollEnabled || isDemoActive() || execEngine.automationPaused) return;
+  if (!uiPrefs.autoPollEnabled || isDemoActive() || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
   const intervalMs = Math.max(500, Math.round((Number(uiPrefs.pollSeconds) || 1) * 1000));
   quoteTimer = setTimeout(async () => {
-    await runLiveQuoteTick(false);
+    await runLiveQuoteTick({ manual: false });
     scheduleNextQuoteTick();
   }, intervalMs);
 }
@@ -4883,16 +5166,13 @@ function configurePolling() {
   syncAutomationControlsUI();
   renderLiveTicker();
 
-  if (uiPrefs.autoPollEnabled && !isDemoActive() && !execEngine.automationPaused) {
-    // 1. Sub-second / 1s non-overlapping fast live quote stream
+  if (uiPrefs.autoPollEnabled && !isDemoActive() && !execEngine.automationPaused && isAutoPollPermittedNow()) {
     scheduleNextQuoteTick();
-    // 2. Full 5m/60m/1d OHLC + Supertrend & Clean Levels sync every 15s (non-repainting)
     let wlRoundRobinIdx = 0;
     candleTimer = setInterval(async () => {
-      if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused) return;
+      if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
       try {
         await fetchInstrumentData(state.activeSymbol, true, true);
-        // Evaluate every selected Index Spot in the Trading Instruments list on the 15s automation cycle
         const tradeSpots = uiPrefs.tradingInstruments.filter((s) => s !== state.activeSymbol);
         if (tradeSpots.length) {
           const nextSym = tradeSpots[wlRoundRobinIdx % tradeSpots.length];
@@ -4953,6 +5233,34 @@ document.getElementById('btn-quick-pause-auto')?.addEventListener('click', () =>
   renderAll();
 });
 
+
+// Header Watchlist / Tradelist Controls
+document.getElementById('btn-hdr-wl-manage')?.addEventListener('click', openHeaderWatchlistManager);
+document.getElementById('btn-hdr-manual-refresh')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-hdr-manual-refresh');
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    await runLiveQuoteTick({ manual: true });
+    await fetchInstrumentData(state.activeSymbol, true, false).catch(() => {});
+    renderAll();
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Fetch Complete', body: `Updated ${getScopedFastFetchSymbols().length} symbol(s) in ${state.lastLatencyMs ?? '--'}ms` });
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Fetch'; }
+  }
+});
+document.getElementById('btn-hdr-auto-toggle')?.addEventListener('click', () => {
+  uiPrefs.autoPollEnabled = !uiPrefs.autoPollEnabled;
+  saveUIPrefs();
+  configurePolling();
+  syncSettingsInputs();
+  const mkt = getIndianMarketStatus();
+  if (uiPrefs.autoPollEnabled && !isAutoPollPermittedNow()) {
+    showToast({ type: 'NEW_SIGNAL', title: `${mkt.label} — Auto-Fetch Armed`, body: `Auto-polling stays paused until ${mkt.nextOpen}. Tap ↻ Fetch for manual refresh anytime.` });
+  } else if (uiPrefs.autoPollEnabled && !isDemoActive()) {
+    runLiveQuoteTick({ manual: true });
+  }
+});
+
 // Chart toolbar controls
 document.getElementById('chart-sym-select')?.addEventListener('change', (e) => selectActiveSymbol(e.target.value, { autoFetch: true }));
 document.getElementById('chart-sym-search')?.addEventListener('input', () => populateSymbolDropdown());
@@ -5010,7 +5318,7 @@ async function handleManualFetch() {
 }
 document.getElementById('btn-run-fetch')?.addEventListener('click', handleManualFetch);
 document.getElementById('mob-btn-fetch')?.addEventListener('click', handleManualFetch);
-document.getElementById('btn-refresh-overview')?.addEventListener('click', async () => { await runLiveQuoteTick(true); runBatchedScan(MARKET_OVERVIEW_SYMBOLS); });
+document.getElementById('btn-refresh-overview')?.addEventListener('click', async () => { await runLiveQuoteTick({ manual: true, includeOverview: true }); runBatchedScan(MARKET_OVERVIEW_SYMBOLS); });
 
 document.getElementById('csv-file')?.addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
@@ -5203,6 +5511,8 @@ document.getElementById('btn-oc-basket-exec')?.addEventListener('click', execute
 
 document.getElementById('btn-oc-scroll-call')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
 document.getElementById('btn-oc-scroll-put')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
+document.getElementById('btn-oc-scroll-in-call')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset - 150, true));
+document.getElementById('btn-oc-scroll-in-put')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset - 150, true));
 document.getElementById('oc-hdr-strike')?.addEventListener('click', () => jumpOcToSpotAndLtp(true));
 document.getElementById('btn-oc-jump-atm')?.addEventListener('click', () => jumpOcToSpotAndLtp(true));
 
@@ -5367,6 +5677,7 @@ document.getElementById('btn-save-qty')?.addEventListener('click', () => {
 
 document.getElementById('btn-save-auto')?.addEventListener('click', () => {
   uiPrefs.autoPollEnabled = document.getElementById('cfg-auto-poll').checked;
+  uiPrefs.allowAfterHoursAutoPoll = Boolean(document.getElementById('cfg-poll-afterhours')?.checked);
   uiPrefs.autoExecuteSignals = document.getElementById('cfg-auto-exec').checked;
   uiPrefs.autoMonitorTrades = document.getElementById('cfg-auto-moni').checked;
   execEngine.autoReversalEnabled = document.getElementById('cfg-auto-rev').checked;
@@ -5788,12 +6099,22 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   tradeManager.getOpenTrades().forEach((t) => {
     execEngine.paperAdapter.positions.set(t.instrument, (execEngine.paperAdapter.positions.get(t.instrument) || 0) + t.remainingQuantity);
   });
+  const bootMkt = getIndianMarketStatus();
+  splashCtrl.setProgress(52, bootMkt.isHoliday ? `Holiday (${bootMkt.holidayName}) · Auto-Fetch Paused` : (bootMkt.isOpen ? 'NSE/BSE Live · Restoring Vaults…' : `Market Closed · Next Open ${bootMkt.nextOpen}`));
   syncSettingsInputs();
   renderAll();
   if (state.workerUrl) { verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }); }
   refreshWakeLock();
-  // Immediately populate all 6 Indian indices + Watchlist on open (no stuck '-- --')
-  await runLiveQuoteTick(true);
-  fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
+  splashCtrl.setProgress(80, bootMkt.isOpen ? 'Streaming Scoped Watchlist & Chart…' : 'Loading Last Session Snapshot…');
+  // One fast scoped snapshot on open (so chart & header aren't blank), then auto-poll ONLY if market is live!
+  if (bootMkt.isAutoFetchAllowed || uiPrefs.allowAfterHoursAutoPoll) {
+    await runLiveQuoteTick({ manual: true });
+    fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
+  } else {
+    // Holiday/After-hours: do NOT spam auto-poll; just load cached bars or 1 quick snapshot on manual click
+    if (state.barsBySymbol.has(state.activeSymbol)) syncMainChart(true);
+  }
   configurePolling();
+  splashCtrl.setProgress(100, 'Workstation Ready');
+  setTimeout(() => splashCtrl.hide(), 520);
 });

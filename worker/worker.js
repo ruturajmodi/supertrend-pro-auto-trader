@@ -18,6 +18,39 @@ const INDEX_META = {
   MIDCPNIFTY: { yahoo: 'NIFTY_MID_SELECT.NS',  exchange: 'NSE', fnoExch: 'NFO', lotSize: 120, strikeStep: 25 }
 };
 
+
+const INDIAN_MARKET_HOLIDAYS = {
+  '2026-01-26': 'Republic Day', '2026-03-03': 'Holi', '2026-03-26': 'Shri Ram Navami',
+  '2026-03-31': 'Shri Mahavir Jayanti', '2026-04-03': 'Good Friday', '2026-04-14': 'Ambedkar Jayanti',
+  '2026-05-01': 'Maharashtra Day', '2026-05-28': 'Bakri Id', '2026-06-26': 'Muharram',
+  '2026-09-14': 'Ganesh Chaturthi', '2026-10-02': 'Gandhi Jayanti', '2026-10-20': 'Dussehra',
+  '2026-11-10': 'Diwali-Balipratipada', '2026-11-24': 'Guru Nanak Jayanti', '2026-12-25': 'Christmas',
+  '2027-01-26': 'Republic Day', '2027-03-06': 'Mahashivratri', '2027-03-22': 'Holi',
+  '2027-03-26': 'Good Friday', '2027-04-14': 'Ambedkar Jayanti', '2027-04-15': 'Shri Ram Navami',
+  '2027-04-19': 'Mahavir Jayanti', '2027-05-01': 'Maharashtra Day', '2027-05-18': 'Bakri Id',
+  '2027-06-16': 'Muharram', '2027-08-15': 'Independence Day', '2027-09-04': 'Ganesh Chaturthi',
+  '2027-10-02': 'Gandhi Jayanti', '2027-10-10': 'Dussehra', '2027-10-29': 'Diwali-Balipratipada',
+  '2027-11-14': 'Guru Nanak Jayanti', '2027-12-25': 'Christmas'
+};
+const SYMBOL_QUOTE_CACHE = new Map(); // yahooSym -> { ts, data }
+const SYMBOL_CACHE_TTL_MS = 900;
+const YAHOO_TO_ANGEL = {
+  '^NSEI': { ex: 'NSE', tok: '99926000' },
+  '^NSEBANK': { ex: 'NSE', tok: '99926009' },
+  'NIFTY_FIN_SERVICE.NS': { ex: 'NSE', tok: '99926037' },
+  '^BSESN': { ex: 'BSE', tok: '99919000' },
+  'NIFTY_MID_SELECT.NS': { ex: 'NSE', tok: '99926074' },
+  '^INDIAVIX': { ex: 'NSE', tok: '99926017' },
+  'RELIANCE.NS': { ex: 'NSE', tok: '2885' },
+  'HDFCBANK.NS': { ex: 'NSE', tok: '1333' },
+  'ICICIBANK.NS': { ex: 'NSE', tok: '4963' },
+  'INFY.NS': { ex: 'NSE', tok: '1594' },
+  'TCS.NS': { ex: 'NSE', tok: '11536' },
+  'SBIN.NS': { ex: 'NSE', tok: '3045' },
+  'AXISBANK.NS': { ex: 'NSE', tok: '5900' },
+  'LT.NS': { ex: 'NSE', tok: '11483' }
+};
+
 const QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
 const SCRIP_CACHE = new Map();
@@ -321,9 +354,20 @@ async function fetchYahooBars(ySym, interval = '5m', range = '5d') {
   };
 }
 
-async function fetchYahooFastQuote(ySym) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=1d&interval=1m`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+async function fetchYahooFastQuote(ySym, bypassCache = false) {
+  if (!bypassCache) {
+    const hit = SYMBOL_QUOTE_CACHE.get(ySym);
+    if (hit && (Date.now() - hit.ts) < SYMBOL_CACHE_TTL_MS) return hit.data;
+  }
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 2200);
+  let res;
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?range=1d&interval=1m&includePrePost=false`;
+    res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal });
+  } finally {
+    clearTimeout(tid);
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();
   const r0 = json?.chart?.result?.[0];
@@ -335,7 +379,7 @@ async function fetchYahooFastQuote(ySym) {
   const prevClose = Number(meta.chartPreviousClose ?? meta.previousClose ?? ltp);
   const change = Number.isFinite(ltp) && Number.isFinite(prevClose) ? Number((ltp - prevClose).toFixed(2)) : null;
   const changePct = Number.isFinite(change) && prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : null;
-  return {
+  const out = {
     yahoo: ySym,
     ltp: Number.isFinite(ltp) ? ltp : null,
     prevClose: Number.isFinite(prevClose) ? prevClose : null,
@@ -343,6 +387,8 @@ async function fetchYahooFastQuote(ySym) {
     volume: vols.length ? vols[vols.length - 1] : (Number(meta.regularMarketVolume) || 0),
     marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : Date.now()
   };
+  SYMBOL_QUOTE_CACHE.set(ySym, { ts: Date.now(), data: out });
+  return out;
 }
 
 async function fetchAngelBatchQuotes(env, exchangeTokens) {
@@ -579,9 +625,11 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
  */
 async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   const ist = new Date(Date.now() + 19800000);
+  const dateKey = ist.toISOString().slice(0, 10);
+  const holidayName = INDIAN_MARKET_HOLIDAYS[dateKey] || null;
   const dow = ist.getUTCDay();
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  const isMarketOpen = dow >= 1 && dow <= 5 && mins >= 560 && mins <= 925; // 09:20 - 15:25 IST
+  const isMarketOpen = !holidayName && dow >= 1 && dow <= 5 && mins >= 560 && mins <= 925; // 09:20 - 15:25 IST
 
   const cloudCfg = await kvGet(env, 'cloud_auto_config', {
     enabled: true,
@@ -611,7 +659,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   }
 
   if (!isMarketOpen && !manualTrigger) {
-    report.note = 'Outside NSE/BSE market hours (09:20–15:25 IST). Sleeping.';
+    report.note = holidayName ? `NSE/BSE Holiday (${holidayName}). Auto-trading paused.` : 'Outside NSE/BSE market hours (09:20–15:25 IST). Sleeping.';
     await kvSet(env, 'cloud_auto_status', report);
     return report;
   }
@@ -1245,7 +1293,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.1.0',
+        version: '3.2.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1262,19 +1310,73 @@ export default {
       }), { status: 200, headers: cors });
     }
 
-    // Public read-only fast batch quotes
+    // Ultra-Fast Scoped Batch Quotes (1-call Angel One if authenticated, else cached parallel Yahoo with 2.2s timeout)
     if (u.pathname === '/api/quotes' && request.method === 'GET') {
-      const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^NSEBANK,NIFTY_FIN_SERVICE.NS,^BSESN,^INDIAVIX')
-        .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
+      const tStart = Date.now();
+      const rawSyms = (u.searchParams.get('symbols') || '^NSEI,^BSESN')
+        .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 15);
+      const force = u.searchParams.get('manual') === '1';
       const cacheKey = rawSyms.join(',');
-      const cached = QUOTE_CACHE.get(cacheKey);
-      if (cached && (Date.now() - cached.ts) < QUOTE_CACHE_TTL_MS) {
-        return new Response(JSON.stringify({ ...cached.payload, cached: true }), { status: 200, headers: cors });
+      if (!force) {
+        const cached = QUOTE_CACHE.get(cacheKey);
+        if (cached && (Date.now() - cached.ts) < 600) {
+          return new Response(JSON.stringify({ ...cached.payload, cached: true, workerLatencyMs: Date.now() - tStart }), { status: 200, headers: cors });
+        }
       }
-      const settled = await Promise.allSettled(rawSyms.map((s) => fetchYahooFastQuote(s)));
+
+      // Fast Path 1: Single HTTP POST via Angel One SmartAPI if authenticated & all symbols mapped
       const quotes = {};
-      settled.forEach((res, idx) => { if (res.status === 'fulfilled') quotes[rawSyms[idx]] = res.value; });
-      const payload = { ok: true, source: 'WORKER (Yahoo Fast)', quotes, timestamp: Date.now() };
+      const missingSyms = [];
+      const jwt = await getAngelJwt(env);
+      if (env?.ANGEL_API_KEY && jwt) {
+        const exchTokens = {};
+        const tokToYahoo = new Map();
+        for (const ySym of rawSyms) {
+          const m = YAHOO_TO_ANGEL[ySym];
+          if (m) {
+            if (!exchTokens[m.ex]) exchTokens[m.ex] = [];
+            exchTokens[m.ex].push(m.tok);
+            tokToYahoo.set(m.tok, ySym);
+          } else {
+            missingSyms.push(ySym);
+          }
+        }
+        if (tokToYahoo.size > 0) {
+          try {
+            const fetched = await fetchAngelBatchQuotes(env, exchTokens);
+            if (Array.isArray(fetched) && fetched.length) {
+              for (const q of fetched) {
+                const ySym = tokToYahoo.get(String(q.symbolToken));
+                if (!ySym) continue;
+                const ltp = Number(q.ltp);
+                const prevClose = Number(q.close || ltp);
+                const change = Number((ltp - prevClose).toFixed(2));
+                const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+                quotes[ySym] = { yahoo: ySym, ltp, prevClose, change, changePct, volume: Number(q.tradeVolume) || 0, marketTime: Date.now() };
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      // Fast Path 2: Parallel Yahoo fallback ONLY for symbols not already filled by Angel One
+      const toFetchYahoo = rawSyms.filter((s) => !quotes[s]);
+      if (toFetchYahoo.length) {
+        const settled = await Promise.allSettled(toFetchYahoo.map((s) => fetchYahooFastQuote(s, force)));
+        settled.forEach((res, idx) => { if (res.status === 'fulfilled') quotes[toFetchYahoo[idx]] = res.value; });
+      }
+
+      const srcLabel = (toFetchYahoo.length === 0 && Object.keys(quotes).length > 0)
+        ? 'WORKER (Angel One 1-Shot)'
+        : 'WORKER (Fast Scoped)';
+      const payload = {
+        ok: true,
+        source: srcLabel,
+        quotes,
+        symbolCount: Object.keys(quotes).length,
+        workerLatencyMs: Date.now() - tStart,
+        timestamp: Date.now()
+      };
       QUOTE_CACHE.set(cacheKey, { ts: Date.now(), payload });
       return new Response(JSON.stringify(payload), { status: 200, headers: cors });
     }
