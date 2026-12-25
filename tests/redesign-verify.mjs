@@ -9,7 +9,7 @@ import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
 import { runMultiModelBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
-import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks } from '../js/option-chain-engine.js';
+import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks, OC_COLUMN_DEFS, DEFAULT_OC_CUSTOMISE } from '../js/option-chain-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -132,7 +132,7 @@ assert.ok(bsCE.delta > 0.45 && bsCE.delta < 0.60, 'ATM Call Delta must be ~0.50'
 assert.ok(bsCE.theta < 0, 'Option Theta must be negative');
 
 const estChain = buildEstimatedOptionChain({ symbol: 'NIFTY', spot: 25800, strikeStep: 50, expiry: '29DEC2026', vix: 14.5 });
-assert.equal(estChain.rows.length, 17, 'Option chain must contain 17 strikes (ATM ± 8)');
+assert.equal(estChain.rows.length, 21, 'Option chain must contain 21 strikes (ATM ± 10)');
 const picked = selectStrikeByGreeks(estChain, 'LONG', { targetDelta: 0.55 });
 assert.equal(picked.ok, true);
 assert.equal(picked.optionType, 'CE');
@@ -184,7 +184,15 @@ const resManAdd = await exRevOpt.processConfirmedSignal(oldSig, nifIdx, { contra
 assert.equal(resManAdd.ok, true, 'Manual execution from broker ticket must succeed even on older signal');
 assert.equal(tmRevOpt.getOpenTrades().length, 2, 'Manual allowMultiple must open separate strike cleanly');
 
-console.log('ALL v2.7.0 REDESIGN TESTS PASSED');
+// 14. Verify Sahi-Style Option Chain Column Catalogue & Enriched Metrics (Intrinsic, Time Value, Breakeven)
+assert.ok(OC_COLUMN_DEFS.length >= 26, 'Option chain must provide full customisable column catalogue');
+assert.deepEqual(DEFAULT_OC_CUSTOMISE.columns, ['ltp', 'oi', 'oiChg', 'oiChgPct', 'delta', 'gamma', 'iv', 'theta']);
+const atmRow = estChain.rows.find((r) => r.isATM);
+assert.ok(Number.isFinite(atmRow.ce.breakeven) && atmRow.ce.breakeven > atmRow.strike, 'CE breakeven must be Strike + LTP');
+assert.ok(Number.isFinite(atmRow.ce.timeValue) && atmRow.ce.timeValue >= 0, 'CE time value must be computed');
+
+console.log('ALL v2.9.0 REDESIGN TESTS PASSED');
+
 
 
 

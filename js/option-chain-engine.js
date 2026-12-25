@@ -1,23 +1,78 @@
-// js/option-chain-engine.js — v2.6.0
-// Institutional Option Chain & Greeks Engine:
-// - Fetches real live Option Chain (LTP, OI, Volume, Bid/Ask + Delta/Gamma/Theta/Vega/IV) from Angel One SmartAPI via Worker
-// - Computes Black-Scholes Greeks & Implied Volatility when Angel One returns LTP without Greeks (e.g. BSE SENSEX)
-// - Clearly distinguishes LIVE (Angel One) vs ESTIMATED (Demo / Preview when Angel One disconnected)
-// - Selects optimal CE/PE strike strictly on Greeks (Target Delta, IV Cap, Theta Burn Guard, Liquidity)
-// - Projects Spot SL & T1/T2/T3 onto Option Premium via Delta-Gamma approximation for accurate lot sizing
+// js/option-chain-engine.js — v2.9.0
+// Broker-Grade Option Chain, Greeks & Customisable Column Engine
+// - Real Angel One SmartAPI Option Chain + Greeks via Worker
+// - Full Black-Scholes Greeks & IV solver when broker Greeks unavailable
+// - Full Customisable Column Catalogue matching Sahi/modern broker terminal:
+//   LTP, OI (K/Lots), OI Chg, OI Chg%, Delta, Gamma, IV, Theta, Vega,
+//   Ask/Ask Size, Bid/Bid Size, Open/High/Low/Prev Close, LTP Chg/%, Volume,
+//   OI Buildups (5m / 15m / 1d), Breakeven/%, Intrinsic Value, Strike PCR, Time Value.
 
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const RISK_FREE_RATE = 0.068; // ~6.8% Indian 91-day T-Bill yield
-
+const RISK_FREE_RATE = 0.068;
 const MONTHS_SHORT = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
 export const DEFAULT_GREEKS_ENTRY_CONFIG = Object.freeze({
-  targetDelta: 0.55,    // Slightly ITM / ATM sweet spot for momentum option buying
-  minDelta: 0.42,       // Avoid cheap far-OTM decay traps
-  maxDelta: 0.72,       // Avoid illiquid deep-ITM wide spreads
-  maxIV: 45,            // Reject extreme IV crush zones (%)
-  maxThetaPct: 12,      // Warn/skip if daily theta exceeds % of option premium
+  targetDelta: 0.55,
+  minDelta: 0.42,
+  maxDelta: 0.72,
+  maxIV: 45,
+  maxThetaPct: 12,
   preferAngelLive: true
+});
+
+export const OC_COLUMN_DEFS = Object.freeze([
+  // Core default columns (exact order from broker mobile terminal)
+  { id: 'ltp',         label: 'LTP',                     short: 'LTP',        cat: 'Price volume data', width: 78 },
+  { id: 'oi',          label: 'OI (in thousands)',       short: 'OI (K)',     cat: 'Price volume data', width: 76, lotLabel: 'OI (Lots)' },
+  { id: 'oiChg',       label: 'OI Chg (in thousands)',   short: 'OI Chg (K)', cat: 'Price volume data', width: 82, lotLabel: 'OI Chg (L)' },
+  { id: 'oiChgPct',    label: 'OI Chg%',                 short: 'OI Chg%',    cat: 'Price volume data', width: 70 },
+  { id: 'delta',       label: 'Delta',                   short: 'Delta',      cat: 'Greeks',            width: 62, isGreek: true },
+  { id: 'gamma',       label: 'Gamma',                   short: 'Gamma',      cat: 'Greeks',            width: 68, isGreek: true },
+  { id: 'iv',          label: 'IV',                      short: 'IV',         cat: 'Greeks',            width: 60, isGreek: true },
+  { id: 'theta',       label: 'Theta',                   short: 'Theta',      cat: 'Greeks',            width: 66, isGreek: true },
+
+  // More columns — Price volume data
+  { id: 'ask',         label: 'Ask',                     short: 'Ask',        cat: 'Price volume data', width: 72 },
+  { id: 'askSize',     label: 'Ask size (in thousands)', short: 'Ask Qty',    cat: 'Price volume data', width: 76, lotLabel: 'Ask (Lots)' },
+  { id: 'bid',         label: 'Bid',                     short: 'Bid',        cat: 'Price volume data', width: 72 },
+  { id: 'bidSize',     label: 'Bid size (in thousands)', short: 'Bid Qty',    cat: 'Price volume data', width: 76, lotLabel: 'Bid (Lots)' },
+  { id: 'high',        label: "Today's high",            short: 'High',       cat: 'Price volume data', width: 72 },
+  { id: 'ltpChg',      label: 'LTP Chg',                 short: 'LTP Chg',    cat: 'Price volume data', width: 72 },
+  { id: 'ltpChgPct',   label: 'LTP Chg%',                short: 'LTP Chg%',   cat: 'Price volume data', width: 74 },
+  { id: 'low',         label: "Today's low",             short: 'Low',        cat: 'Price volume data', width: 72 },
+  { id: 'open',        label: 'Open',                    short: 'Open',       cat: 'Price volume data', width: 72 },
+  { id: 'prevClose',   label: 'Previous close',          short: 'Prev Cls',   cat: 'Price volume data', width: 74 },
+  { id: 'volume',      label: 'Volume (in thousands)',   short: 'Vol (K)',    cat: 'Price volume data', width: 74, lotLabel: 'Vol (Lots)' },
+
+  // More columns — Greeks
+  { id: 'vega',        label: 'Vega',                    short: 'Vega',       cat: 'Greeks',            width: 64, isGreek: true },
+
+  // More columns — OI Buildups
+  { id: 'buildup15m',  label: 'OI Buildup - 15 min',     short: 'Bld 15m',    cat: 'OI Buildups',       width: 86 },
+  { id: 'buildup1d',   label: 'OI Buildup - 1 day',      short: 'Bld 1D',     cat: 'OI Buildups',       width: 86 },
+  { id: 'buildup5m',   label: 'OI Buildup - 5 min',      short: 'Bld 5m',     cat: 'OI Buildups',       width: 86 },
+
+  // More columns — Other metrics
+  { id: 'breakeven',   label: 'Breakeven',               short: 'BE',         cat: 'Other metrics',     width: 78 },
+  { id: 'breakevenPct',label: 'Breakeven%',              short: 'BE%',        cat: 'Other metrics',     width: 68 },
+  { id: 'intrinsic',   label: 'Intrinsic value',         short: 'Intrinsic',  cat: 'Other metrics',     width: 74 },
+  { id: 'strikePcr',   label: 'PCR',                     short: 'PCR',        cat: 'Other metrics',     width: 60 },
+  { id: 'timeValue',   label: 'Time value',              short: 'Time Val',   cat: 'Other metrics',     width: 74 }
+]);
+
+export const GREEK_COLUMN_IDS = ['delta', 'gamma', 'iv', 'theta', 'vega'];
+
+export const DEFAULT_OC_CUSTOMISE = Object.freeze({
+  showOiBars: true,
+  showOpenPositions: true,
+  showPctChange: true,
+  showInLots: false,
+  showOiSupportRes: true,
+  showMaxPain: true,
+  highlightItm: false,
+  showAnalytics: true,
+  sideMode: 'BOTH', // 'CALL' | 'PUT' | 'BOTH'
+  columns: ['ltp', 'oi', 'oiChg', 'oiChgPct', 'delta', 'gamma', 'iv', 'theta']
 });
 
 function normPDF(x) {
@@ -25,7 +80,6 @@ function normPDF(x) {
 }
 
 function normCDF(x) {
-  // Abramowitz & Stegun 7.1.26 approximation (max error < 7.5e-8)
   const sign = x < 0 ? -1 : 1;
   const ax = Math.abs(x) / Math.sqrt(2);
   const t = 1 / (1 + 0.3275911 * ax);
@@ -33,9 +87,6 @@ function normCDF(x) {
   return 0.5 * (1 + sign * y);
 }
 
-/**
- * Exact Black-Scholes Option Price & Greeks (Delta, Gamma, Theta/day, Vega per 1% IV).
- */
 export function calcBlackScholesGreeks({ spot, strike, dteDays, ivPct, optionType = 'CE', rate = RISK_FREE_RATE }) {
   const S = Number(spot);
   const K = Number(strike);
@@ -62,8 +113,8 @@ export function calcBlackScholesGreeks({ spot, strike, dteDays, ivPct, optionTyp
   const thetaAnnual = isCall
     ? (-(S * pdfD1 * sigma) / (2 * sqrtT) - rate * K * disc * normCDF(d2))
     : (-(S * pdfD1 * sigma) / (2 * sqrtT) + rate * K * disc * normCDF(-d2));
-  const theta = thetaAnnual / 365; // Per calendar day in ₹
-  const vega = (S * pdfD1 * sqrtT) / 100; // Per 1% IV change
+  const theta = thetaAnnual / 365;
+  const vega = (S * pdfD1 * sqrtT) / 100;
 
   return {
     price: Number(price.toFixed(2)),
@@ -75,9 +126,6 @@ export function calcBlackScholesGreeks({ spot, strike, dteDays, ivPct, optionTyp
   };
 }
 
-/**
- * Solve Implied Volatility from live Option LTP using bisection (robust across deep ITM/OTM).
- */
 export function solveImpliedVolatility({ marketPrice, spot, strike, dteDays, optionType = 'CE' }) {
   const target = Number(marketPrice);
   if (!Number.isFinite(target) || target <= 0.1) return 15;
@@ -94,11 +142,7 @@ export function solveImpliedVolatility({ marketPrice, spot, strike, dteDays, opt
   return Number(((lo + hi) / 2).toFixed(2));
 }
 
-/**
- * Generate upcoming Indian NSE/BSE expiry dates formatted as Angel One SmartAPI expects (`DDMMMYYYY`, e.g. `29DEC2026`).
- * NIFTY/BANKNIFTY/FINNIFTY -> Tuesday (dow 2), SENSEX -> Thursday (dow 4), MIDCPNIFTY -> Monday (dow 1).
- */
-export function getUpcomingExpiries(symbol = 'NIFTY', count = 4, nowMs = Date.now()) {
+export function getUpcomingExpiries(symbol = 'NIFTY', count = 5, nowMs = Date.now()) {
   const targetDow = symbol === 'SENSEX' ? 4 : symbol === 'MIDCPNIFTY' ? 1 : 2;
   const istNow = new Date(nowMs + 19800000);
   const startUtc = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
@@ -107,16 +151,18 @@ export function getUpcomingExpiries(symbol = 'NIFTY', count = 4, nowMs = Date.no
   const list = [];
   for (let offset = 0; offset < 90 && list.length < count; offset++) {
     const d = new Date(startUtc.getTime() + offset * 86400000);
-    if (offset === 0 && mins > 930) continue; // Past 15:30 IST today -> skip today's expiry
+    if (offset === 0 && mins > 930) continue;
     if (d.getUTCDay() === targetDow) {
       const dd = String(d.getUTCDate()).padStart(2, '0');
       const mmm = MONTHS_SHORT[d.getUTCMonth()];
+      const mmmTitle = mmm[0] + mmm.slice(1).toLowerCase();
       const yyyy = d.getUTCFullYear();
       const yy = String(yyyy).slice(-2);
       const dteDays = Math.max(0.35, offset + (mins < 930 ? (930 - mins) / 1440 : 0.2));
       list.push({
         angelExpiry: `${dd}${mmm}${yyyy}`,
         shortExpiry: `${dd}${mmm}${yy}`,
+        displayLabel: `${dd} ${mmmTitle}`,
         isoDate: d.toISOString().slice(0, 10),
         dteDays: Number(dteDays.toFixed(2))
       });
@@ -132,40 +178,82 @@ export function getDteFromAngelExpiry(angelExpiry, nowMs = Date.now()) {
   const yyyy = Number(angelExpiry.slice(5, 9));
   const mIdx = MONTHS_SHORT.indexOf(mmm);
   if (!Number.isFinite(dd) || mIdx < 0 || !Number.isFinite(yyyy)) return 3;
-  // 15:30 IST = 10:00 UTC
   const expUtcMs = Date.UTC(yyyy, mIdx, dd, 10, 0, 0);
   return Math.max(0.25, Number(((expUtcMs - nowMs) / 86400000).toFixed(2)));
 }
 
-/**
- * Fetch REAL Option Chain + Greeks from Angel One SmartAPI via Cloudflare Worker.
- */
-export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol, expiry, spot, strikeStep = 50, strikesEachSide = 8 }) {
+function classifyBuildup(priceChg, oiChg) {
+  if (!Number.isFinite(priceChg) || !Number.isFinite(oiChg) || oiChg === 0) return null;
+  if (priceChg >= 0 && oiChg > 0) return { label: 'Long Bld', cls: 'bull' };
+  if (priceChg < 0 && oiChg > 0) return { label: 'Short Bld', cls: 'bear' };
+  if (priceChg >= 0 && oiChg < 0) return { label: 'Short Cov', cls: 'bull' };
+  return { label: 'Long Unw', cls: 'warn' };
+}
+
+function enrichLegDerivedMetrics(leg, strike, spot, optType, pairOtherOi = null) {
+  if (!leg) return null;
+  const ltp = Number(leg.ltp);
+  const validLtp = Number.isFinite(ltp) && ltp > 0;
+  const validSpot = Number.isFinite(spot) && spot > 0;
+
+  const intrinsic = validSpot
+    ? Number((optType === 'CE' ? Math.max(0, spot - strike) : Math.max(0, strike - spot)).toFixed(2))
+    : null;
+  const timeValue = (validLtp && intrinsic !== null)
+    ? Number(Math.max(0, ltp - intrinsic).toFixed(2))
+    : null;
+  const breakeven = validLtp
+    ? Number((optType === 'CE' ? (strike + ltp) : (strike - ltp)).toFixed(2))
+    : null;
+  const breakevenPct = (breakeven !== null && validSpot)
+    ? Number((((breakeven - spot) / spot) * 100).toFixed(2))
+    : null;
+
+  const ltpChg = Number.isFinite(leg.ltpChg) ? leg.ltpChg
+    : (validLtp && Number.isFinite(leg.prevClose) ? Number((ltp - leg.prevClose).toFixed(2)) : null);
+  const ltpChgPct = Number.isFinite(leg.ltpChgPct) ? leg.ltpChgPct
+    : (ltpChg !== null && Number.isFinite(leg.prevClose) && leg.prevClose > 0 ? Number(((ltpChg / leg.prevClose) * 100).toFixed(1)) : null);
+
+  let strikePcr = null;
+  if (optType === 'CE' && Number(leg.oi) > 0 && Number(pairOtherOi) >= 0) {
+    strikePcr = Number((Number(pairOtherOi) / Number(leg.oi)).toFixed(2));
+  } else if (optType === 'PE' && Number(pairOtherOi) > 0 && Number(leg.oi) >= 0) {
+    strikePcr = Number((Number(leg.oi) / Number(pairOtherOi)).toFixed(2));
+  }
+
+  return {
+    ...leg,
+    ltpChg,
+    ltpChgPct,
+    intrinsic,
+    timeValue,
+    breakeven,
+    breakevenPct,
+    strikePcr,
+    buildup1d: classifyBuildup(ltpChg, leg.oiChg),
+    buildup15m: classifyBuildup(ltpChg, leg.oiChg15m ?? leg.oiChg),
+    buildup5m: classifyBuildup(ltpChg, leg.oiChg5m ?? leg.oiChg)
+  };
+}
+
+export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol, expiry, spot, strikeStep = 50, strikesEachSide = 10 }) {
   const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
   if (!cleanUrl) throw new Error('Cloudflare Worker URL not configured.');
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
 
   const qs = new URLSearchParams({
-    symbol,
-    expiry,
-    spot: String(spot || ''),
-    step: String(strikeStep),
-    strikes: String(strikesEachSide),
-    _t: String(Date.now())
+    symbol, expiry, spot: String(spot || ''), step: String(strikeStep), strikes: String(strikesEachSide), _t: String(Date.now())
   });
   const res = await fetch(`${cleanUrl}/api/angel/option-chain?${qs.toString()}`, { headers, cache: 'no-store' });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || `Angel One Option Chain HTTP ${res.status}`);
-  }
+  if (!res.ok || !data.ok) throw new Error(data.error || `Angel One Option Chain HTTP ${res.status}`);
 
   const refSpot = Number(data.spot) || Number(spot);
   const dteDays = getDteFromAngelExpiry(data.expiry || expiry);
 
-  // Fill any missing Greeks (e.g., BSE SENSEX where Angel optionGreek returns AB9019) using Black-Scholes solved from REAL live LTP!
   const rows = (data.rows || []).map((row) => {
-    const enrichLeg = (leg, optType) => {
+    const enrichGreeks = (leg, optType) => {
       if (!leg) return null;
       const hasBrokerGreeks = Number.isFinite(leg.delta) && Math.abs(leg.delta) > 0;
       if (hasBrokerGreeks) return { ...leg, greeksSource: 'ANGEL_ONE' };
@@ -173,23 +261,17 @@ export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol,
       if (Number.isFinite(ltp) && ltp > 0 && Number.isFinite(refSpot)) {
         const iv = Number.isFinite(leg.iv) && leg.iv > 0 ? leg.iv : solveImpliedVolatility({ marketPrice: ltp, spot: refSpot, strike: row.strike, dteDays, optionType: optType });
         const bs = calcBlackScholesGreeks({ spot: refSpot, strike: row.strike, dteDays, ivPct: iv, optionType: optType });
-        return {
-          ...leg,
-          iv: bs.iv,
-          delta: bs.delta,
-          gamma: bs.gamma,
-          theta: bs.theta,
-          vega: bs.vega,
-          greeksSource: 'BS_FROM_LIVE_LTP'
-        };
+        return { ...leg, iv: bs.iv, delta: bs.delta, gamma: bs.gamma, theta: bs.theta, vega: bs.vega, greeksSource: 'BS_FROM_LIVE_LTP' };
       }
       return leg;
     };
+    const ceBase = enrichGreeks(row.ce, 'CE');
+    const peBase = enrichGreeks(row.pe, 'PE');
     return {
       strike: row.strike,
       isATM: row.strike === data.atmStrike,
-      ce: enrichLeg(row.ce, 'CE'),
-      pe: enrichLeg(row.pe, 'PE')
+      ce: enrichLegDerivedMetrics(ceBase, row.strike, refSpot, 'CE', peBase?.oi),
+      pe: enrichLegDerivedMetrics(peBase, row.strike, refSpot, 'PE', ceBase?.oi)
     };
   });
 
@@ -210,65 +292,80 @@ export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol,
 }
 
 /**
- * Build a transparent Black-Scholes Model Option Chain (strictly labelled ESTIMATED — for Demo mode
- * or Paper Greeks planning when Angel One SmartAPI is not connected yet).
+ * Transparent Black-Scholes Model Option Chain (strictly labelled ESTIMATED when Angel One is disconnected or in Demo Mode).
+ * Notice: OI & Volume are left `null` outside Demo Mode so zero fake OI numbers are ever fabricated!
  */
-export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expiry, vix = 14.5, strikesEachSide = 8, isDemo = false }) {
+export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expiry, vix = 14.5, strikesEachSide = 10, isDemo = false, spotChange = 0 }) {
   const refSpot = Number(spot);
   if (!Number.isFinite(refSpot) || refSpot <= 0) return null;
   const atmStrike = Math.round(refSpot / strikeStep) * strikeStep;
   const expObj = expiry ? { angelExpiry: expiry, shortExpiry: expiry.slice(0, 5) + expiry.slice(-2), dteDays: getDteFromAngelExpiry(expiry) } : getUpcomingExpiries(symbol, 1)[0];
-  const baseIV = Math.max(9, Math.min(38, Number(vix) || 14.5));
+  const baseIV = Math.max(8.5, Math.min(38, Number(vix) || 14.5));
   const dteDays = expObj.dteDays;
+  const prevSpot = refSpot - (Number(spotChange) || 0);
 
   const rows = [];
   for (let k = -strikesEachSide; k <= strikesEachSide; k++) {
     const strike = atmStrike + k * strikeStep;
-    // Volatility smile skew: OTM puts slightly higher IV
     const moneyness = (strike - refSpot) / refSpot;
-    const ceIv = Number((baseIV + Math.abs(moneyness) * 35 - (moneyness < 0 ? 0.5 : 0)).toFixed(2));
-    const peIv = Number((baseIV + Math.abs(moneyness) * 42 + (moneyness < 0 ? 1.2 : 0)).toFixed(2));
+    const ceIv = Number((baseIV + Math.abs(moneyness) * 35 - (moneyness < 0 ? 0.4 : 0)).toFixed(2));
+    const peIv = Number((baseIV + Math.abs(moneyness) * 42 + (moneyness < 0 ? 1.1 : 0)).toFixed(2));
     const ceBS = calcBlackScholesGreeks({ spot: refSpot, strike, dteDays, ivPct: ceIv, optionType: 'CE' });
     const peBS = calcBlackScholesGreeks({ spot: refSpot, strike, dteDays, ivPct: peIv, optionType: 'PE' });
+    const cePrev = calcBlackScholesGreeks({ spot: prevSpot, strike, dteDays: dteDays + 0.5, ivPct: ceIv, optionType: 'CE' }).price;
+    const pePrev = calcBlackScholesGreeks({ spot: prevSpot, strike, dteDays: dteDays + 0.5, ivPct: peIv, optionType: 'PE' }).price;
 
     const spread = (px) => Math.max(0.05, Number((px * 0.0025).toFixed(2)));
+    // Only populate simulated OI in DEMO mode (never fabricate OI in Paper/Live!)
+    const bellWeight = Math.exp(-0.5 * Math.pow(k / 3.2, 2));
+    const demoCeOi = isDemo ? Math.round((1200000 + (k >= 0 ? k * 420000 : 0)) * (0.4 + bellWeight)) : null;
+    const demoPeOi = isDemo ? Math.round((1150000 + (k <= 0 ? Math.abs(k) * 410000 : 0)) * (0.4 + bellWeight)) : null;
+    const demoCeOiChg = isDemo ? Math.round(demoCeOi * (spotChange < 0 ? 0.35 : -0.12)) : null;
+    const demoPeOiChg = isDemo ? Math.round(demoPeOi * (spotChange < 0 ? -0.14 : 0.32)) : null;
+
+    const ceRaw = {
+      tradingSymbol: `${symbol}${expObj.shortExpiry}${strike}CE`,
+      symbolToken: null, strike, optionType: 'CE',
+      ltp: ceBS.price,
+      prevClose: cePrev,
+      open: cePrev,
+      high: Number((Math.max(ceBS.price, cePrev) * 1.06).toFixed(2)),
+      low: Number((Math.min(ceBS.price, cePrev) * 0.94).toFixed(2)),
+      bid: Number(Math.max(0.05, ceBS.price - spread(ceBS.price)).toFixed(2)),
+      ask: Number((ceBS.price + spread(ceBS.price)).toFixed(2)),
+      bidSize: null, askSize: null,
+      oi: demoCeOi,
+      oiChg: demoCeOiChg,
+      oiChgPct: demoCeOi ? Number(((demoCeOiChg / Math.max(1, demoCeOi - demoCeOiChg)) * 100).toFixed(0)) : null,
+      volume: isDemo ? Math.round(demoCeOi * 2.1) : null,
+      iv: ceBS.iv, delta: ceBS.delta, gamma: ceBS.gamma, theta: ceBS.theta, vega: ceBS.vega,
+      greeksSource: 'BLACK_SCHOLES_MODEL'
+    };
+
+    const peRaw = {
+      tradingSymbol: `${symbol}${expObj.shortExpiry}${strike}PE`,
+      symbolToken: null, strike, optionType: 'PE',
+      ltp: peBS.price,
+      prevClose: pePrev,
+      open: pePrev,
+      high: Number((Math.max(peBS.price, pePrev) * 1.06).toFixed(2)),
+      low: Number((Math.min(peBS.price, pePrev) * 0.94).toFixed(2)),
+      bid: Number(Math.max(0.05, peBS.price - spread(peBS.price)).toFixed(2)),
+      ask: Number((peBS.price + spread(peBS.price)).toFixed(2)),
+      bidSize: null, askSize: null,
+      oi: demoPeOi,
+      oiChg: demoPeOiChg,
+      oiChgPct: demoPeOi ? Number(((demoPeOiChg / Math.max(1, demoPeOi - demoPeOiChg)) * 100).toFixed(0)) : null,
+      volume: isDemo ? Math.round(demoPeOi * 1.9) : null,
+      iv: peBS.iv, delta: peBS.delta, gamma: peBS.gamma, theta: peBS.theta, vega: peBS.vega,
+      greeksSource: 'BLACK_SCHOLES_MODEL'
+    };
+
     rows.push({
       strike,
       isATM: strike === atmStrike,
-      ce: {
-        tradingSymbol: `${symbol}${expObj.shortExpiry}${strike}CE`,
-        symbolToken: null,
-        strike,
-        optionType: 'CE',
-        ltp: ceBS.price,
-        bid: Number(Math.max(0.05, ceBS.price - spread(ceBS.price)).toFixed(2)),
-        ask: Number((ceBS.price + spread(ceBS.price)).toFixed(2)),
-        oi: null,
-        volume: null,
-        iv: ceBS.iv,
-        delta: ceBS.delta,
-        gamma: ceBS.gamma,
-        theta: ceBS.theta,
-        vega: ceBS.vega,
-        greeksSource: 'BLACK_SCHOLES_MODEL'
-      },
-      pe: {
-        tradingSymbol: `${symbol}${expObj.shortExpiry}${strike}PE`,
-        symbolToken: null,
-        strike,
-        optionType: 'PE',
-        ltp: peBS.price,
-        bid: Number(Math.max(0.05, peBS.price - spread(peBS.price)).toFixed(2)),
-        ask: Number((peBS.price + spread(peBS.price)).toFixed(2)),
-        oi: null,
-        volume: null,
-        iv: peBS.iv,
-        delta: peBS.delta,
-        gamma: peBS.gamma,
-        theta: peBS.theta,
-        vega: peBS.vega,
-        greeksSource: 'BLACK_SCHOLES_MODEL'
-      }
+      ce: enrichLegDerivedMetrics(ceRaw, strike, refSpot, 'CE', peRaw.oi),
+      pe: enrichLegDerivedMetrics(peRaw, strike, refSpot, 'PE', ceRaw.oi)
     });
   }
 
@@ -276,7 +373,7 @@ export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expir
   return {
     ok: true,
     isLiveBrokerData: false,
-    source: isDemo ? 'DEMO (Black-Scholes Greeks)' : 'MODEL ESTIMATE (Connect Angel One for Live Chain)',
+    source: isDemo ? 'DEMO (Simulated Option Chain + BS Greeks)' : 'MODEL ESTIMATE (Connect Angel One for Live OI & LTP)',
     symbol,
     expiry: expObj.angelExpiry,
     dteDays,
@@ -288,9 +385,6 @@ export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expir
   };
 }
 
-/**
- * Compute institutional Option Chain analytics: PCR, Max Pain, ATM Straddle, Call/Put OI Walls.
- */
 export function calcChainAnalytics(rows = [], atmStrike = null, spot = null) {
   let totalCallOI = 0, totalPutOI = 0;
   let maxCallOI = -1, maxCallWall = null;
@@ -305,9 +399,9 @@ export function calcChainAnalytics(rows = [], atmStrike = null, spot = null) {
     if (poi > maxPutOI && poi > 0) { maxPutOI = poi; maxPutWall = r.strike; }
   }
 
+  const maxRowOI = Math.max(1, maxCallOI, maxPutOI);
   const pcr = totalCallOI > 0 ? Number((totalPutOI / totalCallOI).toFixed(2)) : null;
 
-  // Max Pain calculation (only meaningful when OI is populated)
   let maxPain = null;
   if (totalCallOI + totalPutOI > 0) {
     let minPainVal = Infinity;
@@ -334,6 +428,9 @@ export function calcChainAnalytics(rows = [], atmStrike = null, spot = null) {
   return {
     totalCallOI,
     totalPutOI,
+    maxCallOI: maxCallOI > 0 ? maxCallOI : 0,
+    maxPutOI: maxPutOI > 0 ? maxPutOI : 0,
+    maxRowOI,
     pcr,
     maxPain,
     maxCallWall,
@@ -344,10 +441,6 @@ export function calcChainAnalytics(rows = [], atmStrike = null, spot = null) {
   };
 }
 
-/**
- * Select the optimal CE or PE strike from an Option Chain strictly on Greeks criteria
- * (Target Delta, Min/Max Delta band, IV Cap, Theta Burn Guard).
- */
 export function selectStrikeByGreeks(chain, direction, userGreeksCfg = {}) {
   const cfg = { ...DEFAULT_GREEKS_ENTRY_CONFIG, ...userGreeksCfg };
   if (!chain || !Array.isArray(chain.rows) || !chain.rows.length) {
@@ -376,13 +469,10 @@ export function selectStrikeByGreeks(chain, direction, userGreeksCfg = {}) {
     candidates.push({ row: r, leg, absDelta, iv, thetaPct, inDeltaBand, ivOk, thetaOk, score });
   }
 
-  if (!candidates.length) {
-    return { ok: false, reason: `No tradable ${optType} strikes found in option chain.` };
-  }
+  if (!candidates.length) return { ok: false, reason: `No tradable ${optType} strikes found in option chain.` };
 
   candidates.sort((a, b) => a.score - b.score);
   const best = candidates[0];
-
   const warnings = [];
   if (!best.inDeltaBand) warnings.push(`Delta ${best.absDelta.toFixed(2)} outside [${cfg.minDelta}–${cfg.maxDelta}]`);
   if (!best.ivOk) warnings.push(`High IV ${best.iv.toFixed(1)}% (> ${cfg.maxIV}%)`);
@@ -402,12 +492,6 @@ export function selectStrikeByGreeks(chain, direction, userGreeksCfg = {}) {
   };
 }
 
-/**
- * Project Spot-calculated Entry, SL, T1, T2, T3 onto the selected Option Strike
- * using 2nd-order Delta-Gamma Taylor expansion:
- *   ΔOption ≈ (Delta × ΔSpot) + (0.5 × Gamma × ΔSpot²)
- * Returns both exact Spot trigger levels AND projected Option Premium levels for accurate risk/lot sizing.
- */
 export function projectOptionLevelsFromSpot({ spotEntry, spotSL, spotT1, spotT2, spotT3, optionLeg, lotSize = 65 }) {
   const prem = Number(optionLeg?.ltp);
   const delta = Number(optionLeg?.delta);
@@ -416,9 +500,7 @@ export function projectOptionLevelsFromSpot({ spotEntry, spotSL, spotT1, spotT2,
   const vega = Number(optionLeg?.vega) || 0;
   const iv = Number(optionLeg?.iv) || 0;
 
-  if (!Number.isFinite(prem) || prem <= 0 || !Number.isFinite(spotEntry)) {
-    return null;
-  }
+  if (!Number.isFinite(prem) || prem <= 0 || !Number.isFinite(spotEntry)) return null;
 
   const project = (targetSpot) => {
     const dS = targetSpot - spotEntry;
@@ -427,7 +509,6 @@ export function projectOptionLevelsFromSpot({ spotEntry, spotSL, spotT1, spotT2,
   };
 
   let estOptionSL = project(spotSL);
-  // Guarantee option SL is strictly below entry premium for option buying
   if (estOptionSL >= prem - 0.5) {
     const fallbackRisk = Math.max(2, Math.abs(spotEntry - spotSL) * Math.max(0.35, Math.abs(delta || 0.5)));
     estOptionSL = Math.max(0.5, Number((prem - fallbackRisk).toFixed(2)));

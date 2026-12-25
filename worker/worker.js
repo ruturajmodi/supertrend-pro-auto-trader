@@ -22,6 +22,7 @@ const QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
 const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
+const OI_BASE_CACHE = new Map(); // symbolToken -> { day, openOi, prev5mOi, prev15mOi, lastTs }
 let runtimeAngelSession = null;
 
 export class TradeCoordinator {
@@ -904,10 +905,40 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
       for (const q of fetched) {
         const meta = symByToken.get(String(q.symbolToken));
         if (!meta) continue;
+        const tokStr = String(q.symbolToken);
+        const curOi = Number(q.opnInterest) || 0;
+        const dayKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+        let oiTrack = OI_BASE_CACHE.get(tokStr);
+        if (!oiTrack || oiTrack.day !== dayKey) {
+          oiTrack = { day: dayKey, openOi: curOi, prev5mOi: curOi, prev15mOi: curOi, last5mTs: Date.now(), last15mTs: Date.now() };
+          OI_BASE_CACHE.set(tokStr, oiTrack);
+        } else {
+          if (Date.now() - oiTrack.last5mTs >= 5 * 60 * 1000) { oiTrack.prev5mOi = curOi; oiTrack.last5mTs = Date.now(); }
+          if (Date.now() - oiTrack.last15mTs >= 15 * 60 * 1000) { oiTrack.prev15mOi = curOi; oiTrack.last15mTs = Date.now(); }
+        }
+        const oiChg = Number.isFinite(Number(q.oiChange)) ? Number(q.oiChange) : (curOi - oiTrack.openOi);
+        const oiChgPct = oiTrack.openOi > 0 ? Number(((oiChg / oiTrack.openOi) * 100).toFixed(1)) : null;
+
         quoteByKey.set(`${meta.strike}_${meta.optionType}`, {
-          tradingSymbol: meta.tradingSymbol, symbolToken: String(q.symbolToken),
-          ltp: Number(q.ltp), bid: Number(q.depth?.buy?.[0]?.price) || null, ask: Number(q.depth?.sell?.[0]?.price) || null,
-          oi: Number(q.opnInterest) || 0, volume: Number(q.tradeVolume) || 0
+          tradingSymbol: meta.tradingSymbol,
+          symbolToken: tokStr,
+          ltp: Number(q.ltp),
+          ltpChg: Number.isFinite(Number(q.netChange)) ? Number(q.netChange) : null,
+          ltpChgPct: Number.isFinite(Number(q.percentChange)) ? Number(q.percentChange) : null,
+          open: Number.isFinite(Number(q.open)) ? Number(q.open) : null,
+          high: Number.isFinite(Number(q.high)) ? Number(q.high) : null,
+          low: Number.isFinite(Number(q.low)) ? Number(q.low) : null,
+          prevClose: Number.isFinite(Number(q.close)) ? Number(q.close) : null,
+          bid: Number(q.depth?.buy?.[0]?.price) || null,
+          bidSize: Number(q.depth?.buy?.[0]?.quantity) || null,
+          ask: Number(q.depth?.sell?.[0]?.price) || null,
+          askSize: Number(q.depth?.sell?.[0]?.quantity) || null,
+          oi: curOi,
+          oiChg,
+          oiChgPct,
+          oiChg5m: curOi - oiTrack.prev5mOi,
+          oiChg15m: curOi - oiTrack.prev15mOi,
+          volume: Number(q.tradeVolume) || 0
         });
       }
     }
@@ -923,8 +954,12 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
       return {
         tradingSymbol: q?.tradingSymbol || tk?.tradingSymbol || `${symbol}${shortExp}${st}${ot}`,
         symbolToken: q?.symbolToken || tk?.token || null, strike: st, optionType: ot,
-        ltp: q?.ltp ?? null, bid: q?.bid ?? null, ask: q?.ask ?? null,
-        oi: q?.oi ?? null, volume: q?.volume ?? g?.tradeVolume ?? null,
+        ltp: q?.ltp ?? null, ltpChg: q?.ltpChg ?? null, ltpChgPct: q?.ltpChgPct ?? null,
+        open: q?.open ?? null, high: q?.high ?? null, low: q?.low ?? null, prevClose: q?.prevClose ?? null,
+        bid: q?.bid ?? null, bidSize: q?.bidSize ?? null, ask: q?.ask ?? null, askSize: q?.askSize ?? null,
+        oi: q?.oi ?? null, oiChg: q?.oiChg ?? null, oiChgPct: q?.oiChgPct ?? null,
+        oiChg5m: q?.oiChg5m ?? null, oiChg15m: q?.oiChg15m ?? null,
+        volume: q?.volume ?? g?.tradeVolume ?? null,
         iv: g?.iv ?? null, delta: g?.delta ?? null, gamma: g?.gamma ?? null, theta: g?.theta ?? null, vega: g?.vega ?? null
       };
     };
@@ -956,7 +991,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '2.8.0',
+        version: '2.9.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

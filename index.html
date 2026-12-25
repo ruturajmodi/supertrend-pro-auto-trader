@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v2.8</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v2.9</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=2.8.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=2.8.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=2.9.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=2.9.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -148,7 +148,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v2.8.0</span>
+          <span class="num">v2.9.0</span>
         </div>
       </div>
     </aside>
@@ -403,90 +403,93 @@
       </section>
 
 
-      <!-- ==================== PAGE 12: REAL OPTION CHAIN & GREEKS TERMINAL ==================== -->
+      <!-- ==================== PAGE 12: REAL OPTION CHAIN & GREEKS TERMINAL (MIRRORED BROKER UI) ==================== -->
       <section id="page-options" class="page-view hidden">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">Option Chain &amp; Greeks Terminal</h1>
-            <div class="page-sub" id="oc-source-sub">Angel One SmartAPI Live Option Chain · Spot-based SL/TP with Greeks-selected Option Strike Execution</div>
+        <!-- Broker Top Header: Symbol Selector + Live Spot + Basket Toggle + Customise -->
+        <div class="oc-header-card">
+          <div class="oc-top-row">
+            <div class="oc-sym-block">
+              <div class="oc-sym-select-wrap">
+                <select id="oc-symbol" class="oc-sym-sel" aria-label="Select Index Underlying">
+                  <option value="NIFTY">NIFTY 50</option>
+                  <option value="BANKNIFTY">BANKNIFTY</option>
+                  <option value="FINNIFTY">FINNIFTY</option>
+                  <option value="SENSEX">SENSEX</option>
+                  <option value="MIDCPNIFTY">MIDCPNIFTY</option>
+                </select>
+                <span id="oc-source-badge" class="badge b-neutral">AWAITING</span>
+              </div>
+              <div class="oc-spot-line">
+                <strong id="oc-hdr-spot" class="num" style="font-size:14.5px;">--</strong>
+                <span id="oc-hdr-chg" class="num muted">--</span>
+                <span id="oc-hdr-exch" class="muted" style="font-size:11px;font-weight:700;">NSE</span>
+              </div>
+            </div>
+
+            <div class="flex" style="gap:8px;">
+              <div class="flex" style="gap:6px;">
+                <span style="font-size:12px;font-weight:700;">Basket</span>
+                <label class="pill-switch" title="Toggle multi-leg Option Basket mode">
+                  <input type="checkbox" id="chk-oc-basket" />
+                  <span class="pill-slider"></span>
+                </label>
+              </div>
+              <button id="btn-oc-refresh" class="icon-btn" title="Refresh Angel One Option Chain">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+              <button id="btn-oc-customise" class="icon-btn" title="Customise Option Chain Columns &amp; View">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              </button>
+            </div>
           </div>
-          <div class="flex">
-            <span id="oc-source-badge" class="badge b-neutral">AWAITING CHAIN</span>
-            <button id="btn-oc-refresh" class="btn btn-sm">Fetch Angel One Chain</button>
+
+          <!-- Broker Quick Chips: Options analytics · Scalper · Strategy -->
+          <div class="oc-action-chips">
+            <button id="btn-oc-analytics-toggle" class="oc-chip-btn active">Options analytics</button>
+            <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper &amp; Greeks</button>
+            <button id="btn-oc-strategy" class="oc-chip-btn">◈ Strategy Basket (<span id="oc-basket-count">0</span>)</button>
+            <span id="oc-updated-meta" class="num muted" style="font-size:10.5px;margin-left:auto;white-space:nowrap;">--</span>
           </div>
         </div>
 
-        <!-- Option Chain Controls & Greeks Entry Rules -->
-        <div class="panel" style="margin-bottom:10px;">
-          <div class="grid-4" style="margin-bottom:8px;">
-            <div>
-              <label class="field-lbl">Index Underlying</label>
-              <select id="oc-symbol" class="sel">
-                <option value="NIFTY">NIFTY (Lot 65 · Step 50)</option>
-                <option value="SENSEX">SENSEX (Lot 20 · Step 100)</option>
-                <option value="BANKNIFTY">BANKNIFTY (Lot 30 · Step 100)</option>
-                <option value="FINNIFTY">FINNIFTY (Lot 60 · Step 50)</option>
-                <option value="MIDCPNIFTY">MIDCPNIFTY (Lot 120 · Step 25)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-lbl">Expiry Date (Angel One)</label>
-              <select id="oc-expiry" class="sel num"></select>
-            </div>
-            <div>
-              <label class="field-lbl">Target Entry Delta (Greeks Rule)</label>
-              <div class="flex">
-                <input id="oc-target-delta" type="number" step="0.05" min="0.25" max="0.80" value="0.55" class="inp inp-sm num" style="width:74px;" />
-                <span class="muted" style="font-size:11px;">Band: 0.42–0.72</span>
-              </div>
-            </div>
-            <div>
-              <label class="field-lbl">Max IV % Cap / Theta Guard</label>
-              <div class="flex">
-                <input id="oc-max-iv" type="number" min="15" max="120" value="45" class="inp inp-sm num" style="width:68px;" />
-                <button id="btn-oc-save-greeks" class="btn btn-sm btn-ghost">Save Greeks</button>
-              </div>
-            </div>
-          </div>
-          <div id="oc-greeks-reco" class="row" style="padding-top:6px;border-top:1px dashed var(--border-subtle);font-size:11.5px;"></div>
+        <!-- Collapsible Options Analytics Strip (Controlled by "Show Options analytics" toggle) -->
+        <div id="oc-analytics-wrap" style="margin-bottom:8px;">
+          <div class="oc-kpi-strip" id="oc-kpi-strip"></div>
+          <div id="oc-greeks-reco" class="panel row" style="padding:7px 10px;font-size:11.5px;"></div>
         </div>
 
-        <!-- Chain Analytics KPI Strip (Spot, PCR, Max Pain, ATM Straddle, Call Wall, Put Wall) -->
-        <div class="oc-kpi-strip" id="oc-kpi-strip"></div>
-
-        <!-- Institutional Option Chain Table -->
-        <div class="panel">
-          <div class="panel-hdr">
-            <span class="panel-title">CALLS (CE) &nbsp;|&nbsp; STRIKE &nbsp;|&nbsp; PUTS (PE) — Tap BUY CE / BUY PE for Spot-SL Broker Order Ticket</span>
-            <span id="oc-updated-meta" class="num muted" style="font-size:11px;">--</span>
+        <!-- Sub-Header Bar: < CALL | Expiry ⌄ | PUT > -->
+        <div class="oc-subbar">
+          <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Call Columns Outward">&lt; CALL</button>
+          <div class="flex" style="gap:6px;">
+            <select id="oc-expiry" class="oc-exp-sel" aria-label="Select Expiry Date"></select>
           </div>
-          <div class="table-wrap" style="max-height:calc(100vh - 330px);overflow:auto;">
-            <table class="oc-table">
-              <thead>
-                <tr>
-                  <th>Action</th>
-                  <th>OI</th>
-                  <th>IV%</th>
-                  <th>Δ</th>
-                  <th>Θ</th>
-                  <th>Γ</th>
-                  <th>Bid/Ask</th>
-                  <th>CE LTP</th>
-                  <th class="oc-center">STRIKE</th>
-                  <th>PE LTP</th>
-                  <th>Bid/Ask</th>
-                  <th>Δ</th>
-                  <th>Θ</th>
-                  <th>Γ</th>
-                  <th>IV%</th>
-                  <th>OI</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody id="oc-tbody">
-                <tr><td colspan="17" class="muted" style="text-align:center;">Click <strong>Fetch Angel One Chain</strong> or switch to Demo Mode to view Greeks &amp; Strikes.</td></tr>
-              </tbody>
-            </table>
+          <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Put Columns Outward">PUT &gt;</button>
+        </div>
+
+        <!-- 3-Pane Synchronized Mirrored Option Chain -->
+        <div class="oc-mirror-shell">
+          <div class="oc-vscroll" id="oc-vscroll">
+            <div class="oc-panes-grid" id="oc-panes-grid">
+              <div class="oc-pane-call" id="oc-pane-call">
+                <div class="oc-pane-inner" id="oc-call-inner"></div>
+              </div>
+              <div class="oc-pane-strike" id="oc-pane-strike">
+                <div class="oc-pane-inner" id="oc-strike-inner" style="width:100%;"></div>
+              </div>
+              <div class="oc-pane-put" id="oc-pane-put">
+                <div class="oc-pane-inner" id="oc-put-inner"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Floating Basket Execution Bar (Shown when Basket Mode has legs) -->
+          <div id="oc-basket-bar" class="oc-basket-bar hidden">
+            <div id="oc-basket-summary" class="num" style="font-size:11.5px;font-weight:700;">0 legs selected</div>
+            <div class="flex">
+              <button id="btn-oc-basket-clear" class="btn btn-sm btn-ghost">Clear</button>
+              <button id="btn-oc-basket-exec" class="btn btn-sm btn-bull">Execute Basket</button>
+            </div>
           </div>
         </div>
       </section>
@@ -1470,6 +1473,21 @@
   </div>
 
   
+
+  <!-- OPTION CHAIN CUSTOMISE SLIDE-OVER DRAWER -->
+  <div id="oc-customise-backdrop" class="oc-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Customise Option Chain">
+    <div class="oc-drawer">
+      <div class="oc-drawer-hdr">
+        <strong style="font-size:17px;font-weight:800;">Customise</strong>
+        <div class="flex">
+          <button id="btn-oc-cust-reset" class="btn btn-sm btn-ghost" style="color:var(--bear-text);border-color:var(--bear-border);">↻ Reset</button>
+          <button id="btn-oc-cust-close" class="btn btn-sm btn-ghost">Done</button>
+        </div>
+      </div>
+      <div class="oc-drawer-body" id="oc-customise-body"></div>
+    </div>
+  </div>
+
   <!-- FULL-SCREEN APP LOCK & FINGERPRINT OVERLAY -->
   <div id="app-lock-overlay" class="lock-overlay hidden" role="dialog" aria-modal="true" aria-label="Workstation App Lock">
     <div class="lock-card" id="app-lock-card">
@@ -1497,6 +1515,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=2.8.0"></script>
+  <script type="module" src="./js/app.js?v=2.9.0"></script>
 </body>
 </html>

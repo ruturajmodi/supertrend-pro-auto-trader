@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v2.8.0)
+// js/app.js — Institutional Workstation Controller (v2.9.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -10,6 +10,9 @@ import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, compute
 import { runMultiModelBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_GREEKS_ENTRY_CONFIG,
+  OC_COLUMN_DEFS,
+  GREEK_COLUMN_IDS,
+  DEFAULT_OC_CUSTOMISE,
   getUpcomingExpiries,
   fetchAngelOptionChain,
   buildEstimatedOptionChain,
@@ -79,6 +82,7 @@ const uiPrefs = {
   chartHeightCustom: false,
   tradingInstruments: ['NIFTY', 'SENSEX'],
   greeksCfg: { ...DEFAULT_GREEKS_ENTRY_CONFIG },
+  ocCustomise: { ...DEFAULT_OC_CUSTOMISE, columns: [...DEFAULT_OC_CUSTOMISE.columns] },
   sigTradeListOnly: false,
   enforceStaticIpGate: true,
   ...loadJSON(PREFS_KEY, {})
@@ -89,6 +93,20 @@ const uiPrefs = {
 uiPrefs.tradingInstruments = Array.isArray(uiPrefs.tradingInstruments)
   ? Array.from(new Set(uiPrefs.tradingInstruments.filter((s) => isTradableIndexSpot(s))))
   : ['NIFTY', 'SENSEX'];
+
+
+// Sanitize persisted Option Chain Customise settings
+(function sanitizeOcCustomise() {
+  const validIds = new Set(OC_COLUMN_DEFS.map((c) => c.id));
+  const raw = uiPrefs.ocCustomise || {};
+  const cols = Array.isArray(raw.columns) ? raw.columns.filter((id) => validIds.has(id)) : [];
+  uiPrefs.ocCustomise = {
+    ...DEFAULT_OC_CUSTOMISE,
+    ...raw,
+    sideMode: ['CALL', 'PUT', 'BOTH'].includes(raw.sideMode) ? raw.sideMode : 'BOTH',
+    columns: cols.length ? Array.from(new Set(cols)) : [...DEFAULT_OC_CUSTOMISE.columns]
+  };
+})();
 
 let strategyCfgOverrides = loadJSON(STRAT_CFG_KEY, {});
 
@@ -131,6 +149,9 @@ const state = {
   optionChainSymbol: 'NIFTY',
   optionChainExpiry: '',
   optionChainsBySymbol: new Map(),
+  ocBasketMode: false,
+  ocBasketLegs: [],
+  ocScrollOffset: 0,
   cloudStatus: null,
   showAllMobileKpis: false,
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
@@ -449,6 +470,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeModal('modal-generic');
     closeModal('modal-emergency');
+    document.getElementById('oc-customise-backdrop')?.classList.add('hidden');
     document.getElementById('main-chart-panel')?.classList.remove('is-fullscreen');
     mainChart.render();
   } else if (e.key === '[') {
@@ -1007,7 +1029,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
         expiry: exp,
         spot,
         strikeStep: inst.strikeStep || 50,
-        strikesEachSide: 8
+        strikesEachSide: 10
       });
       state.optionChainsBySymbol.set(symbol, liveChain);
       return liveChain;
@@ -1017,7 +1039,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
   if (!Number.isFinite(spot) || spot <= 0) return cached || null;
   const vix = state.marketQuotes.get('INDIAVIX')?.ltp || 14.5;
   const estChain = buildEstimatedOptionChain({
-    symbol, spot, strikeStep: inst.strikeStep || 50, expiry: exp, vix, strikesEachSide: 8, isDemo: isDemoActive()
+    symbol, spot, strikeStep: inst.strikeStep || 50, expiry: exp, vix, strikesEachSide: 10, isDemo: isDemoActive(), spotChange: state.marketQuotes.get(symbol)?.change || 0
   });
   if (estChain) state.optionChainsBySymbol.set(symbol, estChain);
   return estChain;
@@ -1326,6 +1348,20 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
     } else if (state.activePage === 'signals') {
       const ltpPill = document.getElementById('sig-live-ltp-pill');
       if (ltpPill) ltpPill.textContent = `${state.activeSymbol} LTP: ${actQ.ltp.toFixed(2)}`;
+    } else if (state.activePage === 'options') {
+      const ocQ = state.marketQuotes.get(state.optionChainSymbol);
+      if (ocQ && Number.isFinite(ocQ.ltp)) {
+        const spEl = document.getElementById('oc-hdr-spot');
+        const chEl = document.getElementById('oc-hdr-chg');
+        const pillEl = document.getElementById('oc-live-spot-pill');
+        const chgTxt = ocQ.change != null ? `${ocQ.change >= 0 ? '+' : ''}${ocQ.change.toFixed(2)} (${ocQ.changePct >= 0 ? '+' : ''}${ocQ.changePct}%)` : '';
+        const chgCls = (ocQ.change ?? 0) >= 0 ? 'bull' : 'bear';
+        if (spEl) spEl.textContent = ocQ.ltp.toFixed(2);
+        if (chEl && chgTxt) { chEl.textContent = chgTxt; chEl.className = `num ${chgCls}`; }
+        if (pillEl) {
+          pillEl.innerHTML = `<span class="num">${ocQ.ltp.toFixed(2)}</span>` + (chgTxt ? `<span class="num ${chgCls}">${chgTxt}</span>` : '');
+        }
+      }
     }
   }
 
@@ -2125,13 +2161,161 @@ async function runBatchedScan(symbols) {
 }
 
 
-// ---------- PAGE 12: REAL OPTION CHAIN & GREEKS CONTROLLER ----------
+// ---------- PAGE 12: BROKER-STYLE MIRRORED OPTION CHAIN, CUSTOMISE DRAWER & BASKET ----------
+let ocScrollSyncLock = false;
+let ocScrollListenersBound = false;
+
+function getOcColDef(id) {
+  return OC_COLUMN_DEFS.find((c) => c.id === id) || OC_COLUMN_DEFS[0];
+}
+
+function getOcColHeaderLabel(def, showInLots) {
+  if (showInLots && def.lotLabel) return def.lotLabel;
+  return def.short;
+}
+
+function fmtOcQtyVal(val, lotSize, showInLots, signed = false) {
+  if (!Number.isFinite(val)) return '--';
+  const sign = signed && val > 0 ? '+' : '';
+  if (showInLots && lotSize > 0) {
+    const lots = Math.round(val / lotSize);
+    return `${sign}${lots.toLocaleString('en-IN')}`;
+  }
+  const k = val / 1000;
+  if (Math.abs(k) >= 100) return `${sign}${Math.round(k).toLocaleString('en-IN')}`;
+  if (Math.abs(k) >= 10) return `${sign}${k.toFixed(1)}`;
+  return `${sign}${k.toFixed(2)}`;
+}
+
+function formatOcCell(colId, leg, lotSize, cust) {
+  if (!leg) return { main: '--', sub: '', mainCls: 'muted', subCls: 'muted' };
+  const pctOn = Boolean(cust.showPctChange);
+  const lotsOn = Boolean(cust.showInLots);
+
+  switch (colId) {
+    case 'ltp': {
+      const main = Number.isFinite(leg.ltp) ? leg.ltp.toFixed(2) : '--';
+      let sub = '', subCls = 'muted';
+      if (pctOn && Number.isFinite(leg.ltpChgPct)) {
+        sub = `${leg.ltpChgPct >= 0 ? '+' : ''}${leg.ltpChgPct.toFixed(0)}%`;
+        subCls = leg.ltpChgPct >= 0 ? 'bull' : 'bear';
+      }
+      return { main, sub, mainCls: '', subCls };
+    }
+    case 'oi': {
+      const main = Number.isFinite(leg.oi) ? fmtOcQtyVal(leg.oi, lotSize, lotsOn, false) : '--';
+      let sub = '', subCls = 'muted';
+      if (pctOn && Number.isFinite(leg.oiChgPct)) {
+        sub = `${leg.oiChgPct >= 0 ? '+' : ''}${leg.oiChgPct.toFixed(0)}%`;
+        subCls = leg.oiChgPct >= 0 ? 'bull' : 'bear';
+      }
+      return { main, sub, mainCls: '', subCls };
+    }
+    case 'oiChg': {
+      const v = leg.oiChg;
+      return {
+        main: Number.isFinite(v) ? fmtOcQtyVal(v, lotSize, lotsOn, true) : '--',
+        sub: '', mainCls: Number.isFinite(v) ? (v >= 0 ? 'bull' : 'bear') : 'muted', subCls: 'muted'
+      };
+    }
+    case 'oiChgPct': {
+      const v = leg.oiChgPct;
+      return {
+        main: Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(0)}%` : '--',
+        sub: '', mainCls: Number.isFinite(v) ? (v >= 0 ? 'bull' : 'bear') : 'muted', subCls: 'muted'
+      };
+    }
+    case 'delta': return { main: Number.isFinite(leg.delta) ? leg.delta.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'gamma': return { main: Number.isFinite(leg.gamma) ? leg.gamma.toFixed(4) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'iv':    return { main: Number.isFinite(leg.iv) ? leg.iv.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'theta': return { main: Number.isFinite(leg.theta) ? leg.theta.toFixed(2) : '--', sub: '', mainCls: 'bear', subCls: 'muted' };
+    case 'vega':  return { main: Number.isFinite(leg.vega) ? leg.vega.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'ask':   return { main: Number.isFinite(leg.ask) ? leg.ask.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'bid':   return { main: Number.isFinite(leg.bid) ? leg.bid.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'askSize': return { main: Number.isFinite(leg.askSize) ? fmtOcQtyVal(leg.askSize, lotSize, lotsOn, false) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'bidSize': return { main: Number.isFinite(leg.bidSize) ? fmtOcQtyVal(leg.bidSize, lotSize, lotsOn, false) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'high':  return { main: Number.isFinite(leg.high) ? leg.high.toFixed(2) : '--', sub: '', mainCls: 'bull', subCls: 'muted' };
+    case 'low':   return { main: Number.isFinite(leg.low) ? leg.low.toFixed(2) : '--', sub: '', mainCls: 'bear', subCls: 'muted' };
+    case 'open':  return { main: Number.isFinite(leg.open) ? leg.open.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'prevClose': return { main: Number.isFinite(leg.prevClose) ? leg.prevClose.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'ltpChg': {
+      const v = leg.ltpChg;
+      return { main: Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--', sub: '', mainCls: Number.isFinite(v) ? (v >= 0 ? 'bull' : 'bear') : 'muted', subCls: 'muted' };
+    }
+    case 'ltpChgPct': {
+      const v = leg.ltpChgPct;
+      return { main: Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}%` : '--', sub: '', mainCls: Number.isFinite(v) ? (v >= 0 ? 'bull' : 'bear') : 'muted', subCls: 'muted' };
+    }
+    case 'volume': return { main: Number.isFinite(leg.volume) ? fmtOcQtyVal(leg.volume, lotSize, lotsOn, false) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'buildup15m': return { main: leg.buildup15m?.label || '--', sub: '', mainCls: leg.buildup15m?.cls || 'muted', subCls: 'muted' };
+    case 'buildup1d':  return { main: leg.buildup1d?.label || '--', sub: '', mainCls: leg.buildup1d?.cls || 'muted', subCls: 'muted' };
+    case 'buildup5m':  return { main: leg.buildup5m?.label || '--', sub: '', mainCls: leg.buildup5m?.cls || 'muted', subCls: 'muted' };
+    case 'breakeven':  return { main: Number.isFinite(leg.breakeven) ? leg.breakeven.toFixed(1) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'breakevenPct': {
+      const v = leg.breakevenPct;
+      return { main: Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}%` : '--', sub: '', mainCls: Number.isFinite(v) ? (v >= 0 ? 'bull' : 'bear') : 'muted', subCls: 'muted' };
+    }
+    case 'intrinsic': return { main: Number.isFinite(leg.intrinsic) ? leg.intrinsic.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'timeValue': return { main: Number.isFinite(leg.timeValue) ? leg.timeValue.toFixed(2) : '--', sub: '', mainCls: '', subCls: 'muted' };
+    case 'strikePcr': return { main: Number.isFinite(leg.strikePcr) ? leg.strikePcr.toFixed(2) : '--', sub: '', mainCls: Number.isFinite(leg.strikePcr) ? (leg.strikePcr >= 1 ? 'bull' : 'bear') : 'muted', subCls: 'muted' };
+    default: return { main: '--', sub: '', mainCls: 'muted', subCls: 'muted' };
+  }
+}
+
+function bindOcMirroredScroll() {
+  if (ocScrollListenersBound) return;
+  const callPane = document.getElementById('oc-pane-call');
+  const putPane = document.getElementById('oc-pane-put');
+  if (!callPane || !putPane) return;
+  ocScrollListenersBound = true;
+
+  callPane.addEventListener('scroll', () => {
+    if (ocScrollSyncLock) return;
+    ocScrollSyncLock = true;
+    const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
+    const d = Math.max(0, maxC - callPane.scrollLeft);
+    state.ocScrollOffset = d;
+    putPane.scrollLeft = d;
+    requestAnimationFrame(() => { ocScrollSyncLock = false; });
+  }, { passive: true });
+
+  putPane.addEventListener('scroll', () => {
+    if (ocScrollSyncLock) return;
+    ocScrollSyncLock = true;
+    const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
+    const d = Math.max(0, putPane.scrollLeft);
+    state.ocScrollOffset = d;
+    callPane.scrollLeft = Math.max(0, maxC - d);
+    requestAnimationFrame(() => { ocScrollSyncLock = false; });
+  }, { passive: true });
+}
+
+function setOcMirrorOffset(offsetPx, smooth = false) {
+  const callPane = document.getElementById('oc-pane-call');
+  const putPane = document.getElementById('oc-pane-put');
+  if (!callPane || !putPane) return;
+  const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
+  const maxP = Math.max(0, putPane.scrollWidth - putPane.clientWidth);
+  const d = Math.max(0, Math.min(Math.max(maxC, maxP), offsetPx));
+  state.ocScrollOffset = d;
+  ocScrollSyncLock = true;
+  if (smooth) {
+    callPane.scrollTo({ left: Math.max(0, maxC - d), behavior: 'smooth' });
+    putPane.scrollTo({ left: d, behavior: 'smooth' });
+    setTimeout(() => { ocScrollSyncLock = false; }, 260);
+  } else {
+    callPane.scrollLeft = Math.max(0, maxC - d);
+    putPane.scrollLeft = d;
+    requestAnimationFrame(() => { ocScrollSyncLock = false; });
+  }
+}
+
 function populateOptionExpirySelect(symbol) {
   const sel = document.getElementById('oc-expiry');
   if (!sel) return;
   const exps = getUpcomingExpiries(symbol, 5);
   const current = state.optionChainExpiry;
-  sel.innerHTML = exps.map((e, idx) => `<option value="${e.angelExpiry}" ${(current === e.angelExpiry || (!current && idx === 0)) ? 'selected' : ''}>${e.angelExpiry} (${e.dteDays.toFixed(1)}d)</option>`).join('');
+  sel.innerHTML = exps.map((e, idx) => `<option value="${e.angelExpiry}" ${(current === e.angelExpiry || (!current && idx === 0)) ? 'selected' : ''}>${e.displayLabel}</option>`).join('');
   if (!exps.some((e) => e.angelExpiry === state.optionChainExpiry)) {
     state.optionChainExpiry = exps[0]?.angelExpiry || '';
   }
@@ -2145,117 +2329,600 @@ async function fetchOptionChainForUI(forceRefresh = true) {
   state.optionChainExpiry = exp;
 
   const btn = document.getElementById('btn-oc-refresh');
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Fetching...'; }
+  if (btn) btn.disabled = true;
   try {
     if (!isDemoActive() && !state.marketQuotes.has(sym)) {
       await runLiveQuoteTick(true);
     }
     await getOrFetchOptionChain(sym, { forceRefresh, expiryOverride: exp });
-    renderOptionChainPage();
+    renderOptionChainPage({ centerOnSpot: true });
   } catch (err) {
     alert(`Option Chain Error: ${err.message}`);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Fetch Angel One Chain'; }
+    if (btn) btn.disabled = false;
   }
 }
 
-function renderOptionChainPage() {
-  const symSel = document.getElementById('oc-symbol');
-  if (symSel) symSel.value = state.optionChainSymbol || 'NIFTY';
-  populateOptionExpirySelect(state.optionChainSymbol || 'NIFTY');
+function renderOcBasketBar() {
+  const bar = document.getElementById('oc-basket-bar');
+  const sum = document.getElementById('oc-basket-summary');
+  const cnt = document.getElementById('oc-basket-count');
+  if (cnt) cnt.textContent = String(state.ocBasketLegs.length);
+  if (!bar || !sum) return;
 
-  const tdEl = document.getElementById('oc-target-delta');
-  const ivEl = document.getElementById('oc-max-iv');
-  if (tdEl) tdEl.value = uiPrefs.greeksCfg?.targetDelta ?? 0.55;
-  if (ivEl) ivEl.value = uiPrefs.greeksCfg?.maxIV ?? 45;
+  if (!state.ocBasketLegs.length) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const totPrem = state.ocBasketLegs.reduce((s, x) => s + (Number(x.leg.ltp) || 0), 0);
+  const netDelta = state.ocBasketLegs.reduce((s, x) => s + (Number(x.leg.delta) || 0), 0);
+  const netTheta = state.ocBasketLegs.reduce((s, x) => s + (Number(x.leg.theta) || 0), 0);
+  sum.innerHTML = `${state.ocBasketLegs.length} Leg(s) · Prem ₹${totPrem.toFixed(2)} · Net Δ ${netDelta.toFixed(2)} · Θ ${netTheta.toFixed(1)}`;
+}
 
+function toggleBasketLeg(chain, inst, leg) {
+  const key = `${chain.symbol}_${leg.strike}_${leg.optionType}`;
+  const idx = state.ocBasketLegs.findIndex((x) => x.key === key);
+  if (idx >= 0) {
+    state.ocBasketLegs.splice(idx, 1);
+  } else {
+    state.ocBasketLegs.push({ key, chain, inst, leg });
+  }
+  renderOcBasketBar();
+  renderOptionChainPage({ centerOnSpot: false });
+}
+
+function openOcScalperModal() {
   const chain = state.optionChainsBySymbol.get(state.optionChainSymbol);
+  const inst = getInstrumentBySymbol(state.optionChainSymbol);
+  const g = uiPrefs.greeksCfg || DEFAULT_GREEKS_ENTRY_CONFIG;
+  const pickCE = chain ? selectStrikeByGreeks(chain, 'LONG', g) : null;
+  const pickPE = chain ? selectStrikeByGreeks(chain, 'SHORT', g) : null;
+
+  openModal(`Scalper & Greeks Entry Rules — ${state.optionChainSymbol}`, `
+    <div class="grid-2">
+      <div>
+        <label class="field-lbl">Target Entry Delta (0.25–0.80)</label>
+        <input id="oc-mod-delta" type="number" step="0.05" min="0.25" max="0.80" value="${g.targetDelta}" class="inp num" />
+      </div>
+      <div>
+        <label class="field-lbl">Max IV % Cap</label>
+        <input id="oc-mod-maxiv" type="number" min="15" max="150" value="${g.maxIV}" class="inp num" />
+      </div>
+    </div>
+    <div class="panel" style="background:var(--bg-subtle);font-size:12px;">
+      <strong>1-Tap Greeks Scalp Tickets (Spot SL/TP → Option Strike):</strong>
+      <div class="grid-2" style="margin-top:8px;">
+        <button id="btn-oc-scalp-ce" class="btn btn-bull" ${pickCE?.ok ? '' : 'disabled'}>
+          BUY ${pickCE?.ok ? `${pickCE.strike} CE (₹${pickCE.leg.ltp} · Δ${pickCE.leg.delta})` : 'CE N/A'}
+        </button>
+        <button id="btn-oc-scalp-pe" class="btn btn-bear" ${pickPE?.ok ? '' : 'disabled'}>
+          BUY ${pickPE?.ok ? `${pickPE.strike} PE (₹${pickPE.leg.ltp} · Δ${pickPE.leg.delta})` : 'PE N/A'}
+        </button>
+      </div>
+    </div>
+  `, `
+    <button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Close</button>
+    <button class="btn btn-sm" id="btn-oc-mod-save-greeks">Save Greeks Rules</button>
+  `);
+
+  document.getElementById('btn-oc-mod-save-greeks').onclick = () => {
+    const td = Math.max(0.25, Math.min(0.80, Number(document.getElementById('oc-mod-delta').value) || 0.55));
+    const miv = Math.max(15, Math.min(150, Number(document.getElementById('oc-mod-maxiv').value) || 45));
+    uiPrefs.greeksCfg = { ...g, targetDelta: td, maxIV: miv };
+    saveUIPrefs();
+    closeModal('modal-generic');
+    renderOptionChainPage({ centerOnSpot: false });
+    showToast({ type: 'NEW_SIGNAL', title: 'Greeks Entry Rules Saved', body: `Target Delta ${td.toFixed(2)} · Max IV ${miv}%` });
+  };
+  document.getElementById('btn-oc-scalp-ce').onclick = () => {
+    if (!pickCE?.ok || !inst) return;
+    closeModal('modal-generic');
+    openBrokerOptionOrderTicket({ inst, leg: pickCE.leg, chain, direction: 'LONG' });
+  };
+  document.getElementById('btn-oc-scalp-pe').onclick = () => {
+    if (!pickPE?.ok || !inst) return;
+    closeModal('modal-generic');
+    openBrokerOptionOrderTicket({ inst, leg: pickPE.leg, chain, direction: 'SHORT' });
+  };
+}
+
+function openOcStrategyBasketModal() {
+  if (!state.ocBasketLegs.length) {
+    openModal('Option Strategy Basket', `
+      <p class="muted" style="font-size:12.5px;">Turn on the <strong>Basket</strong> switch at the top right of the Option Chain, then tap any Call or Put strikes to build a multi-leg strategy (Straddle, Strangle, Spread) and execute all legs together.</p>
+    `, `<button class="btn btn-sm" id="btn-oc-enable-basket-now">Turn On Basket Mode</button>`);
+    document.getElementById('btn-oc-enable-basket-now').onclick = () => {
+      state.ocBasketMode = true;
+      const chk = document.getElementById('chk-oc-basket');
+      if (chk) chk.checked = true;
+      closeModal('modal-generic');
+      showToast({ type: 'NEW_SIGNAL', title: 'Basket Mode Active', body: 'Tap Call or Put rows to add legs to your strategy basket.' });
+    };
+    return;
+  }
+
+  const rowsHtml = state.ocBasketLegs.map((item, idx) => `
+    <tr>
+      <td><strong>${item.leg.tradingSymbol}</strong></td>
+      <td><span class="badge ${item.leg.optionType === 'CE' ? 'b-bull' : 'b-bear'}">BUY ${item.leg.optionType}</span></td>
+      <td class="num">₹${item.leg.ltp}</td>
+      <td class="num">${Number.isFinite(item.leg.delta) ? item.leg.delta.toFixed(2) : '--'}</td>
+      <td class="num bear">${Number.isFinite(item.leg.theta) ? item.leg.theta.toFixed(1) : '--'}</td>
+      <td><button class="btn btn-sm btn-ghost" data-bsk-rm="${idx}">✕</button></td>
+    </tr>`).join('');
+
+  openModal(`Option Strategy Basket (${state.ocBasketLegs.length} Legs)`, `
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Contract</th><th>Side</th><th>LTP</th><th>Δ</th><th>Θ</th><th></th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `, `
+    <button class="btn btn-sm btn-ghost" id="btn-mod-bsk-clear">Clear All</button>
+    <button class="btn btn-sm btn-bull" id="btn-mod-bsk-exec">Execute All Legs (${state.workspaceMode})</button>
+  `);
+
+  document.querySelectorAll('[data-bsk-rm]').forEach((b) => {
+    b.onclick = () => {
+      state.ocBasketLegs.splice(Number(b.dataset.bskRm), 1);
+      renderOcBasketBar();
+      renderOptionChainPage({ centerOnSpot: false });
+      openOcStrategyBasketModal();
+    };
+  });
+  document.getElementById('btn-mod-bsk-clear').onclick = () => {
+    state.ocBasketLegs = [];
+    renderOcBasketBar();
+    closeModal('modal-generic');
+    renderOptionChainPage({ centerOnSpot: false });
+  };
+  document.getElementById('btn-mod-bsk-exec').onclick = async () => {
+    closeModal('modal-generic');
+    await executeOcBasketLegs();
+  };
+}
+
+async function executeOcBasketLegs() {
+  if (!state.ocBasketLegs.length) return;
+  if (!confirm(`Execute all ${state.ocBasketLegs.length} option leg(s) in ${state.workspaceMode} mode?`)) return;
+  const ex = activeExec();
+  let okCount = 0;
+  for (const item of [...state.ocBasketLegs]) {
+    const dir = item.leg.optionType === 'PE' ? 'SHORT' : 'LONG';
+    const spot = Number(item.chain.spot || item.leg.strike);
+    const atr = Math.max(20, Number((spot * 0.0028).toFixed(2)));
+    const proj = projectOptionLevelsFromSpot({
+      spotEntry: spot,
+      spotSL: dir === 'LONG' ? spot - atr : spot + atr,
+      spotT1: dir === 'LONG' ? spot + atr : spot - atr,
+      spotT2: dir === 'LONG' ? spot + atr * 2 : spot - atr * 2,
+      spotT3: dir === 'LONG' ? spot + atr * 3 : spot - atr * 3,
+      optionLeg: item.leg,
+      lotSize: item.inst.lotSize
+    });
+    if (!proj) continue;
+    const sig = {
+      id: `BASKET_${Date.now()}_${item.leg.strike}_${item.leg.optionType}`,
+      strategyId: 'OPTION_CHAIN_BASKET',
+      instrument: item.inst.symbol,
+      category: 'INDEX',
+      direction: dir,
+      optionBias: item.leg.optionType,
+      tier: 'MANUAL',
+      setup: 'BASKET',
+      timestamp: Date.now(),
+      confirmed: true,
+      entry: proj.spotTracking.spotEntry,
+      sl: proj.spotTracking.initialSpotSL,
+      t1: proj.spotTracking.spotTargets.t1,
+      t2: proj.spotTracking.spotTargets.t2,
+      t3: proj.spotTracking.spotTargets.t3,
+      refStrike: item.leg.strike
+    };
+    const res = await ex.processConfirmedSignal(sig, item.inst, { ...proj, expiry: item.chain.expiry }, Date.now(), { isManual: true, allowMultiple: true });
+    if (res.ok) {
+      okCount++;
+      if (res.trade) { res.trade.underlyingEntryRef = spot; res.trade.lastMarkedPrice = res.trade.originalEntry; }
+    }
+  }
+  activeTM().persist();
+  ex.saveConfig();
+  state.ocBasketLegs = [];
+  renderOcBasketBar();
+  showToast({ type: 'ENTRY', title: 'Basket Executed', body: `Filled ${okCount} option leg(s) in ${state.workspaceMode} mode.` });
+  renderAll();
+}
+
+function renderOcCustomiseDrawer() {
+  const body = document.getElementById('oc-customise-body');
+  if (!body) return;
+  const c = uiPrefs.ocCustomise;
+  const allGreeksOn = GREEK_COLUMN_IDS.every((id) => c.columns.includes(id));
+
+  const viewToggles = [
+    { key: 'showOiBars',        label: 'Show OI bars' },
+    { key: 'showOpenPositions', label: 'Show open positions when available' },
+    { key: 'showPctChange',     label: 'Show % change' },
+    { key: 'showInLots',        label: 'Show values in lots' },
+    { key: 'showOiSupportRes',  label: 'Show OI Support/Resistance' },
+    { key: 'showMaxPain',       label: 'Show Max Pain' },
+    { key: 'highlightItm',      label: 'Highlight ITM options' },
+    { key: 'showAnalytics',     label: 'Show Options analytics' }
+  ];
+
+  const selectedHtml = c.columns.map((id, idx) => {
+    const def = getOcColDef(id);
+    return `
+      <div class="oc-col-item">
+        <div class="oc-col-left">
+          <button class="oc-col-circle-btn oc-col-rm" data-oc-rm-col="${id}" title="Remove column">−</button>
+          <span>${escapeHtml(def.label)}</span>
+        </div>
+        <div class="oc-col-move">
+          <button data-oc-mv-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move up">↑</button>
+          <button data-oc-mv-dn="${idx}" ${idx === c.columns.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  const categories = ['Price volume data', 'Greeks', 'OI Buildups', 'Other metrics'];
+  const moreHtml = categories.map((cat) => {
+    const avail = OC_COLUMN_DEFS.filter((def) => def.cat === cat && !c.columns.includes(def.id));
+    if (!avail.length) return '';
+    return `
+      <div style="margin-top:8px;">
+        <div class="oc-drawer-sec-title">${cat}</div>
+        ${avail.map((def) => `
+          <div class="oc-col-item">
+            <div class="oc-col-left">
+              <button class="oc-col-circle-btn oc-col-add" data-oc-add-col="${def.id}" title="Add column">+</button>
+              <span>${escapeHtml(def.label)}</span>
+            </div>
+          </div>`).join('')}
+      </div>`;
+  }).join('');
+
+  body.innerHTML = `
+    <div>
+      <div class="oc-drawer-sec-title">View</div>
+      ${viewToggles.map((t) => `
+        <div class="oc-drawer-row">
+          <span>${t.label}</span>
+          <label class="pill-switch">
+            <input type="checkbox" data-oc-view-key="${t.key}" ${c[t.key] ? 'checked' : ''} />
+            <span class="pill-slider"></span>
+          </label>
+        </div>`).join('')}
+      <div class="oc-drawer-row">
+        <span>Options</span>
+        <div class="oc-seg-group">
+          <button class="oc-seg-btn ${c.sideMode === 'CALL' ? 'active' : ''}" data-oc-side="CALL">Call</button>
+          <button class="oc-seg-btn ${c.sideMode === 'PUT' ? 'active' : ''}" data-oc-side="PUT">Put</button>
+          <button class="oc-seg-btn ${c.sideMode === 'BOTH' ? 'active' : ''}" data-oc-side="BOTH">Both</button>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="oc-drawer-sec-title">Selected columns</div>
+      <div class="oc-drawer-row">
+        <span>Show all Greeks</span>
+        <label class="pill-switch">
+          <input type="checkbox" id="chk-oc-all-greeks" ${allGreeksOn ? 'checked' : ''} />
+          <span class="pill-slider"></span>
+        </label>
+      </div>
+      ${selectedHtml}
+    </div>
+
+    <div>
+      <div class="oc-drawer-sec-title" style="font-size:13px;color:var(--text-primary);font-weight:800;">More columns</div>
+      ${moreHtml || '<div class="muted" style="font-size:12px;">All available columns are currently selected.</div>'}
+    </div>
+  `;
+
+  body.querySelectorAll('[data-oc-view-key]').forEach((inp) => {
+    inp.onchange = () => {
+      uiPrefs.ocCustomise[inp.dataset.ocViewKey] = inp.checked;
+      saveUIPrefs();
+      renderOptionChainPage({ centerOnSpot: false });
+    };
+  });
+  body.querySelectorAll('[data-oc-side]').forEach((b) => {
+    b.onclick = () => {
+      uiPrefs.ocCustomise.sideMode = b.dataset.ocSide;
+      saveUIPrefs();
+      renderOcCustomiseDrawer();
+      renderOptionChainPage({ centerOnSpot: false });
+    };
+  });
+  document.getElementById('chk-oc-all-greeks')?.addEventListener('change', (e) => {
+    if (e.target.checked) {
+      const merged = [...uiPrefs.ocCustomise.columns];
+      GREEK_COLUMN_IDS.forEach((id) => { if (!merged.includes(id)) merged.push(id); });
+      uiPrefs.ocCustomise.columns = merged;
+    } else {
+      const filtered = uiPrefs.ocCustomise.columns.filter((id) => !GREEK_COLUMN_IDS.includes(id));
+      uiPrefs.ocCustomise.columns = filtered.length ? filtered : ['ltp', 'oi'];
+    }
+    saveUIPrefs();
+    renderOcCustomiseDrawer();
+    renderOptionChainPage({ centerOnSpot: false });
+  });
+  body.querySelectorAll('[data-oc-rm-col]').forEach((b) => {
+    b.onclick = () => {
+      if (uiPrefs.ocCustomise.columns.length <= 1) { alert('Keep at least 1 column selected.'); return; }
+      uiPrefs.ocCustomise.columns = uiPrefs.ocCustomise.columns.filter((x) => x !== b.dataset.ocRmCol);
+      saveUIPrefs();
+      renderOcCustomiseDrawer();
+      renderOptionChainPage({ centerOnSpot: false });
+    };
+  });
+  body.querySelectorAll('[data-oc-add-col]').forEach((b) => {
+    b.onclick = () => {
+      if (!uiPrefs.ocCustomise.columns.includes(b.dataset.ocAddCol)) {
+        uiPrefs.ocCustomise.columns.push(b.dataset.ocAddCol);
+        saveUIPrefs();
+        renderOcCustomiseDrawer();
+        renderOptionChainPage({ centerOnSpot: false });
+      }
+    };
+  });
+  body.querySelectorAll('[data-oc-mv-up]').forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.ocMvUp);
+      if (i <= 0) return;
+      const arr = uiPrefs.ocCustomise.columns;
+      [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
+      saveUIPrefs();
+      renderOcCustomiseDrawer();
+      renderOptionChainPage({ centerOnSpot: false });
+    };
+  });
+  body.querySelectorAll('[data-oc-mv-dn]').forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.ocMvDn);
+      const arr = uiPrefs.ocCustomise.columns;
+      if (i >= arr.length - 1) return;
+      [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]];
+      saveUIPrefs();
+      renderOcCustomiseDrawer();
+      renderOptionChainPage({ centerOnSpot: false });
+    };
+  });
+}
+
+function renderOptionChainPage({ centerOnSpot = false } = {}) {
+  const sym = state.optionChainSymbol || 'NIFTY';
+  const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
+  const cust = uiPrefs.ocCustomise;
+
+  const symSel = document.getElementById('oc-symbol');
+  if (symSel) symSel.value = sym;
+  populateOptionExpirySelect(sym);
+
+  const basketChk = document.getElementById('chk-oc-basket');
+  if (basketChk) basketChk.checked = Boolean(state.ocBasketMode);
+
+  const analyticsWrap = document.getElementById('oc-analytics-wrap');
+  const analyticsBtn = document.getElementById('btn-oc-analytics-toggle');
+  if (analyticsWrap) analyticsWrap.classList.toggle('hidden', !cust.showAnalytics);
+  if (analyticsBtn) analyticsBtn.classList.toggle('active', Boolean(cust.showAnalytics));
+
+  const gridEl = document.getElementById('oc-panes-grid');
+  if (gridEl) {
+    gridEl.classList.toggle('mode-call', cust.sideMode === 'CALL');
+    gridEl.classList.toggle('mode-put', cust.sideMode === 'PUT');
+  }
+
+  const chain = state.optionChainsBySymbol.get(sym);
+  const mq = state.marketQuotes.get(sym);
+  const liveSpot = mq?.ltp ?? chain?.spot ?? null;
+  const chg = mq?.change ?? null;
+  const chgPct = mq?.changePct ?? null;
+  const chgCls = (chg ?? 0) >= 0 ? 'bull' : 'bear';
+  const chgTxt = chg != null ? `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${chgPct >= 0 ? '+' : ''}${chgPct}%)` : '';
+
+  const spEl = document.getElementById('oc-hdr-spot');
+  const chEl = document.getElementById('oc-hdr-chg');
+  const exEl = document.getElementById('oc-hdr-exch');
+  if (spEl) spEl.textContent = Number.isFinite(liveSpot) ? liveSpot.toFixed(2) : '--';
+  if (chEl) { chEl.textContent = chgTxt || '--'; chEl.className = `num ${chg != null ? chgCls : 'muted'}`; }
+  if (exEl) exEl.textContent = inst?.exchange || 'NSE';
+
   const badge = document.getElementById('oc-source-badge');
-  const sub = document.getElementById('oc-source-sub');
+  const updEl = document.getElementById('oc-updated-meta');
+  const callInner = document.getElementById('oc-call-inner');
+  const strikeInner = document.getElementById('oc-strike-inner');
+  const putInner = document.getElementById('oc-put-inner');
   const kpiBox = document.getElementById('oc-kpi-strip');
   const recoBox = document.getElementById('oc-greeks-reco');
-  const tbody = document.getElementById('oc-tbody');
 
   if (!chain) {
-    if (badge) { badge.textContent = 'AWAITING CHAIN'; badge.className = 'badge b-neutral'; }
-    if (kpiBox) kpiBox.innerHTML = '';
-    if (recoBox) recoBox.innerHTML = '<span class="muted">Tap <strong>Fetch Angel One Chain</strong> to load strikes, OI, and Greeks.</span>';
+    if (badge) { badge.textContent = 'AWAITING'; badge.className = 'badge b-neutral'; }
+    if (strikeInner) strikeInner.innerHTML = '<div class="oc-hdr-row oc-strike-hdr">Strike ⇄</div><div class="muted" style="padding:18px;font-size:11px;text-align:center;">Loading...</div>';
+    if (callInner) callInner.innerHTML = '';
+    if (putInner) putInner.innerHTML = '';
     return;
   }
 
   if (badge) {
-    badge.textContent = chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : (isDemoActive() ? 'DEMO GREEKS' : 'MODEL ESTIMATE');
+    badge.textContent = chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : (isDemoActive() ? 'DEMO CHAIN' : 'MODEL EST');
     badge.className = `badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}`;
   }
-  if (sub) sub.textContent = `${chain.source} · Expiry ${chain.expiry} (${chain.dteDays}d DTE) · Spot-based SL/TP executed in Option Strike`;
-  const updEl = document.getElementById('oc-updated-meta');
-  if (updEl) updEl.textContent = `Updated ${fmtISTTime(chain.fetchedAt)} IST`;
+  if (updEl) updEl.textContent = `${fmtISTTime(chain.fetchedAt)} IST`;
 
   const an = chain.analytics || {};
-  kpiBox.innerHTML = [
-    { lbl: `${chain.symbol} Spot`, val: Number.isFinite(chain.spot) ? chain.spot.toFixed(2) : '--', sub: `ATM ${chain.atmStrike}` },
-    { lbl: 'PCR (Put/Call OI)', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '', sub: an.pcr != null ? (an.pcr > 1 ? 'Bullish OI Support' : 'Bearish Call Resistance') : 'Connect Angel One for OI' },
-    { lbl: 'Max Pain', val: an.maxPain ? String(an.maxPain) : '--', sub: 'Option writer equilibrium' },
-    { lbl: 'ATM Straddle', val: an.atmStraddle ? `₹${an.atmStraddle}` : '--', sub: an.expectedMovePct ? `±${an.expectedMovePct}% move` : '--' },
-    { lbl: 'Call OI Wall (Res)', val: an.maxCallWall ? String(an.maxCallWall) : '--', cls: 'bear', sub: an.totalCallOI ? `Total ${(an.totalCallOI / 1e5).toFixed(1)}L` : '--' },
-    { lbl: 'Put OI Wall (Sup)', val: an.maxPutWall ? String(an.maxPutWall) : '--', cls: 'bull', sub: an.totalPutOI ? `Total ${(an.totalPutOI / 1e5).toFixed(1)}L` : '--' }
-  ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+  if (kpiBox) {
+    kpiBox.innerHTML = [
+      { lbl: 'PCR (OI)', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '', sub: an.pcr != null ? (an.pcr > 1 ? 'Bullish Support' : 'Call Resistance') : 'Connect Angel One' },
+      { lbl: 'Max Pain', val: an.maxPain ? an.maxPain.toLocaleString('en-IN') : '--', cls: 'warn', sub: 'Expiry equilibrium' },
+      { lbl: 'ATM Straddle', val: an.atmStraddle ? `₹${an.atmStraddle}` : '--', sub: an.expectedMovePct ? `±${an.expectedMovePct}% exp` : '--' },
+      { lbl: 'ATM IV', val: an.atmIV ? `${an.atmIV}%` : '--', sub: `${chain.dteDays}d DTE` },
+      { lbl: 'OI Resistance', val: an.maxCallWall ? an.maxCallWall.toLocaleString('en-IN') : '--', cls: 'bear', sub: an.totalCallOI ? `CE ${(an.totalCallOI / 1e5).toFixed(1)}L` : '--' },
+      { lbl: 'OI Support', val: an.maxPutWall ? an.maxPutWall.toLocaleString('en-IN') : '--', cls: 'bull', sub: an.totalPutOI ? `PE ${(an.totalPutOI / 1e5).toFixed(1)}L` : '--' }
+    ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+  }
 
   const pickCE = selectStrikeByGreeks(chain, 'LONG', uiPrefs.greeksCfg);
   const pickPE = selectStrikeByGreeks(chain, 'SHORT', uiPrefs.greeksCfg);
-  recoBox.innerHTML = `
-    <div>
-      <strong>Greeks Optimal LONG (CE):</strong>
-      ${pickCE.ok ? `<span class="badge b-bull">${pickCE.strike} CE</span> <span class="num">₹${pickCE.leg.ltp} · Δ${pickCE.leg.delta} · Θ${pickCE.leg.theta} · IV ${pickCE.leg.iv}%</span>` : '--'}
-    </div>
-    <div>
-      <strong>Greeks Optimal SHORT (PE):</strong>
-      ${pickPE.ok ? `<span class="badge b-bear">${pickPE.strike} PE</span> <span class="num">₹${pickPE.leg.ltp} · Δ${pickPE.leg.delta} · Θ${pickPE.leg.theta} · IV ${pickPE.leg.iv}%</span>` : '--'}
+  if (recoBox) {
+    recoBox.innerHTML = `
+      <div><strong>Greeks CE:</strong> ${pickCE.ok ? `<span class="badge b-bull">${pickCE.strike} CE</span> <span class="num">₹${pickCE.leg.ltp} · Δ${pickCE.leg.delta}</span>` : '--'}</div>
+      <div><strong>Greeks PE:</strong> ${pickPE.ok ? `<span class="badge b-bear">${pickPE.strike} PE</span> <span class="num">₹${pickPE.leg.ltp} · Δ${pickPE.leg.delta}</span>` : '--'}</div>`;
+  }
+
+  // Open positions lookup by strike for "Show open positions when available"
+  const openPosByStrike = new Map();
+  if (cust.showOpenPositions) {
+    for (const t of activeTM().getOpenTrades()) {
+      if (t.underlying === sym && Number.isFinite(t.strike)) {
+        const prev = openPosByStrike.get(t.strike) || [];
+        prev.push(`${t.lots || 1}L ${t.optionType || ''}`);
+        openPosByStrike.set(t.strike, prev);
+      }
+    }
+  }
+
+  const basketSet = new Set(state.ocBasketLegs.map((x) => x.key));
+  const colsPut = cust.columns.map(getOcColDef);
+  const colsCall = [...colsPut].reverse(); // Mirrored: LTP sits closest to center Strike!
+  const maxRowOI = Math.max(1, an.maxRowOI || 1);
+  const refSpot = Number.isFinite(liveSpot) ? liveSpot : chain.spot;
+
+  // Build Headers
+  const callHdrHtml = `<div class="oc-hdr-row">${colsCall.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('')}</div>`;
+  const strikeHdrHtml = `<div class="oc-hdr-row oc-strike-hdr" id="btn-oc-strike-reset" title="Tap to snap back to LTP &amp; OI">Strike ⇄</div>`;
+  const putHdrHtml = `<div class="oc-hdr-row">${colsPut.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('')}</div>`;
+
+  // Determine exact index where inline Live Spot Divider inserts between strikes
+  let spotInsertIdx = chain.rows.findIndex((r) => r.strike > refSpot);
+  if (spotInsertIdx === -1) spotInsertIdx = chain.rows.length;
+
+  const callRows = [callHdrHtml];
+  const strikeRows = [strikeHdrHtml];
+  const putRows = [putHdrHtml];
+
+  const spotPillRowSide = `<div class="oc-spot-row"><div class="oc-spot-line-bar"></div></div>`;
+  const spotPillRowCenter = `
+    <div class="oc-spot-center-cell" id="oc-spot-divider-anchor">
+      <div class="oc-spot-pill" id="oc-live-spot-pill">
+        <span class="num">${Number.isFinite(refSpot) ? refSpot.toFixed(2) : '--'}</span>
+        ${chgTxt ? `<span class="num ${chgCls}">${chgTxt}</span>` : ''}
+      </div>
     </div>`;
 
-  const fmtOI = (v) => Number.isFinite(v) && v > 0 ? `${(v / 1000).toFixed(1)}k` : '--';
-  const fmtBA = (leg) => (Number.isFinite(leg?.bid) && Number.isFinite(leg?.ask)) ? `${leg.bid}/${leg.ask}` : '--';
+  chain.rows.forEach((r, idx) => {
+    if (idx === spotInsertIdx) {
+      callRows.push(spotPillRowSide);
+      strikeRows.push(spotPillRowCenter);
+      putRows.push(spotPillRowSide);
+    }
 
-  tbody.innerHTML = chain.rows.map((r) => {
     const ce = r.ce || {};
     const pe = r.pe || {};
-    const ceItm = r.strike < chain.spot ? 'oc-itm-ce' : '';
-    const peItm = r.strike > chain.spot ? 'oc-itm-pe' : '';
-    const cePick = pickCE.ok && pickCE.strike === r.strike ? 'oc-picked-ce' : '';
-    const pePick = pickPE.ok && pickPE.strike === r.strike ? 'oc-picked-pe' : '';
-    return `
-      <tr class="${r.isATM ? 'oc-atm-row' : ''}">
-        <td class="${ceItm}"><button class="oc-buy-btn oc-buy-ce" data-oc-buy="CE" data-oc-strike="${r.strike}">BUY CE</button></td>
-        <td class="num ${ceItm}">${fmtOI(ce.oi)}</td>
-        <td class="num ${ceItm}">${Number.isFinite(ce.iv) ? ce.iv.toFixed(1) : '--'}</td>
-        <td class="num ${ceItm}" style="font-weight:700;">${Number.isFinite(ce.delta) ? ce.delta.toFixed(2) : '--'}</td>
-        <td class="num bear ${ceItm}">${Number.isFinite(ce.theta) ? ce.theta.toFixed(1) : '--'}</td>
-        <td class="num muted ${ceItm}">${Number.isFinite(ce.gamma) ? ce.gamma.toFixed(4) : '--'}</td>
-        <td class="num muted ${ceItm}">${fmtBA(ce)}</td>
-        <td class="num bull ${ceItm} ${cePick}" style="font-weight:800;">${Number.isFinite(ce.ltp) ? ce.ltp.toFixed(2) : '--'}</td>
-        <td class="num oc-center">${r.strike}${r.isATM ? ' ATM' : ''}</td>
-        <td class="num bear ${peItm} ${pePick}" style="font-weight:800;">${Number.isFinite(pe.ltp) ? pe.ltp.toFixed(2) : '--'}</td>
-        <td class="num muted ${peItm}">${fmtBA(pe)}</td>
-        <td class="num ${peItm}" style="font-weight:700;">${Number.isFinite(pe.delta) ? pe.delta.toFixed(2) : '--'}</td>
-        <td class="num bear ${peItm}">${Number.isFinite(pe.theta) ? pe.theta.toFixed(1) : '--'}</td>
-        <td class="num muted ${peItm}">${Number.isFinite(pe.gamma) ? pe.gamma.toFixed(4) : '--'}</td>
-        <td class="num ${peItm}">${Number.isFinite(pe.iv) ? pe.iv.toFixed(1) : '--'}</td>
-        <td class="num ${peItm}">${fmtOI(pe.oi)}</td>
-        <td class="${peItm}"><button class="oc-buy-btn oc-buy-pe" data-oc-buy="PE" data-oc-strike="${r.strike}">BUY PE</button></td>
-      </tr>`;
-  }).join('');
+    const ceItm = cust.highlightItm && r.strike < refSpot ? 'oc-itm-ce' : '';
+    const peItm = cust.highlightItm && r.strike > refSpot ? 'oc-itm-pe' : '';
+    const cePick = pickCE.ok && pickCE.strike === r.strike ? 'oc-greeks-pick-ce' : '';
+    const pePick = pickPE.ok && pickPE.strike === r.strike ? 'oc-greeks-pick-pe' : '';
+    const ceBsk = basketSet.has(`${sym}_${r.strike}_CE`) ? 'oc-in-basket' : '';
+    const peBsk = basketSet.has(`${sym}_${r.strike}_PE`) ? 'oc-in-basket' : '';
 
-  tbody.querySelectorAll('[data-oc-buy]').forEach((b) => {
-    b.onclick = () => {
-      const ot = b.dataset.ocBuy;
-      const st = Number(b.dataset.ocStrike);
-      const row = chain.rows.find((x) => x.strike === st);
-      const leg = ot === 'PE' ? row?.pe : row?.ce;
-      const inst = getInstrumentBySymbol(chain.symbol);
-      if (!leg || !inst) return;
-      openBrokerOptionOrderTicket({ inst, leg, chain, direction: ot === 'PE' ? 'SHORT' : 'LONG' });
-    };
+    const ceOiPct = (cust.showOiBars && Number(ce.oi) > 0) ? Math.min(96, Math.max(4, (ce.oi / maxRowOI) * 96)) : 0;
+    const peOiPct = (cust.showOiBars && Number(pe.oi) > 0) ? Math.min(96, Math.max(4, (pe.oi / maxRowOI) * 96)) : 0;
+
+    const ceCells = colsCall.map((d) => {
+      const f = formatOcCell(d.id, ce, inst.lotSize, cust);
+      return `<div class="oc-cell num" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
+    }).join('');
+
+    const peCells = colsPut.map((d) => {
+      const f = formatOcCell(d.id, pe, inst.lotSize, cust);
+      return `<div class="oc-cell num" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
+    }).join('');
+
+    callRows.push(`
+      <div class="oc-data-row ${ceItm} ${cePick} ${ceBsk}" data-oc-tap="CE" data-oc-strike="${r.strike}">
+        ${ceCells}
+        ${ceOiPct > 0 ? `<div class="oc-oi-bar oc-oi-bar-ce" style="width:${ceOiPct.toFixed(1)}%;"></div>` : ''}
+      </div>`);
+
+    putRows.push(`
+      <div class="oc-data-row ${peItm} ${pePick} ${peBsk}" data-oc-tap="PE" data-oc-strike="${r.strike}">
+        ${peCells}
+        ${peOiPct > 0 ? `<div class="oc-oi-bar oc-oi-bar-pe" style="width:${peOiPct.toFixed(1)}%;"></div>` : ''}
+      </div>`);
+
+    // Strike tags: Max Pain, OI resistance, OI support, Open Positions
+    const tags = [];
+    const posTags = openPosByStrike.get(r.strike);
+    if (posTags?.length) tags.push(`<span class="oc-strike-tag oc-tag-pos">${escapeHtml(posTags.join(', '))}</span>`);
+    if (cust.showMaxPain && an.maxPain === r.strike) tags.push('<span class="oc-strike-tag oc-tag-maxpain">Max Pain</span>');
+    if (cust.showOiSupportRes && an.maxCallWall === r.strike) tags.push('<span class="oc-strike-tag oc-tag-res">OI resistance</span>');
+    if (cust.showOiSupportRes && an.maxPutWall === r.strike) tags.push('<span class="oc-strike-tag oc-tag-sup">OI support</span>');
+
+    strikeRows.push(`
+      <div class="oc-strike-row">
+        <span class="oc-strike-num num">${r.strike.toLocaleString('en-IN')}</span>
+        ${tags.slice(0, 2).join('')}
+      </div>`);
   });
+
+  if (spotInsertIdx >= chain.rows.length) {
+    callRows.push(spotPillRowSide);
+    strikeRows.push(spotPillRowCenter);
+    putRows.push(spotPillRowSide);
+  }
+
+  callInner.innerHTML = callRows.join('');
+  strikeInner.innerHTML = strikeRows.join('');
+  putInner.innerHTML = putRows.join('');
+
+  bindOcMirroredScroll();
+  renderOcBasketBar();
+
+  // Restore mirrored scroll offset (start at 0 = LTP & OI next to Strike!)
+  requestAnimationFrame(() => {
+    setOcMirrorOffset(centerOnSpot ? 0 : state.ocScrollOffset, false);
+    if (centerOnSpot) {
+      const vsc = document.getElementById('oc-vscroll');
+      const anchor = document.getElementById('oc-spot-divider-anchor');
+      if (vsc && anchor) {
+        vsc.scrollTop = Math.max(0, anchor.offsetTop - Math.round(vsc.clientHeight / 2) + 17);
+      }
+    }
+  });
+
+  // Strike header tap resets mirrored horizontal scroll to LTP | OI + centers vertically on Spot
+  document.getElementById('btn-oc-strike-reset')?.addEventListener('click', () => {
+    setOcMirrorOffset(0, true);
+    const vsc = document.getElementById('oc-vscroll');
+    const anchor = document.getElementById('oc-spot-divider-anchor');
+    if (vsc && anchor) vsc.scrollTo({ top: Math.max(0, anchor.offsetTop - Math.round(vsc.clientHeight / 2) + 17), behavior: 'smooth' });
+  });
+
+  // Tap any Call or Put row -> Broker Order Ticket (or Basket toggle when Basket Mode is ON)
+  const bindRowTaps = (root) => {
+    root.querySelectorAll('[data-oc-tap]').forEach((rowEl) => {
+      rowEl.onclick = () => {
+        const ot = rowEl.dataset.ocTap;
+        const st = Number(rowEl.dataset.ocStrike);
+        const rObj = chain.rows.find((x) => x.strike === st);
+        const leg = ot === 'PE' ? rObj?.pe : rObj?.ce;
+        if (!leg || !inst) return;
+        if (state.ocBasketMode) {
+          toggleBasketLeg(chain, inst, leg);
+        } else {
+          openBrokerOptionOrderTicket({ inst, leg, chain, direction: ot === 'PE' ? 'SHORT' : 'LONG' });
+        }
+      };
+    });
+  };
+  bindRowTaps(callInner);
+  bindRowTaps(putInner);
 }
 
 // ---------- Strict Mode-Separated Clear Data Controller ----------
@@ -3703,9 +4370,9 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 });
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
-  openModal('Documentation & Workstation Info (v2.8.0)', `
+  openModal('Documentation & Workstation Info (v2.9.0)', `
     <div style="font-size:12px;display:flex;flex-direction:column;gap:8px;">
-      <div><strong>Supertrend Pro Auto Trader Workstation v2.8.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
+      <div><strong>Supertrend Pro Auto Trader Workstation v2.9.0</strong> — Desktop-first &amp; Android responsive PWA.</div>
       <div><strong>Broker Chart Controls:</strong> Drag right Y-axis up/down to scale price (double-click to Auto-Y) · Drag bottom X-axis or scroll wheel to zoom · Pinch to zoom on Android · Drag bottom bar to resize chart height.</div>
       <div><strong>Multi-Timeframe Indicators:</strong> Supertrend (10,3), EMA 8, EMA 13, EMA 21, EMA 50, EMA 200, VWAP, Bollinger Bands (20,2), and RSI (14) work seamlessly on 5m, 15m, 60m, and 1D.</div>
       <div><strong>Keyboard Shortcuts:</strong> <code>1–9</code> Pages · <code>0</code> Settings · <code>[</code> Toggle Sidebar · <code>F</code> Fullscreen Chart · <code>Esc</code> Close Dialog.</div>
@@ -4135,6 +4802,7 @@ document.getElementById('btn-hist-clear-mode')?.addEventListener('click', () => 
 document.getElementById('oc-symbol')?.addEventListener('change', (e) => {
   state.optionChainSymbol = e.target.value;
   state.optionChainExpiry = '';
+  state.ocBasketLegs = [];
   fetchOptionChainForUI(true);
 });
 document.getElementById('oc-expiry')?.addEventListener('change', (e) => {
@@ -4142,13 +4810,46 @@ document.getElementById('oc-expiry')?.addEventListener('change', (e) => {
   fetchOptionChainForUI(true);
 });
 document.getElementById('btn-oc-refresh')?.addEventListener('click', () => fetchOptionChainForUI(true));
-document.getElementById('btn-oc-save-greeks')?.addEventListener('click', () => {
-  const td = Math.max(0.25, Math.min(0.80, Number(document.getElementById('oc-target-delta')?.value) || 0.55));
-  const miv = Math.max(15, Math.min(150, Number(document.getElementById('oc-max-iv')?.value) || 45));
-  uiPrefs.greeksCfg = { ...(uiPrefs.greeksCfg || DEFAULT_GREEKS_ENTRY_CONFIG), targetDelta: td, maxIV: miv };
+
+document.getElementById('chk-oc-basket')?.addEventListener('change', (e) => {
+  state.ocBasketMode = e.target.checked;
+  if (!state.ocBasketMode && state.ocBasketLegs.length) renderOcBasketBar();
+  showToast({ type: 'NEW_SIGNAL', title: state.ocBasketMode ? 'Basket Mode ON' : 'Basket Mode OFF', body: state.ocBasketMode ? 'Tap Call/Put strikes to add multi-leg strategy.' : 'Tap any strike for instant Broker Order Ticket.' });
+});
+document.getElementById('btn-oc-analytics-toggle')?.addEventListener('click', () => {
+  uiPrefs.ocCustomise.showAnalytics = !uiPrefs.ocCustomise.showAnalytics;
   saveUIPrefs();
-  renderOptionChainPage();
-  showToast({ type: 'NEW_SIGNAL', title: 'Greeks Entry Rules Saved', body: `Target Delta: ${td.toFixed(2)} · Max IV: ${miv}%` });
+  renderOptionChainPage({ centerOnSpot: false });
+});
+document.getElementById('btn-oc-scalper')?.addEventListener('click', openOcScalperModal);
+document.getElementById('btn-oc-strategy')?.addEventListener('click', openOcStrategyBasketModal);
+document.getElementById('btn-oc-basket-clear')?.addEventListener('click', () => {
+  state.ocBasketLegs = [];
+  renderOcBasketBar();
+  renderOptionChainPage({ centerOnSpot: false });
+});
+document.getElementById('btn-oc-basket-exec')?.addEventListener('click', executeOcBasketLegs);
+
+document.getElementById('btn-oc-scroll-call')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
+document.getElementById('btn-oc-scroll-put')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
+
+// Customise Slide-Over Drawer Controls
+document.getElementById('btn-oc-customise')?.addEventListener('click', () => {
+  renderOcCustomiseDrawer();
+  document.getElementById('oc-customise-backdrop')?.classList.remove('hidden');
+});
+document.getElementById('btn-oc-cust-close')?.addEventListener('click', () => {
+  document.getElementById('oc-customise-backdrop')?.classList.add('hidden');
+});
+document.getElementById('oc-customise-backdrop')?.addEventListener('click', (e) => {
+  if (e.target.id === 'oc-customise-backdrop') e.target.classList.add('hidden');
+});
+document.getElementById('btn-oc-cust-reset')?.addEventListener('click', () => {
+  uiPrefs.ocCustomise = { ...DEFAULT_OC_CUSTOMISE, columns: [...DEFAULT_OC_CUSTOMISE.columns] };
+  saveUIPrefs();
+  renderOcCustomiseDrawer();
+  renderOptionChainPage({ centerOnSpot: true });
+  showToast({ type: 'NEW_SIGNAL', title: 'Option Chain Reset', body: 'Restored default columns and view toggles.' });
 });
 
 document.getElementById('btn-angel-login')?.addEventListener('click', async () => {
@@ -4410,7 +5111,7 @@ function renderCurrentPage() {
   switch (state.activePage) {
     case 'dashboard': renderDashboard(); break;
     case 'scanner': renderScanner(); break;
-    case 'options': if (!state.optionChainsBySymbol.has(state.optionChainSymbol)) fetchOptionChainForUI(false); else renderOptionChainPage(); break;
+    case 'options': if (!state.optionChainsBySymbol.has(state.optionChainSymbol)) fetchOptionChainForUI(false); else renderOptionChainPage({ centerOnSpot: true }); break;
     case 'signals': renderSignals(); break;
     case 'trades': renderOpenTrades(); break;
     case 'history': renderHistory(); break;
