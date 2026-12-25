@@ -563,7 +563,6 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
   const vwapV = calcSessionVWAP(bars);
   const chartVwap = calcChartSessionVWAP(bars);
   const volM = calcVolumeMetrics(bars, 20);
-  const volM = calcVolumeMetrics(bars, 20);
   const bb = calcBollinger(closes, 20, 2.0);
   const rsiV = calcRSI(closes, 14);
   const { htfCloseAligned, htfEmaAligned } = alignCompletedHTF(bars, htfBars, cfg.htfMinutes, cfg.htfEmaLen);
@@ -692,6 +691,9 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
       const isStrong = isL ? strongL : strongS;
       const sc = isL ? scoreL : scoreS;
       const setupIdx = isRv ? 3 : (isL ? setupIdL : setupIdS);
+      const vrNow = volM.volRatio[i];
+      const isBreakoutOrFlip = setupIdx === 0 || setupIdx === 2;
+      if (cfg.strictVolumeGate && isBreakoutOrFlip && Number.isFinite(vrNow) && vrNow < (cfg.minBreakoutVolRatio || 1.1)) continue;
       const baselineDist = atrV[i] * cfg.slMult;
       const slCalc = (cfg.slModel && cfg.slModel !== 'ATR_BASELINE')
         ? computeStopLossForModel({

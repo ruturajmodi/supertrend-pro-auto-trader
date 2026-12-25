@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.5.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.5.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.5.1" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.5.1" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.5.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.5.1) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.5.0</div>
+        <div class="splash-sub">AUTO TRADER · v3.5.1</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -49,6 +49,31 @@
       <div class="splash-skip">Tap anywhere to enter</div>
     </div>
   </div>
+  <!-- Boot Failsafe: ensures tap-to-skip & auto-recovery if a cached module ever fails -->
+  <script>
+    (function () {
+      var sp = document.getElementById('app-splash-screen');
+      if (!sp) return;
+      var dismiss = function () {
+        if (!sp || !sp.parentNode) return;
+        sp.classList.add('is-hiding');
+        setTimeout(function () { try { sp.remove(); } catch (_) {} }, 460);
+      };
+      sp.addEventListener('click', dismiss);
+      window.addEventListener('error', function (ev) {
+        if (window.__ST_PRO_BOOTED) return;
+        var st = document.getElementById('splash-status-text');
+        if (st) st.textContent = 'Boot Error: ' + (ev.message || 'Module load failed — tap to dismiss & reload');
+      });
+      setTimeout(function () {
+        if (!window.__ST_PRO_BOOTED) {
+          var st = document.getElementById('splash-status-text');
+          if (st) st.textContent = 'Slow or cached script detected — tap anywhere to open or clear site cache.';
+          setTimeout(dismiss, 1400);
+        }
+      }, 3600);
+    })();
+  </script>
 
   <!-- TOP STATUS BAR -->
   <header class="topbar">
@@ -183,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.5.0</span>
+          <span class="num">v3.5.1</span>
         </div>
       </div>
     </aside>
@@ -1770,6 +1795,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.5.0"></script>
+  <script type="module" src="./js/app.js?v=3.5.1"></script>
 </body>
 </html>

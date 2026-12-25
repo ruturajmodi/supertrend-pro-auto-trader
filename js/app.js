@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.5.0)
+// js/app.js — Institutional Workstation Controller (v3.5.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -438,6 +438,7 @@ document.getElementById('btn-theme-cycle')?.addEventListener('click', cycleTheme
 
 // ---------- IST Clock & Market Session Status ----------
 // ---------- Launch Splash Screen Controller (Non-Blocking, Tap-to-Skip) ----------
+window.__ST_PRO_BOOTED = true;
 const splashCtrl = (() => {
   let dismissed = false;
   const setProgress = (pct, msg) => {
@@ -5405,7 +5406,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.5.0)',
+    'Complete Operations & User Manual (v3.5.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5415,7 +5416,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.5.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.5.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });

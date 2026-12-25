@@ -332,7 +332,7 @@ assert.ok(orbSetups.has('ORB_RETEST_REJECTION'));
 const vwapOut = evaluateVwapPriceActionStrategy(niftyInst, gen.bars);
 assert.ok(Array.isArray(vwapOut.signals));
 
-// 21. Verify v3.5.0 Real Near-Month Futures Volume & Basis-Adjusted Futures VWAP Merger + Strict Volume Gate
+// 21. Verify v3.5.1 Real Near-Month Futures Volume & Basis-Adjusted Futures VWAP Merger + Strict Volume Gate
 const spotNoVol = gen.bars.map((b) => ({ ...b, volume: 0 }));
 const synthFut = gen.bars.map((b, idx) => ({ ...b, open: b.open + 65, high: b.high + 65, low: b.low + 65, close: b.close + 65, volume: 50000 + (idx % 5) * 20000 }));
 const mergedSpot = mergeVolumeProxyOntoSpotBars(spotNoVol, { ok: true, proxyType: 'FUTURES', proxySymbol: 'NIFTY29DEC26FUT', bars: synthFut });
@@ -346,7 +346,7 @@ assert.equal(indFut.vwapMode, 'FUTURES_VWAP', 'Indicator suite must detect FUTUR
 assert.equal(indFut.volSource, 'FUTURES', 'Indicator suite must expose FUTURES volume source');
 assert.ok(Number.isFinite(indFut.volRatio[indFut.volRatio.length - 1]), 'Indicator suite must compute 20-SMA Volume Ratio');
 
-console.log('ALL v3.5.0 REDESIGN TESTS PASSED');
+console.log('ALL v3.5.1 REDESIGN TESTS PASSED');
 
 
 
