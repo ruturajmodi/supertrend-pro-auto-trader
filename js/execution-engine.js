@@ -177,13 +177,13 @@ export function resolveExecutionContract(signal, instrument, optionQuote = null)
         strike: optionQuote.strike || signal.refStrike,
         expiry: optionQuote.expiry || instrument.expiry
       },
-      execDirection: 'LONG',
-      execSide: 'BUY',
+      execDirection: optionQuote.side === 'SELL' ? 'SHORT' : 'LONG',
+      execSide: optionQuote.side === 'SELL' ? 'SELL' : 'BUY',
       entryPrice: optionQuote.premium,
-      slPrice: optSL,
-      t1: t1Opt,
-      t2: t2Opt,
-      t3: t3Opt,
+      slPrice: optionQuote.side === 'SELL' ? Number((optionQuote.premium + risk).toFixed(2)) : optSL,
+      t1: optionQuote.side === 'SELL' ? Number(Math.max(0.5, optionQuote.premium - risk * 0.5).toFixed(2)) : t1Opt,
+      t2: optionQuote.side === 'SELL' ? Number(Math.max(0.5, optionQuote.premium - risk * 0.8).toFixed(2)) : t2Opt,
+      t3: optionQuote.side === 'SELL' ? Number(Math.max(0.5, optionQuote.premium - risk * 1.2).toFixed(2)) : t3Opt,
       greeks: optionQuote.greeks || null,
       spotTracking
     };
@@ -542,7 +542,8 @@ export class UnifiedExecutionEngine {
     const res = await this._openValidatedPosition(
       allowMultiple ? { ...signal, allowDuplicateStrike: true } : signal,
       instrument,
-      optionQuote
+      optionQuote,
+      { overrideLots: Number(execOpts?.overrideLots) || null }
     );
     if (res.ok && !isManual) this.processedEventIds.add(eventKey);
     return res;
@@ -635,12 +636,15 @@ export class UnifiedExecutionEngine {
       return contract;
     }
 
+    const effectiveRiskCfg = (meta?.overrideLots && meta.overrideLots >= 1)
+      ? { ...this.riskCfg, quantityMode: 'FIXED', globalFixedLots: Math.floor(meta.overrideLots) }
+      : this.riskCfg;
     const qtyRes = calculateTradeQuantity({
       instrument: contract.execInstrument,
       entryPrice: contract.entryPrice,
       slPrice: contract.slPrice,
       strategyId: signal.strategyId || 'SUPERTREND_PRO_V2',
-      riskCfg: this.riskCfg
+      riskCfg: effectiveRiskCfg
     });
     if (!qtyRes.ok) {
       this._log('WARN', 'QTY_REJECTED', qtyRes.reason);

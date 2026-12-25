@@ -142,32 +142,100 @@ export function solveImpliedVolatility({ marketPrice, spot, strike, dteDays, opt
   return Number(((lo + hi) / 2).toFixed(2));
 }
 
+// Known major NSE/BSE weekday trading holidays that shift Tuesday/Thursday expiries to the preceding trading day
+const INDIAN_EXCHANGE_HOLIDAYS = new Set([
+  '2026-12-25', // Christmas
+  '2027-01-26', // Republic Day (Tue -> shifts NSE Jan monthly expiry to Mon 25 Jan 2027)
+  '2027-03-23', // Holi
+  '2027-04-14', // Ambedkar Jayanti
+  '2027-08-15', // Independence Day
+  '2027-10-02'  // Gandhi Jayanti
+]);
+
+function shiftForHoliday(utcDate) {
+  let d = new Date(utcDate.getTime());
+  for (let guard = 0; guard < 5; guard++) {
+    const iso = d.toISOString().slice(0, 10);
+    const dow = d.getUTCDay();
+    if (dow !== 0 && dow !== 6 && !INDIAN_EXCHANGE_HOLIDAYS.has(iso)) return d;
+    d = new Date(d.getTime() - 86400000);
+  }
+  return d;
+}
+
+/**
+ * Exact 2026 SEBI Index Expiry Calendar:
+ * - NIFTY: Weekly + Monthly every Tuesday
+ * - SENSEX: Weekly + Monthly every Thursday
+ * - BANKNIFTY, FINNIFTY, MIDCPNIFTY: Monthly ONLY (Last Tuesday of each month)
+ * Holiday-adjusted to preceding trading day.
+ */
 export function getUpcomingExpiries(symbol = 'NIFTY', count = 5, nowMs = Date.now()) {
-  const targetDow = symbol === 'SENSEX' ? 4 : symbol === 'MIDCPNIFTY' ? 1 : 2;
+  const sym = String(symbol || 'NIFTY').toUpperCase();
+  const isWeekly = sym === 'NIFTY' || sym === 'SENSEX';
+  const targetDow = sym === 'SENSEX' ? 4 : 2; // BSE = Thursday (4), NSE = Tuesday (2)
   const istNow = new Date(nowMs + 19800000);
-  const startUtc = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
+  const todayUtc = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
   const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 
+  const fmtEntry = (d, isMonthly) => {
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mmm = MONTHS_SHORT[d.getUTCMonth()];
+    const mmmTitle = mmm[0] + mmm.slice(1).toLowerCase();
+    const yyyy = d.getUTCFullYear();
+    const yy = String(yyyy).slice(-2);
+    const offsetDays = Math.round((d.getTime() - todayUtc.getTime()) / 86400000);
+    const dteDays = Math.max(0.25, offsetDays + (mins < 930 ? (930 - mins) / 1440 : 0.15));
+    return {
+      angelExpiry: `${dd}${mmm}${yyyy}`,
+      shortExpiry: `${dd}${mmm}${yy}`,
+      displayLabel: `${dd} ${mmmTitle}${isMonthly ? ' (M)' : ''}`,
+      isoDate: d.toISOString().slice(0, 10),
+      isMonthly,
+      dteDays: Number(dteDays.toFixed(2))
+    };
+  };
+
+  const seenIso = new Set();
   const list = [];
-  for (let offset = 0; offset < 90 && list.length < count; offset++) {
-    const d = new Date(startUtc.getTime() + offset * 86400000);
-    if (offset === 0 && mins > 930) continue;
-    if (d.getUTCDay() === targetDow) {
-      const dd = String(d.getUTCDate()).padStart(2, '0');
-      const mmm = MONTHS_SHORT[d.getUTCMonth()];
-      const mmmTitle = mmm[0] + mmm.slice(1).toLowerCase();
-      const yyyy = d.getUTCFullYear();
-      const yy = String(yyyy).slice(-2);
-      const dteDays = Math.max(0.35, offset + (mins < 930 ? (930 - mins) / 1440 : 0.2));
-      list.push({
-        angelExpiry: `${dd}${mmm}${yyyy}`,
-        shortExpiry: `${dd}${mmm}${yy}`,
-        displayLabel: `${dd} ${mmmTitle}`,
-        isoDate: d.toISOString().slice(0, 10),
-        dteDays: Number(dteDays.toFixed(2))
-      });
+
+  if (isWeekly) {
+    for (let offset = 0; offset < 120 && list.length < count; offset++) {
+      const raw = new Date(todayUtc.getTime() + offset * 86400000);
+      if (raw.getUTCDay() !== targetDow) continue;
+      // Check if this is the last targetDow of its month
+      const nextWeek = new Date(raw.getTime() + 7 * 86400000);
+      const isMonthly = nextWeek.getUTCMonth() !== raw.getUTCMonth();
+      const adj = shiftForHoliday(raw);
+      const adjOffset = Math.round((adj.getTime() - todayUtc.getTime()) / 86400000);
+      if (adjOffset < 0 || (adjOffset === 0 && mins > 930)) continue;
+      const iso = adj.toISOString().slice(0, 10);
+      if (seenIso.has(iso)) continue;
+      seenIso.add(iso);
+      list.push(fmtEntry(adj, isMonthly));
+    }
+  } else {
+    // Monthly-only NSE indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY): Last Tuesday of each month
+    let yr = todayUtc.getUTCFullYear();
+    let mo = todayUtc.getUTCMonth();
+    for (let step = 0; step < 12 && list.length < count; step++) {
+      const lastDayOfMonth = new Date(Date.UTC(yr, mo + 1, 0));
+      let d = lastDayOfMonth;
+      while (d.getUTCDay() !== targetDow) d = new Date(d.getTime() - 86400000);
+      const adj = shiftForHoliday(d);
+      const adjOffset = Math.round((adj.getTime() - todayUtc.getTime()) / 86400000);
+      if (adjOffset > 0 || (adjOffset === 0 && mins <= 930)) {
+        const iso = adj.toISOString().slice(0, 10);
+        if (!seenIso.has(iso)) {
+          seenIso.add(iso);
+          list.push(fmtEntry(adj, true));
+        }
+      }
+      mo++;
+      if (mo > 11) { mo = 0; yr++; }
     }
   }
+
   return list;
 }
 
@@ -295,6 +363,123 @@ export async function fetchAngelOptionChain({ workerUrl, apiSecret = '', symbol,
  * Transparent Black-Scholes Model Option Chain (strictly labelled ESTIMATED when Angel One is disconnected or in Demo Mode).
  * Notice: OI & Volume are left `null` outside Demo Mode so zero fake OI numbers are ever fabricated!
  */
+
+/**
+ * Fetch REAL live NSE India Option Chain via Worker (`/api/nse/option-chain`) for NSE indices
+ * (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY) when Angel One SmartAPI isn't logged in yet.
+ * Solves exact Black-Scholes Delta/Gamma/Theta/Vega from real live NSE LTP & IV!
+ */
+export async function fetchNseOptionChain({ workerUrl, apiSecret = '', symbol, expiry = '', spot = null, strikeStep = 50, strikesEachSide = 10 }) {
+  const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl) throw new Error('Cloudflare Worker URL not configured.');
+  if (symbol === 'SENSEX') throw new Error('NSE Option Chain does not cover BSE SENSEX (connect Angel One SmartAPI for live SENSEX chain).');
+
+  const headers = {};
+  if (apiSecret) headers['X-API-Key'] = apiSecret;
+  const qs = new URLSearchParams({
+    symbol,
+    expiry: expiry || '',
+    step: String(strikeStep),
+    strikes: String(strikesEachSide),
+    _t: String(Date.now())
+  });
+  const res = await fetch(`${cleanUrl}/api/nse/option-chain?${qs.toString()}`, { headers, cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok || !Array.isArray(data.rows) || !data.rows.length) {
+    throw new Error(data.error || `NSE Option Chain HTTP ${res.status}`);
+  }
+
+  const refSpot = Number(data.spot) || Number(spot);
+  const usedExpiry = data.expiry || expiry;
+  const dteDays = getDteFromAngelExpiry(usedExpiry);
+
+  const rows = data.rows.map((row) => {
+    const enrichGreeks = (leg, optType) => {
+      if (!leg) return null;
+      const ltp = Number(leg.ltp);
+      if (Number.isFinite(ltp) && ltp > 0 && Number.isFinite(refSpot)) {
+        const iv = Number.isFinite(leg.iv) && leg.iv > 0
+          ? leg.iv
+          : solveImpliedVolatility({ marketPrice: ltp, spot: refSpot, strike: row.strike, dteDays, optionType: optType });
+        const bs = calcBlackScholesGreeks({ spot: refSpot, strike: row.strike, dteDays, ivPct: iv, optionType: optType });
+        return { ...leg, iv: bs.iv, delta: bs.delta, gamma: bs.gamma, theta: bs.theta, vega: bs.vega, greeksSource: 'BS_FROM_NSE_LIVE' };
+      }
+      return leg;
+    };
+    const ceBase = enrichGreeks(row.ce, 'CE');
+    const peBase = enrichGreeks(row.pe, 'PE');
+    return {
+      strike: row.strike,
+      isATM: row.strike === data.atmStrike,
+      ce: enrichLegDerivedMetrics(ceBase, row.strike, refSpot, 'CE', peBase?.oi),
+      pe: enrichLegDerivedMetrics(peBase, row.strike, refSpot, 'PE', ceBase?.oi)
+    };
+  });
+
+  const analytics = calcChainAnalytics(rows, data.atmStrike, refSpot);
+  return {
+    ok: true,
+    isLiveBrokerData: true,
+    feedTier: 'NSE_LIVE',
+    source: 'LIVE (NSE India Option Chain)',
+    symbol,
+    expiry: usedExpiry,
+    availableExpiries: data.availableExpiries || null,
+    dteDays,
+    spot: refSpot,
+    atmStrike: data.atmStrike,
+    rows,
+    analytics,
+    fetchedAt: Date.now()
+  };
+}
+
+/**
+ * Smoothly re-price every strike's LTP, LTP Chg%, Intrinsic, and Time Value in-place
+ * using Delta-Gamma when live Spot ticks every 0.5s/1s between full Broker/NSE chain polls.
+ */
+export function repriceChainInPlace(chain, newSpot) {
+  if (!chain || !Array.isArray(chain.rows) || !Number.isFinite(newSpot) || newSpot <= 0) return [];
+  const prevSpot = Number(chain.spot);
+  if (!Number.isFinite(prevSpot) || Math.abs(newSpot - prevSpot) < 0.05) return [];
+  const dS = newSpot - prevSpot;
+  chain.spot = newSpot;
+
+  const updates = [];
+  for (const r of chain.rows) {
+    for (const key of ['ce', 'pe']) {
+      const leg = r[key];
+      if (!leg || !Number.isFinite(leg.ltp) || leg.ltp <= 0) continue;
+      const oldLtp = leg.ltp;
+      const delta = Number(leg.delta) || 0;
+      const gamma = Number(leg.gamma) || 0;
+      const dOpt = (delta * dS) + (0.5 * gamma * dS * dS);
+      const nextLtp = Math.max(0.05, Number((oldLtp + dOpt).toFixed(2)));
+      if (Math.abs(nextLtp - oldLtp) < 0.01) continue;
+
+      const tickDir = nextLtp > oldLtp ? 'up' : 'dn';
+      leg.ltp = nextLtp;
+      leg.tickDir = tickDir;
+      if (Number.isFinite(leg.prevClose) && leg.prevClose > 0) {
+        leg.ltpChg = Number((nextLtp - leg.prevClose).toFixed(2));
+        leg.ltpChgPct = Number(((leg.ltpChg / leg.prevClose) * 100).toFixed(1));
+      }
+      const intr = key === 'ce' ? Math.max(0, newSpot - r.strike) : Math.max(0, r.strike - newSpot);
+      leg.intrinsic = Number(intr.toFixed(2));
+      leg.timeValue = Number(Math.max(0, nextLtp - intr).toFixed(2));
+      leg.breakeven = Number((key === 'ce' ? (r.strike + nextLtp) : (r.strike - nextLtp)).toFixed(2));
+      leg.breakevenPct = Number((((leg.breakeven - newSpot) / newSpot) * 100).toFixed(2));
+      if (Number.isFinite(leg.bid) && Number.isFinite(leg.ask)) {
+        const halfSpread = Math.max(0.05, (leg.ask - leg.bid) / 2);
+        leg.bid = Number(Math.max(0.05, nextLtp - halfSpread).toFixed(2));
+        leg.ask = Number((nextLtp + halfSpread).toFixed(2));
+      }
+      updates.push({ strike: r.strike, optType: key === 'ce' ? 'CE' : 'PE', leg, tickDir });
+    }
+  }
+  return updates;
+}
+
 export function buildEstimatedOptionChain({ symbol, spot, strikeStep = 50, expiry, vix = 14.5, strikesEachSide = 10, isDemo = false, spotChange = 0 }) {
   const refSpot = Number(spot);
   if (!Number.isFinite(refSpot) || refSpot <= 0) return null;

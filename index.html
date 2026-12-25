@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.0</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.1</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.0.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.0.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.1.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.1.0" />
 </head>
 <body>
   <!-- TOP STATUS BAR -->
@@ -148,7 +148,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.0.0</span>
+          <span class="num">v3.1.0</span>
         </div>
       </div>
     </aside>
@@ -459,17 +459,27 @@
           <div id="oc-greeks-reco" class="panel row" style="padding:7px 10px;font-size:11.5px;"></div>
         </div>
 
-        <!-- Sub-Header Bar: < CALL | Expiry ⌄ | PUT > -->
+        <!-- Sub-Header Bar: < CALL | Expiry ⌄ · ⊙ ATM | PUT > -->
         <div class="oc-subbar">
           <button id="btn-oc-scroll-call" class="oc-side-pill" title="Scroll Call Columns Outward">&lt; CALL</button>
           <div class="flex" style="gap:6px;">
             <select id="oc-expiry" class="oc-exp-sel" aria-label="Select Expiry Date"></select>
+            <button id="btn-oc-jump-atm" class="oc-side-pill" title="Center vertically on Spot &amp; snap columns to LTP/OI">⊙ ATM</button>
           </div>
           <button id="btn-oc-scroll-put" class="oc-side-pill" title="Scroll Put Columns Outward">PUT &gt;</button>
         </div>
 
-        <!-- 3-Pane Synchronized Mirrored Option Chain -->
+        <!-- 3-Pane Synchronized Mirrored Option Chain with Permanently Fixed Column Header -->
         <div class="oc-mirror-shell">
+          <div class="oc-pinned-hdr" id="oc-pinned-hdr">
+            <div class="oc-hdr-pane-call" id="oc-hdr-call">
+              <div class="oc-hdr-inner" id="oc-hdr-call-inner"></div>
+            </div>
+            <div class="oc-hdr-pane-strike" id="oc-hdr-strike" title="Tap to snap back to LTP &amp; OI and center on Spot">Strike ⇄</div>
+            <div class="oc-hdr-pane-put" id="oc-hdr-put">
+              <div class="oc-hdr-inner" id="oc-hdr-put-inner"></div>
+            </div>
+          </div>
           <div class="oc-vscroll" id="oc-vscroll">
             <div class="oc-panes-grid" id="oc-panes-grid">
               <div class="oc-pane-call" id="oc-pane-call">
@@ -1584,6 +1594,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.0.0"></script>
+  <script type="module" src="./js/app.js?v=3.1.0"></script>
 </body>
 </html>

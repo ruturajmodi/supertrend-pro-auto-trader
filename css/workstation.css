@@ -2149,3 +2149,116 @@ tbody tr:last-child td { border-bottom: none; }
 .um-doc th, .um-doc td { border: 1px solid var(--border-subtle); padding: 6px 8px; text-align: left; white-space: normal; }
 .um-doc th { background: var(--bg-subtle); font-weight: 700; }
 @media (max-width: 960px) { .spread-preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .um-arch-grid { grid-template-columns: 1fr; } .um-toc ol { columns: 1; } }
+
+
+/* ========== v3.1.0 Permanently Fixed Option Chain Header + Live Ticks + Enhanced Broker Ticket ========== */
+.oc-pinned-hdr {
+  display: flex;
+  width: 100%;
+  align-items: stretch;
+  background: var(--bg-subtle);
+  border-bottom: 1.5px solid var(--border-strong);
+  z-index: 10;
+  position: relative;
+  user-select: none;
+}
+.oc-pinned-hdr.mode-call .oc-hdr-pane-put { display: none; }
+.oc-pinned-hdr.mode-put .oc-hdr-pane-call { display: none; }
+
+.oc-hdr-pane-call,
+.oc-hdr-pane-put {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.oc-hdr-pane-call::-webkit-scrollbar,
+.oc-hdr-pane-put::-webkit-scrollbar { display: none; }
+
+.oc-hdr-pane-strike {
+  flex: 0 0 96px;
+  width: 96px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: var(--bg-subtle);
+  border-left: 1px solid var(--border-strong);
+  border-right: 1px solid var(--border-strong);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--text-primary);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.oc-hdr-pane-strike:hover { color: var(--accent); }
+
+.oc-hdr-inner {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  width: max-content;
+  min-width: 100%;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.oc-hdr-pane-put .oc-hdr-cell { align-items: flex-start; }
+
+@keyframes ocFlashUp {
+  0% { background-color: rgba(16, 185, 129, 0.28); }
+  100% { background-color: transparent; }
+}
+@keyframes ocFlashDn {
+  0% { background-color: rgba(239, 68, 68, 0.28); }
+  100% { background-color: transparent; }
+}
+.oc-tick-up { animation: ocFlashUp 0.55s ease-out; border-radius: 4px; }
+.oc-tick-dn { animation: ocFlashDn 0.55s ease-out; border-radius: 4px; }
+
+.ticket-side-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.ticket-side-btn {
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.ticket-side-btn.active-buy { background: var(--bull); border-color: var(--bull); color: #FFFFFF; }
+.ticket-side-btn.active-sell { background: var(--bear); border-color: var(--bear); color: #FFFFFF; }
+
+.ticket-lot-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+.ticket-lot-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.ticket-lot-pill.active { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
+
+@media (max-width: 960px) {
+  .oc-hdr-pane-strike { flex: 0 0 84px; width: 84px; }
+}

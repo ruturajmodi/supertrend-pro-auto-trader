@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.0.0)
+// js/app.js — Institutional Workstation Controller (v3.1.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -24,6 +24,8 @@ import {
   DEFAULT_OC_CUSTOMISE,
   getUpcomingExpiries,
   fetchAngelOptionChain,
+  fetchNseOptionChain,
+  repriceChainInPlace,
   buildEstimatedOptionChain,
   selectStrikeByGreeks,
   projectOptionLevelsFromSpot
@@ -169,6 +171,8 @@ const state = {
   ocBasketMode: false,
   ocBasketLegs: [],
   ocScrollOffset: 0,
+  ocLastLivePollAt: 0,
+  ocRefreshInFlight: false,
   cloudStatus: null,
   showAllMobileKpis: false,
   signalView: window.innerWidth <= 960 ? 'cards' : 'table',
@@ -1060,6 +1064,7 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
     return cached;
   }
 
+  // Tier 1: Real Angel One SmartAPI Option Chain + Greeks (all 5 indices including BSE SENSEX)
   if (!isDemoActive() && state.workerUrl && state.conn.angel.state === 'connected') {
     try {
       const liveChain = await fetchAngelOptionChain({
@@ -1072,10 +1077,30 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
         strikesEachSide: 10
       });
       state.optionChainsBySymbol.set(symbol, liveChain);
+      state.ocLastLivePollAt = Date.now();
       return liveChain;
     } catch (_) {}
   }
 
+  // Tier 2: Real NSE India Live Option Chain via Cloudflare Worker (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY)
+  if (!isDemoActive() && state.workerUrl && symbol !== 'SENSEX') {
+    try {
+      const nseChain = await fetchNseOptionChain({
+        workerUrl: state.workerUrl,
+        apiSecret: state.workerApiKey,
+        symbol,
+        expiry: exp,
+        spot,
+        strikeStep: inst.strikeStep || 50,
+        strikesEachSide: 10
+      });
+      state.optionChainsBySymbol.set(symbol, nseChain);
+      state.ocLastLivePollAt = Date.now();
+      return nseChain;
+    } catch (_) {}
+  }
+
+  // Tier 3: Transparent Black-Scholes Model Fallback (Demo or when both Angel One & NSE are unreachable)
   if (!Number.isFinite(spot) || spot <= 0) return cached || null;
   const vix = state.marketQuotes.get('INDIAVIX')?.ltp || 14.5;
   const estChain = buildEstimatedOptionChain({
@@ -1438,6 +1463,14 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
         if (pillEl) {
           pillEl.innerHTML = `<span class="num">${ocQ.ltp.toFixed(2)}</span>` + (chgTxt ? `<span class="num ${chgCls}">${chgTxt}</span>` : '');
         }
+        patchOptionChainLiveTicks(state.optionChainSymbol, ocQ.ltp);
+      }
+      if (!isDemoActive() && state.workerUrl && !state.ocRefreshInFlight && (Date.now() - (state.ocLastLivePollAt || 0)) >= 15000) {
+        state.ocRefreshInFlight = true;
+        getOrFetchOptionChain(state.optionChainSymbol, { forceRefresh: true, expiryOverride: state.optionChainExpiry })
+          .then((ch) => { if (ch && state.activePage === 'options') renderOptionChainPage({ centerOnSpot: false, preserveVScroll: true }); })
+          .catch(() => {})
+          .finally(() => { state.ocRefreshInFlight = false; });
       }
     }
   }
@@ -1604,6 +1637,16 @@ function patchLivePositionsAndKPIsDOM() {
     if (pill) {
       pill.classList.toggle('is-profit', upnl >= 0);
       pill.classList.toggle('is-loss', upnl < 0);
+    }
+    if (t.structureType === 'SPREAD') {
+      document.querySelectorAll(`[data-live-maxp="${t.tradeId}"]`).forEach((el) => {
+        el.textContent = `${t.lastProfitPctOfMax ?? 0}% MaxP`;
+      });
+      (t.legs || []).forEach((l, li) => {
+        document.querySelectorAll(`[data-live-leg="${t.tradeId}_${li}"]`).forEach((el) => {
+          el.textContent = `${l.side} ${l.strike}${l.optionType} ₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}`;
+        });
+      });
     }
   }
 
@@ -1912,7 +1955,7 @@ function renderDashboard() {
         const dirBadgeCls = isSp ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear');
         const dirBadgeTxt = isSp ? (t.spreadMeta?.isCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD') : t.direction;
         const legsChips = isSp && t.legs?.length
-          ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType} ₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}</span>`).join('')}</div>`
+          ? `<div class="spread-legs-strip">${t.legs.map((l, li) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num" data-live-leg="${t.tradeId}_${li}">${l.side} ${l.strike}${l.optionType} ₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}</span>`).join('')}</div>`
           : '';
         return `
           <div class="active-trade-pill ${upnl >= 0 ? 'is-profit' : 'is-loss'}" data-at-pill="${t.tradeId}">
@@ -1922,7 +1965,7 @@ function renderDashboard() {
                 <strong style="font-size:12.5px;">${t.instrument}</strong>
                 <span class="num muted" style="font-size:11px;">x${t.remainingQuantity}</span>
                 ${isSp
-                  ? `<span class="badge b-neutral num">${t.lastProfitPctOfMax ?? 0}% MaxP</span>`
+                  ? `<span class="badge b-neutral num" data-live-maxp="${t.tradeId}">${t.lastProfitPctOfMax ?? 0}% MaxP</span>`
                   : `<span class="tp-stepper"><span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span><span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span><span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span></span>`}
               </div>
               <div class="num muted" style="font-size:11px;margin-top:2px;">
@@ -2353,47 +2396,106 @@ function bindOcMirroredScroll() {
   if (ocScrollListenersBound) return;
   const callPane = document.getElementById('oc-pane-call');
   const putPane = document.getElementById('oc-pane-put');
-  if (!callPane || !putPane) return;
+  const hdrCall = document.getElementById('oc-hdr-call');
+  const hdrPut = document.getElementById('oc-hdr-put');
+  if (!callPane || !putPane || !hdrCall || !hdrPut) return;
   ocScrollListenersBound = true;
 
-  callPane.addEventListener('scroll', () => {
+  const syncFromCall = (srcEl) => {
     if (ocScrollSyncLock) return;
     ocScrollSyncLock = true;
-    const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
-    const d = Math.max(0, maxC - callPane.scrollLeft);
+    const maxC = Math.max(0, srcEl.scrollWidth - srcEl.clientWidth);
+    const d = Math.max(0, maxC - srcEl.scrollLeft);
     state.ocScrollOffset = d;
+    if (srcEl !== callPane) callPane.scrollLeft = Math.max(0, Math.max(0, callPane.scrollWidth - callPane.clientWidth) - d);
+    if (srcEl !== hdrCall) hdrCall.scrollLeft = Math.max(0, Math.max(0, hdrCall.scrollWidth - hdrCall.clientWidth) - d);
     putPane.scrollLeft = d;
+    hdrPut.scrollLeft = d;
     requestAnimationFrame(() => { ocScrollSyncLock = false; });
-  }, { passive: true });
+  };
 
-  putPane.addEventListener('scroll', () => {
+  const syncFromPut = (srcEl) => {
     if (ocScrollSyncLock) return;
     ocScrollSyncLock = true;
-    const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
-    const d = Math.max(0, putPane.scrollLeft);
+    const d = Math.max(0, srcEl.scrollLeft);
     state.ocScrollOffset = d;
-    callPane.scrollLeft = Math.max(0, maxC - d);
+    if (srcEl !== putPane) putPane.scrollLeft = d;
+    if (srcEl !== hdrPut) hdrPut.scrollLeft = d;
+    callPane.scrollLeft = Math.max(0, Math.max(0, callPane.scrollWidth - callPane.clientWidth) - d);
+    hdrCall.scrollLeft = Math.max(0, Math.max(0, hdrCall.scrollWidth - hdrCall.clientWidth) - d);
     requestAnimationFrame(() => { ocScrollSyncLock = false; });
-  }, { passive: true });
+  };
+
+  callPane.addEventListener('scroll', () => syncFromCall(callPane), { passive: true });
+  hdrCall.addEventListener('scroll', () => syncFromCall(hdrCall), { passive: true });
+  putPane.addEventListener('scroll', () => syncFromPut(putPane), { passive: true });
+  hdrPut.addEventListener('scroll', () => syncFromPut(hdrPut), { passive: true });
 }
 
 function setOcMirrorOffset(offsetPx, smooth = false) {
   const callPane = document.getElementById('oc-pane-call');
   const putPane = document.getElementById('oc-pane-put');
+  const hdrCall = document.getElementById('oc-hdr-call');
+  const hdrPut = document.getElementById('oc-hdr-put');
   if (!callPane || !putPane) return;
   const maxC = Math.max(0, callPane.scrollWidth - callPane.clientWidth);
   const maxP = Math.max(0, putPane.scrollWidth - putPane.clientWidth);
   const d = Math.max(0, Math.min(Math.max(maxC, maxP), offsetPx));
   state.ocScrollOffset = d;
   ocScrollSyncLock = true;
+  const cLeft = Math.max(0, maxC - d);
   if (smooth) {
-    callPane.scrollTo({ left: Math.max(0, maxC - d), behavior: 'smooth' });
+    callPane.scrollTo({ left: cLeft, behavior: 'smooth' });
     putPane.scrollTo({ left: d, behavior: 'smooth' });
+    if (hdrCall) hdrCall.scrollTo({ left: cLeft, behavior: 'smooth' });
+    if (hdrPut) hdrPut.scrollTo({ left: d, behavior: 'smooth' });
     setTimeout(() => { ocScrollSyncLock = false; }, 260);
   } else {
-    callPane.scrollLeft = Math.max(0, maxC - d);
+    callPane.scrollLeft = cLeft;
     putPane.scrollLeft = d;
+    if (hdrCall) hdrCall.scrollLeft = cLeft;
+    if (hdrPut) hdrPut.scrollLeft = d;
     requestAnimationFrame(() => { ocScrollSyncLock = false; });
+  }
+}
+
+function jumpOcToSpotAndLtp(smooth = true) {
+  setOcMirrorOffset(0, smooth);
+  const vsc = document.getElementById('oc-vscroll');
+  const anchor = document.getElementById('oc-spot-divider-anchor');
+  if (vsc && anchor) {
+    const topPos = Math.max(0, anchor.offsetTop - Math.round(vsc.clientHeight / 2) + 17);
+    if (smooth) vsc.scrollTo({ top: topPos, behavior: 'smooth' });
+    else vsc.scrollTop = topPos;
+  }
+}
+
+function patchOptionChainLiveTicks(symbol, newSpot) {
+  const chain = state.optionChainsBySymbol.get(symbol);
+  if (!chain || !Number.isFinite(newSpot)) return;
+  const inst = getInstrumentBySymbol(symbol) || getInstrumentBySymbol('NIFTY');
+  const cust = uiPrefs.ocCustomise;
+  const updates = repriceChainInPlace(chain, newSpot);
+  if (!updates.length) return;
+
+  const liveColIds = ['ltp', 'ltpChg', 'ltpChgPct', 'bid', 'ask', 'intrinsic', 'timeValue', 'breakeven', 'breakevenPct'];
+  const activeLiveCols = cust.columns.filter((c) => liveColIds.includes(c));
+
+  for (const u of updates) {
+    for (const colId of activeLiveCols) {
+      const cell = document.querySelector(`[data-oc-cell="${u.optType}_${u.strike}_${colId}"]`);
+      if (!cell) continue;
+      const f = formatOcCell(colId, u.leg, inst.lotSize, cust);
+      const mainEl = cell.querySelector('.oc-cell-main');
+      const subEl = cell.querySelector('.oc-cell-sub');
+      if (mainEl) { mainEl.textContent = f.main; mainEl.className = `oc-cell-main ${f.mainCls}`; }
+      if (subEl && f.sub) { subEl.textContent = f.sub; subEl.className = `oc-cell-sub ${f.subCls}`; }
+      if (colId === 'ltp') {
+        cell.classList.remove('oc-tick-up', 'oc-tick-dn');
+        void cell.offsetWidth;
+        cell.classList.add(u.tickDir === 'up' ? 'oc-tick-up' : 'oc-tick-dn');
+      }
+    }
   }
 }
 
@@ -2816,10 +2918,12 @@ function renderOcCustomiseDrawer() {
   });
 }
 
-function renderOptionChainPage({ centerOnSpot = false } = {}) {
+function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false } = {}) {
   const sym = state.optionChainSymbol || 'NIFTY';
   const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
   const cust = uiPrefs.ocCustomise;
+  const vscEl = document.getElementById('oc-vscroll');
+  const savedVScroll = preserveVScroll && vscEl ? vscEl.scrollTop : null;
 
   const symSel = document.getElementById('oc-symbol');
   if (symSel) symSel.value = sym;
@@ -2836,10 +2940,12 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
   if (spTogBtn) { spTogBtn.textContent = `Auto-Spread: ${uiPrefs.spreadCfg?.spreadEnabled ? 'ON' : 'OFF'}`; spTogBtn.classList.toggle('active', Boolean(uiPrefs.spreadCfg?.spreadEnabled)); }
 
   const gridEl = document.getElementById('oc-panes-grid');
-  if (gridEl) {
-    gridEl.classList.toggle('mode-call', cust.sideMode === 'CALL');
-    gridEl.classList.toggle('mode-put', cust.sideMode === 'PUT');
-  }
+  const pinnedHdrEl = document.getElementById('oc-pinned-hdr');
+  [gridEl, pinnedHdrEl].forEach((el) => {
+    if (!el) return;
+    el.classList.toggle('mode-call', cust.sideMode === 'CALL');
+    el.classList.toggle('mode-put', cust.sideMode === 'PUT');
+  });
 
   const chain = state.optionChainsBySymbol.get(sym);
   const mq = state.marketQuotes.get(sym);
@@ -2873,7 +2979,7 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
   }
 
   if (badge) {
-    badge.textContent = chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : (isDemoActive() ? 'DEMO CHAIN' : 'MODEL EST');
+    badge.textContent = chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE CHAIN' : (chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : (isDemoActive() ? 'DEMO CHAIN' : 'MODEL EST'));
     badge.className = `badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}`;
   }
   if (updEl) updEl.textContent = `${fmtISTTime(chain.fetchedAt)} IST`;
@@ -2916,18 +3022,18 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
   const maxRowOI = Math.max(1, an.maxRowOI || 1);
   const refSpot = Number.isFinite(liveSpot) ? liveSpot : chain.spot;
 
-  // Build Headers
-  const callHdrHtml = `<div class="oc-hdr-row">${colsCall.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('')}</div>`;
-  const strikeHdrHtml = `<div class="oc-hdr-row oc-strike-hdr" id="btn-oc-strike-reset" title="Tap to snap back to LTP &amp; OI">Strike ⇄</div>`;
-  const putHdrHtml = `<div class="oc-hdr-row">${colsPut.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('')}</div>`;
+  // Render Permanently Fixed Pinned Headers ABOVE #oc-vscroll (never scrolls off-screen!)
+  const hdrCallInner = document.getElementById('oc-hdr-call-inner');
+  const hdrPutInner = document.getElementById('oc-hdr-put-inner');
+  if (hdrCallInner) hdrCallInner.innerHTML = colsCall.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('');
+  if (hdrPutInner) hdrPutInner.innerHTML = colsPut.map((d) => `<div class="oc-hdr-cell" style="width:${d.width}px;">${escapeHtml(getOcColHeaderLabel(d, cust.showInLots))}</div>`).join('');
 
-  // Determine exact index where inline Live Spot Divider inserts between strikes
   let spotInsertIdx = chain.rows.findIndex((r) => r.strike > refSpot);
   if (spotInsertIdx === -1) spotInsertIdx = chain.rows.length;
 
-  const callRows = [callHdrHtml];
-  const strikeRows = [strikeHdrHtml];
-  const putRows = [putHdrHtml];
+  const callRows = [];
+  const strikeRows = [];
+  const putRows = [];
 
   const spotPillRowSide = `<div class="oc-spot-row"><div class="oc-spot-line-bar"></div></div>`;
   const spotPillRowCenter = `
@@ -2959,12 +3065,12 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
 
     const ceCells = colsCall.map((d) => {
       const f = formatOcCell(d.id, ce, inst.lotSize, cust);
-      return `<div class="oc-cell num" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
+      return `<div class="oc-cell num" data-oc-cell="CE_${r.strike}_${d.id}" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
     }).join('');
 
     const peCells = colsPut.map((d) => {
       const f = formatOcCell(d.id, pe, inst.lotSize, cust);
-      return `<div class="oc-cell num" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
+      return `<div class="oc-cell num" data-oc-cell="PE_${r.strike}_${d.id}" style="width:${d.width}px;"><span class="oc-cell-main ${f.mainCls}">${f.main}</span>${f.sub ? `<span class="oc-cell-sub ${f.subCls}">${f.sub}</span>` : ''}</div>`;
     }).join('');
 
     callRows.push(`
@@ -3007,24 +3113,13 @@ function renderOptionChainPage({ centerOnSpot = false } = {}) {
   bindOcMirroredScroll();
   renderOcBasketBar();
 
-  // Restore mirrored scroll offset (start at 0 = LTP & OI next to Strike!)
   requestAnimationFrame(() => {
     setOcMirrorOffset(centerOnSpot ? 0 : state.ocScrollOffset, false);
     if (centerOnSpot) {
-      const vsc = document.getElementById('oc-vscroll');
-      const anchor = document.getElementById('oc-spot-divider-anchor');
-      if (vsc && anchor) {
-        vsc.scrollTop = Math.max(0, anchor.offsetTop - Math.round(vsc.clientHeight / 2) + 17);
-      }
+      jumpOcToSpotAndLtp(false);
+    } else if (savedVScroll !== null && vscEl) {
+      vscEl.scrollTop = savedVScroll;
     }
-  });
-
-  // Strike header tap resets mirrored horizontal scroll to LTP | OI + centers vertically on Spot
-  document.getElementById('btn-oc-strike-reset')?.addEventListener('click', () => {
-    setOcMirrorOffset(0, true);
-    const vsc = document.getElementById('oc-vscroll');
-    const anchor = document.getElementById('oc-spot-divider-anchor');
-    if (vsc && anchor) vsc.scrollTo({ top: Math.max(0, anchor.offsetTop - Math.round(vsc.clientHeight / 2) + 17), behavior: 'smooth' });
   });
 
   // Tap any Call or Put row -> Broker Order Ticket (or Basket toggle when Basket Mode is ON)
@@ -3145,16 +3240,31 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
   const defSpotT3 = Number((signal?.t3 ?? (isSpotLong ? spotEntry + atrEst * 3 : spotEntry - atrEst * 3)).toFixed(2));
   const ex = activeExec();
   const modeLabel = state.workspaceMode;
+  let orderSide = 'BUY';
+  let pickedLots = 0;
+
+  const bidTxt = Number.isFinite(leg.bid) ? `₹${leg.bid.toFixed(2)}` : '--';
+  const askTxt = Number.isFinite(leg.ask) ? `₹${leg.ask.toFixed(2)}` : '--';
+  const spPts = (Number.isFinite(leg.bid) && Number.isFinite(leg.ask)) ? `(${(leg.ask - leg.bid).toFixed(2)} spread)` : '';
 
   openModal(
-    `Broker Order Ticket [${modeLabel}] — BUY ${leg.tradingSymbol}`,
+    `Broker Order Ticket [${modeLabel}] — ${leg.tradingSymbol}`,
     `
+      <div class="ticket-side-tabs">
+        <button id="tk-side-buy" class="ticket-side-btn active-buy">BUY ${leg.optionType} (Long Option)</button>
+        <button id="tk-side-sell" class="ticket-side-btn">SELL ${leg.optionType} (Short Option)</button>
+      </div>
+
       <div class="row" style="margin-bottom:4px;">
-        <div>
-          <span class="badge ${leg.optionType === 'CE' ? 'b-bull' : 'b-bear'}">BUY ${leg.optionType}</span>
-          <strong class="num" style="margin-left:5px;">${leg.tradingSymbol}</strong>
+        <div class="num" style="font-size:11.5px;">
+          <strong>${leg.tradingSymbol}</strong> · Bid <span class="bull">${bidTxt}</span> / Ask <span class="bear">${askTxt}</span> <span class="muted">${spPts}</span>
         </div>
-        <span class="badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}">${chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : 'MODEL ESTIMATE'}</span>
+        <span class="badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}">${chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : (chain.isLiveBrokerData ? 'LIVE ANGEL ONE' : 'MODEL EST')}</span>
+      </div>
+
+      <div id="tk-sell-warn" class="ticket-conflict-box hidden" style="margin-bottom:6px;">
+        <strong>Naked Short Margin Notice:</strong> Unhedged option selling requires full SPAN + Exposure margin (~₹1.1L–1.6L/lot).
+        <button id="btn-tk-hedge-spread" class="btn btn-sm btn-bull" style="margin-left:6px;">Hedge as Spread (~70% Less Margin) →</button>
       </div>
 
       <div class="panel" style="background:var(--bg-subtle);font-size:11.5px;">
@@ -3164,13 +3274,21 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
           <div><span class="muted">Theta (Θ)</span><div class="num bear" style="font-weight:700;">${Number.isFinite(leg.theta) ? leg.theta.toFixed(2) : '--'}</div></div>
           <div><span class="muted">IV / Gamma</span><div class="num">${Number.isFinite(leg.iv) ? leg.iv.toFixed(1) + '%' : '--'} / ${Number.isFinite(leg.gamma) ? leg.gamma.toFixed(4) : '--'}</div></div>
         </div>
-        <div class="muted" style="font-size:10.5px;margin-top:5px;">
-          Spot SL/TP Rule: Stop-Loss &amp; T1/T2/T3 are tracked on <strong>${inst.symbol} Spot</strong>; order fills &amp; exits execute in <strong>${leg.tradingSymbol}</strong> (Lot ${inst.lotSize}).
+      </div>
+
+      <div>
+        <label class="field-lbl">Quantity / Lots (1 Lot = ${inst.lotSize} qty)</label>
+        <div class="ticket-lot-pills" id="tk-lot-pills">
+          <button class="ticket-lot-pill active" data-tk-lot="0">Auto Risk</button>
+          <button class="ticket-lot-pill" data-tk-lot="1">1 Lot (${inst.lotSize})</button>
+          <button class="ticket-lot-pill" data-tk-lot="2">2 Lots (${inst.lotSize * 2})</button>
+          <button class="ticket-lot-pill" data-tk-lot="3">3 Lots (${inst.lotSize * 3})</button>
+          <button class="ticket-lot-pill" data-tk-lot="5">5 Lots (${inst.lotSize * 5})</button>
         </div>
       </div>
 
       <div class="grid-3">
-        <div><label class="field-lbl">Option Entry Price (₹)</label><input id="tk-opt-px" type="number" step="0.05" class="inp num" value="${leg.ltp || 100}" /></div>
+        <div><label class="field-lbl">Option Limit Price (₹)</label><input id="tk-opt-px" type="number" step="0.05" class="inp num" value="${leg.ask || leg.ltp || 100}" /></div>
         <div><label class="field-lbl">${inst.symbol} Spot Ref</label><input id="tk-spot-entry" type="number" step="0.05" class="inp num" value="${spotEntry}" /></div>
         <div><label class="field-lbl">${inst.symbol} Spot SL</label><input id="tk-spot-sl" type="number" step="0.05" class="inp num" value="${defSpotSL}" /></div>
         <div><label class="field-lbl">Spot T1 (SL→Cost)</label><input id="tk-spot-t1" type="number" step="0.05" class="inp num" value="${defSpotT1}" /></div>
@@ -3179,11 +3297,11 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
       </div>
 
       ${(() => {
-        const curOpen = activeTM().getOpenTrades().find((t) => t.instrument === inst.symbol || t.underlying === inst.symbol);
+        const curOpen = activeTM().getOpenTrades().find((t) => (t.structureType || 'SINGLE_OPT') === 'SINGLE_OPT' && (t.instrument === inst.symbol || t.underlying === inst.symbol));
         if (!curOpen) return '';
         return `
           <div class="ticket-conflict-box">
-            <div style="font-weight:700;margin-bottom:4px;">Existing Open Position on ${inst.symbol}: <span class="num">${curOpen.instrument}</span> (Qty ${curOpen.remainingQuantity})</div>
+            <div style="font-weight:700;margin-bottom:4px;">Existing Single Position on ${inst.symbol}: <span class="num">${curOpen.instrument}</span> (Qty ${curOpen.remainingQuantity})</div>
             <select id="tk-conflict-action" class="sel sel-sm" style="width:100%;">
               <option value="REPLACE" selected>Close ${curOpen.instrument} first &amp; open ${leg.tradingSymbol} (Reverse / Replace)</option>
               <option value="ADD">Keep ${curOpen.instrument} &amp; open ${leg.tradingSymbol} as separate position</option>
@@ -3195,7 +3313,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
     `,
     `
       <button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Cancel</button>
-      <button class="btn btn-sm ${leg.optionType === 'CE' ? 'btn-bull' : 'btn-bear'}" id="btn-tk-submit">Place ${modeLabel} Order (BUY ${leg.optionType})</button>
+      <button class="btn btn-sm btn-bull" id="btn-tk-submit">Place ${modeLabel} Order (BUY ${leg.optionType})</button>
     `
   );
 
@@ -3212,19 +3330,56 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
     });
     const box = document.getElementById('tk-greeks-preview');
     if (!proj || !box) return null;
+
+    const effRisk = pickedLots >= 1 ? { ...ex.riskCfg, quantityMode: 'FIXED', globalFixedLots: pickedLots } : ex.riskCfg;
     const qtyRes = calculateTradeQuantity({
       instrument: { ...inst, category: 'INDEX_OPT', symbol: proj.contractSymbol },
-      entryPrice: proj.premium, slPrice: proj.sl, strategyId: signal?.strategyId || 'SUPERTREND_PRO_V2', riskCfg: ex.riskCfg
+      entryPrice: proj.premium, slPrice: proj.sl, strategyId: signal?.strategyId || 'SUPERTREND_PRO_V2', riskCfg: effRisk
     });
+    const estCharges = qtyRes.ok ? (40 + (proj.premium * qtyRes.quantity * 0.0015)) : 0;
+    const spanMarginEst = qtyRes.ok ? (orderSide === 'SELL' ? Math.round(spotEntry * qtyRes.quantity * 0.115) : qtyRes.requiredCapital) : 0;
+
     box.innerHTML =
-      `<strong>Greeks Delta-Gamma Projection:</strong> Est. Option SL <strong class="num bear">₹${proj.sl}</strong> · ` +
+      `<strong>Greeks Delta-Gamma Projection (${orderSide}):</strong> Est. Option SL <strong class="num bear">₹${proj.sl}</strong> · ` +
       `Est. Option T1/T2/T3 <strong class="num bull">₹${proj.t1} / ₹${proj.t2} / ₹${proj.t3}</strong><br/>` +
-      `Est. Risk/Lot: <strong class="num">₹${proj.estRiskPerLot.toLocaleString('en-IN')}</strong> · ` +
+      `Est. Risk/Lot: <strong class="num">₹${proj.estRiskPerLot.toLocaleString('en-IN')}</strong> · Est. Charges (0.15% STT): <strong class="num">₹${estCharges.toFixed(0)}</strong><br/>` +
       (qtyRes.ok
-        ? `Sized Quantity: <strong class="num bull">${qtyRes.lots} Lot (${qtyRes.quantity} qty) · Capital ₹${qtyRes.requiredCapital.toLocaleString('en-IN')}</strong>`
+        ? `Sized Quantity: <strong class="num bull">${qtyRes.lots} Lot (${qtyRes.quantity} qty) · Est. ${orderSide === 'SELL' ? 'SPAN Margin' : 'Capital'} ₹${Math.round(spanMarginEst).toLocaleString('en-IN')}</strong>`
         : `<span class="bear"><strong>Sizing Blocked:</strong> ${escapeHtml(qtyRes.reason)}</span>`);
     return proj;
   };
+
+  const syncSideUI = () => {
+    const bBtn = document.getElementById('tk-side-buy');
+    const sBtn = document.getElementById('tk-side-sell');
+    const warn = document.getElementById('tk-sell-warn');
+    const sub = document.getElementById('btn-tk-submit');
+    const pxInp = document.getElementById('tk-opt-px');
+    bBtn.className = `ticket-side-btn ${orderSide === 'BUY' ? 'active-buy' : ''}`;
+    sBtn.className = `ticket-side-btn ${orderSide === 'SELL' ? 'active-sell' : ''}`;
+    warn.classList.toggle('hidden', orderSide !== 'SELL');
+    if (sub) {
+      sub.textContent = `Place ${modeLabel} Order (${orderSide} ${leg.optionType})`;
+      sub.className = `btn btn-sm ${orderSide === 'BUY' ? 'btn-bull' : 'btn-bear'}`;
+    }
+    if (pxInp) pxInp.value = orderSide === 'BUY' ? (leg.ask || leg.ltp || 100) : (leg.bid || leg.ltp || 100);
+    computePreview();
+  };
+
+  document.getElementById('tk-side-buy')?.addEventListener('click', () => { orderSide = 'BUY'; syncSideUI(); });
+  document.getElementById('tk-side-sell')?.addEventListener('click', () => { orderSide = 'SELL'; syncSideUI(); });
+  document.getElementById('btn-tk-hedge-spread')?.addEventListener('click', () => {
+    closeModal('modal-generic');
+    openOcStrategyBasketModal(leg.optionType === 'PE' ? 'BULL_PUT_CREDIT' : 'BEAR_CALL_CREDIT');
+  });
+
+  document.querySelectorAll('[data-tk-lot]').forEach((pBtn) => {
+    pBtn.onclick = () => {
+      pickedLots = Number(pBtn.dataset.tkLot) || 0;
+      document.querySelectorAll('[data-tk-lot]').forEach((x) => x.classList.toggle('active', Number(x.dataset.tkLot) === pickedLots));
+      computePreview();
+    };
+  });
 
   ['tk-opt-px', 'tk-spot-entry', 'tk-spot-sl', 'tk-spot-t1', 'tk-spot-t2', 'tk-spot-t3'].forEach((id) => {
     document.getElementById(id)?.addEventListener('input', computePreview);
@@ -3239,14 +3394,14 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
         alert('LIVE execution blocked: connect Angel One SmartAPI first for verified live option chain quotes.');
         return;
       }
-      if (!confirm(`Confirm LIVE Sahi order: BUY ${proj.contractSymbol} @ ₹${proj.premium}?\nSpot SL: ${proj.spotTracking.initialSpotSL}`)) return;
+      if (!confirm(`Confirm LIVE Sahi order: ${orderSide} ${proj.contractSymbol} @ ₹${proj.premium}?\nSpot SL: ${proj.spotTracking.initialSpotSL}`)) return;
     }
     const orderSignal = signal || {
       id: `MANUAL_OC_${Date.now()}`,
       strategyId: 'OPTION_CHAIN_GREEKS',
       instrument: inst.symbol,
       category: 'INDEX',
-      direction: dir,
+      direction: orderSide === 'SELL' ? (dir === 'LONG' ? 'SHORT' : 'LONG') : dir,
       optionBias: leg.optionType,
       tier: 'MANUAL',
       setup: 'GREEKS_CHAIN',
@@ -3263,9 +3418,10 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
     const execOpts = {
       isManual: true,
       forceReplace: conflictAction === 'REPLACE',
-      allowMultiple: conflictAction === 'ADD'
+      allowMultiple: conflictAction === 'ADD',
+      overrideLots: pickedLots >= 1 ? pickedLots : null
     };
-    const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, expiry: chain.expiry }, Date.now(), execOpts);
+    const res = await ex.processConfirmedSignal(orderSignal, inst, { ...proj, side: orderSide, expiry: chain.expiry }, Date.now(), execOpts);
     if (res.ok) {
       if (res.trade) {
         res.trade.underlyingEntryRef = proj.spotTracking.spotEntry;
@@ -3274,7 +3430,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
         ex.saveConfig();
       }
       closeModal('modal-generic');
-      showToast({ type: 'ENTRY', title: `Order Filled [${modeLabel}]`, body: `BUY ${proj.contractSymbol} @ ₹${res.order?.fillPrice || proj.premium}` });
+      showToast({ type: 'ENTRY', title: `Order Filled [${modeLabel}]`, body: `${orderSide} ${proj.contractSymbol} x${res.trade?.lots || 1}L @ ₹${res.order?.fillPrice || proj.premium}` });
       renderAll();
     } else {
       alert(`Order Rejected: ${res.reason}`);
@@ -3490,7 +3646,18 @@ function renderOpenTrades() {
       b.onclick = () => {
         const t = open.find((x) => x.tradeId === b.dataset.trdSl);
         if (!t) return;
-        if (t.spotTracking) {
+        if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL' && t.spotTracking) {
+          const val = prompt(`Modify Iron Condor Spot Range Guardrails for ${t.instrument}\nFormat: LOWER-UPPER (e.g. ${t.spotTracking.rangeLowerSL}-${t.spotTracking.rangeUpperSL}):`, `${t.spotTracking.rangeLowerSL}-${t.spotTracking.rangeUpperSL}`);
+          if (!val) return;
+          const parts = val.split(/[-,\s]+/).map(Number).filter(Number.isFinite);
+          if (parts.length !== 2 || parts[0] >= parts[1]) { alert('Enter two valid numbers: LOWER-UPPER (with Lower < Upper).'); return; }
+          t.spotTracking.rangeLowerSL = parts[0];
+          t.spotTracking.rangeUpperSL = parts[1];
+          t.spotTracking.currentSpotSL = parts[0];
+          t.timestamps.updatedAt = Date.now();
+          tm.persist();
+          showToast({ type: 'SL_TO_COST', title: 'Spread Range SL Updated', body: `${t.underlying} Range: ${parts[0]} – ${parts[1]}` });
+        } else if (t.spotTracking) {
           const spotLtp = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry;
           const val = prompt(`Modify ${t.underlying} SPOT Stop-Loss for ${t.instrument}\n(Spot Dir: ${t.underlyingDirection || t.direction} · Current Spot SL: ${t.spotTracking.currentSpotSL} · Spot LTP: ${spotLtp}):`, String(t.spotTracking.currentSpotSL));
           if (!val) return;
@@ -3509,10 +3676,18 @@ function renderOpenTrades() {
     });
 
     root.querySelectorAll('[data-trd-tick]').forEach((b) => {
-      b.onclick = () => {
+      b.onclick = async () => {
         const t = open.find((x) => x.tradeId === b.dataset.trdTick);
         if (!t) return;
-        if (t.spotTracking) {
+        if (t.structureType === 'SPREAD') {
+          const curSpot = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking?.lastSpot ?? t.underlyingEntryRef;
+          const val = prompt(`Simulate ${t.underlying} SPOT tick on SPREAD ${t.instrument}\n(Tests Virtual Spread Bracket: 60% MaxP / 1.5x Credit SL / Spot SL):`, String(curSpot));
+          if (!val) return;
+          const sPx = Number(val);
+          if (!Number.isFinite(sPx)) return;
+          const spMark = markSpreadTrade(t, null, sPx);
+          await ex.evaluateSpreadTick(t.tradeId, sPx, spMark);
+        } else if (t.spotTracking) {
           const curSpot = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry;
           const val = prompt(`Simulate ${t.underlying} SPOT tick on ${t.instrument}\n(Spot SL: ${t.spotTracking.currentSpotSL} · Spot T1/T2/T3: ${t.spotTracking.spotTargets.t1}/${t.spotTracking.spotTargets.t2}/${t.spotTracking.spotTargets.t3}):`, String(curSpot));
           if (!val) return;
@@ -3655,7 +3830,11 @@ function showTradeDetailModal(t) {
   const execs = (t.executions || []).map((e) => `
     <tr><td class="num">${fmtISTDateTime(e.time)}</td><td class="num">${e.orderId}</td><td>${e.side}</td><td class="num">${e.qty}</td><td class="num">${e.price}</td><td>${e.tag}</td></tr>
   `).join('');
+  const legsHtml = (t.structureType === 'SPREAD' && Array.isArray(t.legs) && t.legs.length)
+    ? `<div style="margin-top:8px;"><strong style="font-size:12px;">Multi-Leg Spread Breakdown (Hedge Order)</strong><div class="table-wrap" style="margin-top:4px;"><table><thead><tr><th>Side</th><th>Contract</th><th>Entry</th><th>Exit/LTP</th><th>Δ</th><th>Θ</th></tr></thead><tbody>${t.legs.map((l) => `<tr><td><span class="badge ${l.side === 'BUY' ? 'b-bull' : 'b-bear'}">${l.side}</span></td><td class="num">${l.tradingSymbol}</td><td class="num">₹${l.entryPrice}</td><td class="num">₹${l.exitPrice ?? l.lastLtp ?? '--'}</td><td class="num">${Number(l.delta || 0).toFixed(2)}</td><td class="num bear">${Number(l.theta || 0).toFixed(1)}</td></tr>`).join('')}</tbody></table></div></div>`
+    : '';
   openModal(`Trade Details — ${t.instrument} (${t.tradeId})`, `
+    ${legsHtml}
     <div class="grid-2" style="font-size:12px;">
       <div><span class="muted">Strategy:</span> <strong>${t.strategyId}</strong></div>
       <div><span class="muted">Mode / Status:</span> <strong>${t.executionMode || 'PAPER'} · ${t.status}</strong></div>
@@ -3717,7 +3896,7 @@ function renderHistory() {
         <td class="num">${fmtISTDateTime(t.timestamps?.closedAt || t.timestamps?.openedAt)}</td>
         <td><strong>${t.instrument}</strong></td>
         <td>${t.strategyId}</td>
-        <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
+        <td><span class="badge ${t.structureType === 'SPREAD' ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear')}">${t.direction}</span></td>
         <td class="num">${t.originalEntry}</td>
         <td class="num">${t.exitPrice ?? '--'}</td>
         <td class="num">${t.executedQuantity}</td>
@@ -4024,15 +4203,25 @@ function renderBacktestPage() {
       </tr>`;
   }).join('');
 
+  const selectBtSlModel = (modelId) => {
+    state.backtestSelectedModel = modelId;
+    if (state.backtestBars && report) {
+      const instObj = getInstrumentBySymbol(report.instrument) || getInstrumentBySymbol('NIFTY');
+      state.backtestStructureReport = runStructureComparisonBacktest({
+        instrument: instObj, bars5m: state.backtestBars, strategyCfg: getActiveStrategyConfig(),
+        slModelId: modelId, options: report.options || {}
+      });
+    }
+    renderBacktestPage();
+  };
   tbody.querySelectorAll('[data-bt-pick]').forEach((tr) => {
     tr.onclick = (e) => {
       if (e.target.closest('button')) return;
-      state.backtestSelectedModel = tr.dataset.btPick;
-      renderBacktestPage();
+      selectBtSlModel(tr.dataset.btPick);
     };
   });
   tbody.querySelectorAll('[data-bt-inspect]').forEach((b) => {
-    b.onclick = () => { state.backtestSelectedModel = b.dataset.btInspect; renderBacktestPage(); };
+    b.onclick = () => selectBtSlModel(b.dataset.btInspect);
   });
   tbody.querySelectorAll('[data-bt-apply]').forEach((b) => {
     b.onclick = () => applySLModelToLiveStrategy(b.dataset.btApply, report.options?.targetMode);
@@ -4538,7 +4727,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.0.0)',
+    'Complete Operations & User Manual (v3.1.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -4548,7 +4737,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.0.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.1.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -5014,6 +5203,8 @@ document.getElementById('btn-oc-basket-exec')?.addEventListener('click', execute
 
 document.getElementById('btn-oc-scroll-call')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
 document.getElementById('btn-oc-scroll-put')?.addEventListener('click', () => setOcMirrorOffset(state.ocScrollOffset + 150, true));
+document.getElementById('oc-hdr-strike')?.addEventListener('click', () => jumpOcToSpotAndLtp(true));
+document.getElementById('btn-oc-jump-atm')?.addEventListener('click', () => jumpOcToSpotAndLtp(true));
 
 // Customise Slide-Over Drawer Controls
 document.getElementById('btn-oc-customise')?.addEventListener('click', () => {

@@ -10,7 +10,7 @@ import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
 import { AppSecurityLock } from '../js/security-lock.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, buildBacktestCSV, SL_MODELS } from '../js/backtest-engine.js';
 import { buildSpreadFromChain, selectBestBenefitExecutionPlan } from '../js/spread-engine.js';
-import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks, OC_COLUMN_DEFS, DEFAULT_OC_CUSTOMISE } from '../js/option-chain-engine.js';
+import { buildEstimatedOptionChain, selectStrikeByGreeks, projectOptionLevelsFromSpot, calcBlackScholesGreeks, getUpcomingExpiries, repriceChainInPlace, OC_COLUMN_DEFS, DEFAULT_OC_CUSTOMISE } from '../js/option-chain-engine.js';
 
 // 1. Verify Supertrend & Multi-Timeframe Chart Indicators (EMA 8, 13, 21, 50, 200, ST, VWAP, BB, RSI)
 const gen = generateScenarioBars('BULLISH_TREND_RUN', 'NIFTY');
@@ -233,7 +233,25 @@ const structBt = runStructureComparisonBacktest({ instrument: nifInst, bars5m: g
 assert.equal(structBt.ok, true);
 assert.equal(structBt.structures.length, 4);
 
-console.log('ALL v3.0.0 REDESIGN TESTS PASSED');
+// 16. Verify v3.1.0 Exact 2026 SEBI Expiry Calendar, Live In-Place Chain Repricing & Ticket Custom Lot Override
+const bnExps = getUpcomingExpiries('BANKNIFTY', 3, Date.UTC(2026, 11, 25, 6, 0, 0));
+assert.equal(bnExps.length, 3);
+assert.ok(bnExps.every((e) => e.isMonthly), 'BANKNIFTY must ONLY list monthly expiries under SEBI 2026 rules');
+assert.equal(bnExps[0].isoDate, '2026-12-29', 'BANKNIFTY Dec 2026 expiry must be Tue 29 Dec 2026');
+assert.equal(bnExps[1].isoDate, '2027-01-25', 'BANKNIFTY Jan 2027 expiry must shift from Tue 26 Jan (Republic Day) to Mon 25 Jan 2027');
+
+const sxExps = getUpcomingExpiries('SENSEX', 2, Date.UTC(2026, 11, 25, 6, 0, 0));
+assert.equal(sxExps[0].isoDate, '2026-12-31', 'SENSEX next weekly/monthly expiry must be Thu 31 Dec 2026');
+
+const liveUpds = repriceChainInPlace(estChain, estChain.spot + 45);
+assert.ok(liveUpds.length > 10, 'repriceChainInPlace must smoothly update live CE/PE rows on Spot ticks');
+
+const resCustomLots = await exCo.processConfirmedSignal(sigDemoLong, nifInst, { contractSymbol: 'NIFTY_25850CE', premium: 120, sl: 95, lotSize: 65 }, Date.now(), { isManual: true, allowMultiple: true, overrideLots: 3 });
+assert.equal(resCustomLots.ok, true);
+assert.equal(resCustomLots.trade.lots, 3, 'Manual broker ticket overrideLots must execute exact chosen lots');
+
+console.log('ALL v3.1.0 REDESIGN TESTS PASSED');
+
 
 
 

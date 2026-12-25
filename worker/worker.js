@@ -22,7 +22,9 @@ const QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
 const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
-const OI_BASE_CACHE = new Map(); // symbolToken -> { day, openOi, prev5mOi, prev15mOi, lastTs }
+const OI_BASE_CACHE = new Map();
+const NSE_OC_CACHE = new Map(); // key -> { ts, payload }
+const NSE_OC_CACHE_TTL_MS = 8000;
 let runtimeAngelSession = null;
 
 export class TradeCoordinator {
@@ -971,17 +973,35 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
     }
   } catch (_) {}
 
-  const shortExp = expiry.slice(0, 5) + expiry.slice(-2);
+  const shortExp = expiry.slice(0, 5) + expiry.slice(-2); // e.g. 29DEC26
+  const ddStr = expiry.slice(0, 2);
+  const mmmStr = expiry.slice(2, 5);
+  const yyStr = expiry.slice(-2);
+  const bseMonthMap = { JAN: '1', FEB: '2', MAR: '3', APR: '4', MAY: '5', JUN: '6', JUL: '7', AUG: '8', SEP: '9', OCT: 'O', NOV: 'N', DEC: 'D' };
+  const bseWeeklyTag = `${yyStr}${bseMonthMap[mmmStr] || mmmStr[0]}${ddStr}`; // e.g. 26D31
   const scripKey = `${fnoExch}:${symbol}${shortExp}`;
   let scripList = SCRIP_CACHE.get(scripKey);
   if (!scripList || (Date.now() - scripList.ts) > SCRIP_CACHE_TTL_MS) {
-    const srRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/order/v1/searchScrip`, {
-      method: 'POST', headers, body: JSON.stringify({ exchange: fnoExch, searchscrip: `${symbol}${shortExp}` })
-    });
-    const srJson = await srRes.json().catch(() => ({}));
-    scripList = (srRes.ok && srJson.status && Array.isArray(srJson.data))
-      ? { ts: Date.now(), items: srJson.data }
-      : { ts: Date.now(), items: [] };
+    const queries = fnoExch === 'BFO'
+      ? [`${symbol}${bseWeeklyTag}`, `${symbol}${yyStr}${mmmStr}`, `${symbol}${shortExp}`]
+      : [`${symbol}${shortExp}`];
+    const merged = [];
+    const seenTok = new Set();
+    for (const qStr of queries) {
+      try {
+        const srRes = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/order/v1/searchScrip`, {
+          method: 'POST', headers, body: JSON.stringify({ exchange: fnoExch, searchscrip: qStr })
+        });
+        const srJson = await srRes.json().catch(() => ({}));
+        if (srRes.ok && srJson.status && Array.isArray(srJson.data)) {
+          for (const it of srJson.data) {
+            if (it?.symboltoken && !seenTok.has(it.symboltoken)) { seenTok.add(it.symboltoken); merged.push(it); }
+          }
+        }
+      } catch (_) {}
+      if (merged.length >= 20) break;
+    }
+    scripList = { ts: Date.now(), items: merged };
     SCRIP_CACHE.set(scripKey, scripList);
   }
 
@@ -1075,6 +1095,138 @@ async function buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep
   };
 }
 
+
+/* ---------- Real Live NSE India Option Chain Fallback (Cookie Handshake + 8s Cache) ---------- */
+const NSE_MONTH_MAP = { JAN: 'Jan', FEB: 'Feb', MAR: 'Mar', APR: 'Apr', MAY: 'May', JUN: 'Jun', JUL: 'Jul', AUG: 'Aug', SEP: 'Sep', OCT: 'Oct', NOV: 'Nov', DEC: 'Dec' };
+
+function angelToNseExpiry(angelExp) {
+  if (!angelExp || angelExp.length < 9) return '';
+  const dd = angelExp.slice(0, 2);
+  const mmm = NSE_MONTH_MAP[angelExp.slice(2, 5).toUpperCase()] || angelExp.slice(2, 5);
+  const yyyy = angelExp.slice(5, 9);
+  return `${dd}-${mmm}-${yyyy}`;
+}
+
+function nseToAngelExpiry(nseExp) {
+  const parts = String(nseExp || '').split('-');
+  if (parts.length !== 3) return String(nseExp || '').toUpperCase();
+  return `${parts[0].padStart(2, '0')}${parts[1].slice(0, 3).toUpperCase()}${parts[2]}`;
+}
+
+async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strikesEachSide = 10 } = {}) {
+  const sym = String(symbol || 'NIFTY').toUpperCase();
+  if (!['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY'].includes(sym)) {
+    return { ok: false, status: 400, error: `NSE Option Chain does not support ${sym}.` };
+  }
+
+  const cacheKey = `${sym}:${expiry || 'NEAR'}`;
+  const cached = NSE_OC_CACHE.get(cacheKey);
+  if (cached && (Date.now() - cached.ts) < NSE_OC_CACHE_TTL_MS) {
+    return { ...cached.payload, cached: true };
+  }
+
+  const baseHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Referer': 'https://www.nseindia.com/option-chain'
+  };
+
+  try {
+    // 1. Warm up NSE session cookie
+    const homeRes = await fetch('https://www.nseindia.com/option-chain', {
+      headers: { ...baseHeaders, 'Accept': 'text/html,application/xhtml+xml' }
+    });
+    const setCookies = typeof homeRes.headers.getSetCookie === 'function'
+      ? homeRes.headers.getSetCookie()
+      : (homeRes.headers.get('set-cookie') ? [homeRes.headers.get('set-cookie')] : []);
+    const cookieHeader = setCookies.map((c) => String(c).split(';')[0]).filter(Boolean).join('; ');
+
+    // 2. Fetch live NSE option-chain-indices JSON
+    const apiRes = await fetch(`https://www.nseindia.com/api/option-chain-indices?symbol=${encodeURIComponent(sym)}`, {
+      headers: { ...baseHeaders, ...(cookieHeader ? { 'Cookie': cookieHeader } : {}) }
+    });
+    if (!apiRes.ok) {
+      return { ok: false, status: apiRes.status, error: `NSE Option Chain upstream HTTP ${apiRes.status}` };
+    }
+    const json = await apiRes.json();
+    const records = json?.records;
+    if (!records || !Array.isArray(records.data) || !records.data.length) {
+      return { ok: false, status: 502, error: 'Empty NSE Option Chain payload.' };
+    }
+
+    const spot = Number(records.underlyingValue);
+    const expiryDates = Array.isArray(records.expiryDates) ? records.expiryDates : [];
+    const reqNseExp = angelToNseExpiry(expiry);
+    const chosenNseExp = (reqNseExp && expiryDates.includes(reqNseExp)) ? reqNseExp : expiryDates[0];
+    const usedAngelExp = nseToAngelExpiry(chosenNseExp);
+    const shortExp = usedAngelExp.slice(0, 5) + usedAngelExp.slice(-2);
+
+    const atmStrike = Math.round(spot / strikeStep) * strikeStep;
+    const half = Math.max(4, Math.min(12, Number(strikesEachSide) || 10));
+    const minK = atmStrike - half * strikeStep;
+    const maxK = atmStrike + half * strikeStep;
+
+    const filtered = records.data.filter((d) => d.expiryDate === chosenNseExp && d.strikePrice >= minK && d.strikePrice <= maxK);
+    filtered.sort((a, b) => a.strikePrice - b.strikePrice);
+
+    const mapNseLeg = (src, st, ot) => {
+      if (!src) return null;
+      const ltp = Number(src.lastPrice);
+      const ltpChg = Number(src.change);
+      const ltpChgPct = Number(src.pChange);
+      const prevClose = Number.isFinite(ltp) && Number.isFinite(ltpChg) ? Number((ltp - ltpChg).toFixed(2)) : null;
+      const oi = Number(src.openInterest) ? Number(src.openInterest) * (INDEX_META[sym]?.lotSize || 1) : 0;
+      const oiChg = Number(src.changeinOpenInterest) ? Number(src.changeinOpenInterest) * (INDEX_META[sym]?.lotSize || 1) : 0;
+      const oiChgPct = Number.isFinite(Number(src.pchangeinOpenInterest)) ? Number(Number(src.pchangeinOpenInterest).toFixed(1)) : null;
+      const vol = Number(src.totalTradedVolume) ? Number(src.totalTradedVolume) * (INDEX_META[sym]?.lotSize || 1) : 0;
+      return {
+        tradingSymbol: `${sym}${shortExp}${st}${ot}`,
+        symbolToken: null,
+        strike: st,
+        optionType: ot,
+        ltp: Number.isFinite(ltp) && ltp > 0 ? ltp : null,
+        ltpChg: Number.isFinite(ltpChg) ? Number(ltpChg.toFixed(2)) : null,
+        ltpChgPct: Number.isFinite(ltpChgPct) ? Number(ltpChgPct.toFixed(1)) : null,
+        prevClose,
+        bid: Number(src.bidprice) || null,
+        bidSize: Number(src.bidQty) || null,
+        ask: Number(src.askPrice) || null,
+        askSize: Number(src.askQty) || null,
+        oi,
+        oiChg,
+        oiChgPct,
+        volume: vol,
+        iv: Number(src.impliedVolatility) > 0 ? Number(Number(src.impliedVolatility).toFixed(2)) : null,
+        delta: null, gamma: null, theta: null, vega: null
+      };
+    };
+
+    const rows = filtered.map((d) => ({
+      strike: Number(d.strikePrice),
+      ce: mapNseLeg(d.CE, Number(d.strikePrice), 'CE'),
+      pe: mapNseLeg(d.PE, Number(d.strikePrice), 'PE')
+    }));
+
+    const payload = {
+      ok: true,
+      status: 200,
+      source: 'LIVE (NSE India Option Chain)',
+      symbol: sym,
+      expiry: usedAngelExp,
+      availableExpiries: expiryDates.slice(0, 6).map(nseToAngelExpiry),
+      spot,
+      atmStrike,
+      rows,
+      timestamp: Date.now()
+    };
+    NSE_OC_CACHE.set(cacheKey, { ts: Date.now(), payload });
+    return payload;
+  } catch (err) {
+    return { ok: false, status: 502, error: `NSE Option Chain fetch error: ${err.message}` };
+  }
+}
+
 export default {
   async fetch(request, env) {
     const cors = {
@@ -1093,7 +1245,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.0.0',
+        version: '3.1.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1209,6 +1361,16 @@ export default {
       const out = await buildAngelOptionChain(env, { symbol, expiry, spotHint, strikeStep, strikesEachSide });
       return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
+
+    if (u.pathname === '/api/nse/option-chain' && request.method === 'GET') {
+      const symbol = (u.searchParams.get('symbol') || 'NIFTY').toUpperCase();
+      const expiry = (u.searchParams.get('expiry') || '').toUpperCase();
+      const strikeStep = Number(u.searchParams.get('step') || 50);
+      const strikesEachSide = Number(u.searchParams.get('strikes') || 10);
+      const out = await buildNseOptionChain(symbol, { expiry, strikeStep, strikesEachSide });
+      return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
+    }
+
 
     if (u.pathname === '/api/angel/quotes' && request.method === 'POST') {
       const body = await request.json().catch(() => ({}));
