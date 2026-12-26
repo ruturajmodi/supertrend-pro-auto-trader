@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.5.1):
+// Cloudflare Worker (Production v3.6.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -60,6 +60,7 @@ const SYMBOL_TO_UPSTOX_INDEX = {
 };
 
 const QUOTE_CACHE = new Map();
+const UPSTOX_QUOTE_CACHE = new Map();
 const QUOTE_CACHE_TTL_MS = 350;
 const SCRIP_CACHE = new Map();
 const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -136,7 +137,7 @@ async function getUpstoxToken(env) {
 }
 
 function upstoxHeaders(token) {
-  return { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json', 'Content-Type': 'application/json' };
+  return { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' };
 }
 
 /* ---------- Closed-App Multi-Channel Notifications (Telegram + ntfy + VAPID Web Push + Email) ---------- */
@@ -492,8 +493,14 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
 }
 
 
-/* ---------- Streaming Low-Memory Near-Month Index Futures Discovery (Upstox Public Instrument Master) ---------- */
-const FUTURES_TARGET_UNDERLYINGS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']);
+/* ---------- Official Upstox Instrument Search API for Near-Month Index Futures (<100ms, 0MB RAM!) ---------- */
+const FUTURES_SEARCH_META = {
+  NIFTY:      { exchange: 'NSE', segment: 'NSE_FO', underlying: 'NIFTY' },
+  BANKNIFTY:  { exchange: 'NSE', segment: 'NSE_FO', underlying: 'BANKNIFTY' },
+  FINNIFTY:   { exchange: 'NSE', segment: 'NSE_FO', underlying: 'FINNIFTY' },
+  MIDCPNIFTY: { exchange: 'NSE', segment: 'NSE_FO', underlying: 'MIDCPNIFTY' },
+  SENSEX:     { exchange: 'BSE', segment: 'BSE_FO', underlying: 'SENSEX' }
+};
 const ETF_VOLUME_PROXY_UPSTOX = {
   NIFTY:      { key: 'NSE_EQ|INF204KB14I2', symbol: 'NIFTYBEES' },
   BANKNIFTY:  { key: 'NSE_EQ|INF204KB15I9', symbol: 'BANKBEES' },
@@ -502,105 +509,88 @@ const ETF_VOLUME_PROXY_UPSTOX = {
   MIDCPNIFTY: { key: 'NSE_EQ|INF204KB14I2', symbol: 'NIFTYBEES' }
 };
 
-async function scanUpstoxGzForIndexFutures(url, wantedSet) {
-  const bestBySym = {};
-  const nowMs = Date.now() - 12 * 3600 * 1000; // allow today's expiring contract until market close
-  const res = await fetch(url, { headers: { 'Accept': '*/*', 'User-Agent': 'SupertrendProWorker/3.5' } });
-  if (!res.ok || !res.body) return bestBySym;
+async function searchUpstoxNearFutureForSymbol(env, sym) {
+  const token = await getUpstoxToken(env);
+  const meta = FUTURES_SEARCH_META[sym];
+  if (!token || !meta) return null;
 
-  const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
-  const reader = stream.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let carry = '';
+  const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const hdrs = upstoxHeaders(token);
 
-  const inspectRecord = (rawObj) => {
-    if (!rawObj.includes('"FUT"')) return;
-    // Fast substring pre-filter before JSON.parse so only ~20 records are parsed!
-    let matchedSym = null;
-    for (const sym of wantedSet) {
-      if (rawObj.includes(`"${sym}"`)) { matchedSym = sym; break; }
-    }
-    if (!matchedSym) return;
+  // Query current_month first; if today is expiry or empty, automatically check next_month!
+  for (const expFilter of ['current_month', 'next_month']) {
     try {
-      const obj = JSON.parse(rawObj);
-      if (obj.instrument_type !== 'FUT') return;
-      const und = String(obj.underlying_symbol || obj.name || '').toUpperCase();
-      if (!wantedSet.has(und)) return;
-      if (obj.segment !== 'NSE_FO' && obj.segment !== 'BSE_FO') return;
-      const exp = Number(obj.expiry);
-      if (!Number.isFinite(exp) || exp < nowMs) return;
-      const prev = bestBySym[und];
-      if (!prev || exp < prev.expiry) {
-        bestBySym[und] = {
-          symbol: und,
-          instrumentKey: obj.instrument_key,
-          tradingSymbol: obj.trading_symbol || `${und}_FUT`,
-          segment: obj.segment,
-          expiry: exp,
-          expiryDate: new Date(exp + 19800000).toISOString().slice(0, 10),
-          lotSize: Number(obj.lot_size) || null
+      const qs = new URLSearchParams({
+        query: sym,
+        exchanges: meta.exchange,
+        segments: 'FO',
+        instrument_types: 'FUT',
+        expiry: expFilter,
+        page_number: '1',
+        records: '20'
+      });
+      const r = await fetch(`${UPSTOX_BASE}/v2/instruments/search?${qs.toString()}`, { headers: hdrs });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d?.status !== 'success' || !Array.isArray(d?.data) || !d.data.length) continue;
+
+      const matches = d.data
+        .filter((item) => {
+          const itype = String(item.instrument_type || '').toUpperCase();
+          const und = String(item.underlying_symbol || '').toUpperCase();
+          const seg = String(item.segment || '').toUpperCase();
+          const expIso = String(item.expiry || '').slice(0, 10);
+          return itype === 'FUT' && und === meta.underlying && seg === meta.segment && (!expIso || expIso >= todayIso);
+        })
+        .sort((a, b) => String(a.expiry || '').localeCompare(String(b.expiry || '')));
+
+      if (matches.length) {
+        const best = matches[0];
+        return {
+          symbol: sym,
+          instrumentKey: best.instrument_key,
+          tradingSymbol: best.trading_symbol || `${sym}_FUT`,
+          segment: best.segment,
+          expiryDate: String(best.expiry || '').slice(0, 10),
+          lotSize: Number(best.lot_size) || null,
+          discoveredVia: `UPSTOX_SEARCH_${expFilter.toUpperCase()}`
         };
       }
     } catch (_) {}
-  };
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    carry += decoder.decode(value, { stream: true });
-    let startIdx = carry.indexOf('{');
-    while (startIdx !== -1) {
-      const sepIdx = carry.indexOf('},{', startIdx);
-      if (sepIdx === -1) break;
-      inspectRecord(carry.slice(startIdx, sepIdx + 1));
-      startIdx = sepIdx + 2;
-    }
-    // Keep only trailing incomplete object in RAM (<16KB)
-    if (startIdx > 0) carry = carry.slice(startIdx);
-    else if (carry.length > 32768) carry = carry.slice(-16384);
   }
-  if (carry.includes('{') && carry.includes('}')) {
-    const s = carry.indexOf('{'), e = carry.lastIndexOf('}');
-    if (e > s) inspectRecord(carry.slice(s, e + 1));
-  }
-  return bestBySym;
+  return null;
 }
 
-async function resolveUpstoxNearFuturesMap(env, forceRefresh = false) {
+async function resolveUpstoxNearFuturesMap(env, forceRefresh = false, singleSymbol = null) {
   const now = Date.now();
   if (!forceRefresh && runtimeFuturesMap?.contracts && runtimeFuturesMap.expiresAt > now) {
-    return runtimeFuturesMap;
+    if (!singleSymbol || runtimeFuturesMap.contracts[singleSymbol]) return runtimeFuturesMap;
   }
   if (!forceRefresh) {
     const saved = await kvGet(env, 'upstox_futures_keys', null);
-    if (saved?.contracts && saved.expiresAt > now) {
+    if (saved?.contracts && saved.expiresAt > now && Object.keys(saved.contracts).length) {
       runtimeFuturesMap = saved;
-      return saved;
+      if (!singleSymbol || saved.contracts[singleSymbol]) return saved;
     }
   }
 
-  const contracts = {};
-  try {
-    const nseMap = await scanUpstoxGzForIndexFutures(
-      'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz',
-      new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY'])
-    );
-    Object.assign(contracts, nseMap);
-  } catch (_) {}
-  try {
-    const bseMap = await scanUpstoxGzForIndexFutures(
-      'https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz',
-      new Set(['SENSEX'])
-    );
-    Object.assign(contracts, bseMap);
-  } catch (_) {}
+  const existingContracts = { ...(runtimeFuturesMap?.contracts || {}) };
+  const targetSyms = singleSymbol && FUTURES_SEARCH_META[singleSymbol]
+    ? [singleSymbol]
+    : Object.keys(FUTURES_SEARCH_META);
+
+  const settled = await Promise.allSettled(targetSyms.map((s) => searchUpstoxNearFutureForSymbol(env, s)));
+  settled.forEach((res, idx) => {
+    if (res.status === 'fulfilled' && res.value?.instrumentKey) {
+      existingContracts[targetSyms[idx]] = res.value;
+    }
+  });
 
   const entry = {
-    contracts,
+    contracts: existingContracts,
     updatedAt: now,
-    expiresAt: now + 24 * 3600 * 1000
+    expiresAt: now + 12 * 3600 * 1000
   };
-  if (Object.keys(contracts).length) {
+  if (Object.keys(existingContracts).length) {
     runtimeFuturesMap = entry;
     await kvSet(env, 'upstox_futures_keys', entry);
   }
@@ -1424,7 +1414,8 @@ export default {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
+      'Access-Control-Max-Age': '86400'
     };
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -1436,7 +1427,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.5.1',
+        version: '3.6.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1451,6 +1442,25 @@ export default {
         cloudEngineReady: Boolean(env?.DB),
         timestamp: Date.now()
       }), { status: 200, headers: cors });
+    }
+
+    // Zero-Preflight Ultra-Fast Read-Only Upstox V3 Batch LTP (350ms edge cache, no custom headers needed!)
+    if (u.pathname === '/api/upstox/quotes' && request.method === 'GET') {
+      const tStart = Date.now();
+      const keys = (u.searchParams.get('keys') || 'NSE_INDEX|Nifty 50,BSE_INDEX|SENSEX').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 25);
+      const cacheKey = keys.join(',');
+      const force = u.searchParams.get('force') === '1';
+      if (!force) {
+        const hit = UPSTOX_QUOTE_CACHE.get(cacheKey);
+        if (hit && (Date.now() - hit.ts) < 350) {
+          return new Response(JSON.stringify({ ...hit.payload, cached: true, workerLatencyMs: Date.now() - tStart }), { status: 200, headers: cors });
+        }
+      }
+      const quotes = await fetchUpstoxBatchLtp(env, keys);
+      if (!quotes) return new Response(JSON.stringify({ ok: false, error: 'Upstox batch LTP unavailable or token not configured.' }), { status: 503, headers: cors });
+      const payload = { ok: true, source: 'LIVE (Upstox Free API)', quotes, workerLatencyMs: Date.now() - tStart, timestamp: Date.now() };
+      UPSTOX_QUOTE_CACHE.set(cacheKey, { ts: Date.now(), payload });
+      return new Response(JSON.stringify(payload), { status: 200, headers: cors });
     }
 
     // Ultra-Fast Scoped Batch Quotes (1-call Upstox V3 if configured, else cached parallel Yahoo with 2.2s timeout)
@@ -1598,13 +1608,7 @@ export default {
       }
     }
 
-    if (u.pathname === '/api/upstox/quotes' && request.method === 'GET') {
-      const tStart = Date.now();
-      const keys = (u.searchParams.get('keys') || 'NSE_INDEX|Nifty 50,BSE_INDEX|SENSEX').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 25);
-      const quotes = await fetchUpstoxBatchLtp(env, keys);
-      if (!quotes) return new Response(JSON.stringify({ ok: false, error: 'Upstox batch LTP unavailable or token not configured.' }), { status: 503, headers: cors });
-      return new Response(JSON.stringify({ ok: true, source: 'LIVE (Upstox Free API)', quotes, workerLatencyMs: Date.now() - tStart, timestamp: Date.now() }), { status: 200, headers: cors });
-    }
+
 
     if (u.pathname === '/api/upstox/candles' && request.method === 'GET') {
       const out = await fetchUpstoxCandlesV3(env, {
@@ -1636,7 +1640,7 @@ export default {
       const to = u.searchParams.get('to') || '';
 
       // Tier 1: Real Near-Month Index Futures Candles via Upstox V3
-      const fmap = await resolveUpstoxNearFuturesMap(env, false);
+      const fmap = await resolveUpstoxNearFuturesMap(env, false, sym);
       const futContract = fmap?.contracts?.[sym] || null;
       if (futContract?.instrumentKey) {
         const res = await fetchUpstoxCandlesV3(env, { instrumentKey: futContract.instrumentKey, interval, days, fromDateOverride: from, toDateOverride: to });

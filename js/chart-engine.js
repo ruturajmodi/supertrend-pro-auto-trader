@@ -61,6 +61,8 @@ export class WorkstationChart {
     this._pinchDist = 0;
     this._lastTapTime = 0;
     this._lastTapZone = '';
+    this._rafId = 0;
+    this._lastRenderTs = 0;
 
     this._bindEvents();
     this._setupResize();
@@ -176,16 +178,29 @@ export class WorkstationChart {
       if (this.rightOffset === 0 && this.bars.length > 1800) {
         this.bars.shift();
       }
+      // Recompute full indicator arrays ONLY when a brand-new candle rolls over (once every 5m, NOT every 0.5s!)
+      if (this._recomputeIndicators && this.bars.length) {
+        this.series = this._recomputeIndicators(this.bars);
+      }
     } else {
       last.close = ltp;
       if (ltp > last.high) last.high = ltp;
       if (ltp < last.low) last.low = ltp;
       last.confirmed = false;
     }
-    if (this._recomputeIndicators && this.bars.length) {
-      this.series = this._recomputeIndicators(this.bars);
+    this.scheduleRender();
+  }
+
+  scheduleRender() {
+    if (this._rafId) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this._rafId = requestAnimationFrame(() => {
+        this._rafId = 0;
+        this.render();
+      });
+    } else {
+      this.render();
     }
-    this.render();
   }
 
   setChartType(type) {
@@ -342,7 +357,7 @@ export class WorkstationChart {
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     this.crosshair = { x, y };
-    this.render();
+    this.scheduleRender();
   }
 
   _endDrag() {
@@ -517,6 +532,7 @@ export class WorkstationChart {
   }
 
   render() {
+    this._lastRenderTs = Date.now();
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const width = Math.max(280, parent.clientWidth);

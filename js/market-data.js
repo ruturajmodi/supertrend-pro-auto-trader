@@ -391,10 +391,9 @@ export async function fetchBatchQuotes(workerUrl, symbols = MARKET_OVERVIEW_SYMB
         keyToSym.set(i.upstoxKey, i.symbol);
       });
       if (keys.length > 0) {
-        const headers = {};
-        if (apiSecret) headers['X-API-Key'] = apiSecret;
-        const url = `${cleanUrl}/api/upstox/quotes?keys=${encodeURIComponent(keys.join(','))}&_t=${Date.now()}`;
-        const res = await fetchWithTimeout(url, { headers }, 3000);
+        // Zero custom headers on GET -> CORS Simple Request (eliminates 350-450ms OPTIONS preflight on every tick!)
+        const url = `${cleanUrl}/api/upstox/quotes?keys=${encodeURIComponent(keys.join(','))}`;
+        const res = await fetchWithTimeout(url, {}, 3000);
         if (res.ok) {
           const data = await res.json();
           if (data.ok && data.quotes && Object.keys(data.quotes).length) {
@@ -421,7 +420,7 @@ export async function fetchBatchQuotes(workerUrl, symbols = MARKET_OVERVIEW_SYMB
   if (cleanUrl && yahooInsts.length) {
     try {
       const yList = yahooInsts.map((i) => i.yahoo).join(',');
-      const res = await fetchWithTimeout(`${cleanUrl}/api/quotes?symbols=${encodeURIComponent(yList)}&_t=${Date.now()}`, {}, 3500);
+      const res = await fetchWithTimeout(`${cleanUrl}/api/quotes?symbols=${encodeURIComponent(yList)}`, {}, 3500);
       if (res.ok) {
         const data = await res.json();
         if (data.ok && data.quotes && Object.keys(data.quotes).length) {

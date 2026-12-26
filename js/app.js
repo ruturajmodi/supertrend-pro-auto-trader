@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.5.1)
+// js/app.js — Institutional Workstation Controller (v3.6.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -170,6 +170,7 @@ const state = {
   lastEvalTime: null,
   loadingSymbol: null,
   lastLatencyMs: null,
+  lastWorkerLatencyMs: null,
   lastQuoteSource: null,
   tickCount: 0,
   quoteInFlight: false,
@@ -491,8 +492,8 @@ function updateMarketClock() {
   // Update chart countdown timer cleanly every second while on Dashboard
   if (mainChart) {
     mainChart.marketOpen = Boolean(mkt.isOpen || isDemoActive());
-    if (state.activePage === 'dashboard' && mainChart.bars.length && mkt.isOpen) {
-      mainChart.render();
+    if (state.activePage === 'dashboard' && mainChart.bars.length && mkt.isOpen && (Date.now() - (mainChart._lastRenderTs || 0)) >= 850) {
+      mainChart.scheduleRender();
     }
   }
 
@@ -808,6 +809,21 @@ function reEvaluateAllCachedSymbols() {
   renderAll();
 }
 
+function patchHeaderLatencyPill() {
+  const latPill = document.getElementById('hdr-latency-pill');
+  if (!latPill) return;
+  const symsCnt = getScopedFastFetchSymbols().length;
+  if (Number.isFinite(state.lastLatencyMs)) {
+    const wkPart = Number.isFinite(state.lastWorkerLatencyMs) ? ` · API ${state.lastWorkerLatencyMs}ms` : '';
+    latPill.textContent = `${state.lastLatencyMs}ms${wkPart}`;
+    latPill.className = `badge num ${state.lastLatencyMs <= 350 ? 'b-bull' : state.lastLatencyMs <= 650 ? 'b-warn' : 'b-bear'}`;
+    latPill.title = `Scoped Fetch (${symsCnt} sym): Total RTT ${state.lastLatencyMs}ms${wkPart} · Source: ${state.lastQuoteSource || '--'}`;
+  } else {
+    latPill.textContent = `${symsCnt} syms`;
+    latPill.className = 'badge b-neutral num';
+  }
+}
+
 function syncAutomationControlsUI() {
   const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
@@ -858,18 +874,7 @@ function syncAutomationControlsUI() {
     }
   }
 
-  const latPill = document.getElementById('hdr-latency-pill');
-  if (latPill) {
-    if (Number.isFinite(state.lastLatencyMs)) {
-      const symsCnt = getScopedFastFetchSymbols().length;
-      latPill.textContent = `${state.lastLatencyMs}ms · ${symsCnt}s`;
-      latPill.className = `badge num ${state.lastLatencyMs <= 350 ? 'b-bull' : state.lastLatencyMs <= 700 ? 'b-warn' : 'b-bear'}`;
-      latPill.title = `Scoped Fetch: ${symsCnt} symbol(s) · Total ${state.lastLatencyMs}ms`;
-    } else {
-      latPill.textContent = `${getScopedFastFetchSymbols().length} syms`;
-      latPill.className = 'badge b-neutral num';
-    }
-  }
+  patchHeaderLatencyPill();
 
   const ind = document.getElementById('auto-live-indicator');
   const stTxt = document.getElementById('auto-poll-status');
@@ -1258,6 +1263,7 @@ async function resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerC
     spotT1: sig.t1,
     spotT2: sig.t2,
     spotT3: sig.t3,
+    currentSpot: chain.spot,
     optionLeg: picked.leg,
     lotSize: inst.lotSize
   });
@@ -1386,33 +1392,60 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     return;
   }
 
+  const existingCache = state.barsBySymbol.get(symbol);
+  const nowTs = Date.now();
+  const hasWarm5m = Boolean(existingCache?.bars5m?.length >= 180);
+  const canReuse60m = Boolean(fromAutoPoll && existingCache?.bars60m?.length >= 60 && (nowTs - (existingCache.fetched60mAt || 0)) < 5 * 60 * 1000);
+  const canReuse1d = Boolean(fromAutoPoll && existingCache?.bars1d?.length >= 50 && (nowTs - (existingCache.fetched1dAt || 0)) < 60 * 60 * 1000);
+  const useUpstoxNow = state.conn.upstox.state === 'connected' && Boolean(inst.upstoxKey);
+  const fetchDays5m = (fromAutoPoll && hasWarm5m) ? 5 : 25;
+
+  const mergeIncrementalBars = (oldBars = [], newBars = []) => {
+    if (!oldBars.length) return newBars;
+    const byTs = new Map();
+    for (const b of oldBars) byTs.set(b.time, b);
+    for (const b of newBars) {
+      const prev = byTs.get(b.time);
+      byTs.set(b.time, prev && (b.volume || 0) === 0 && (prev.volume || 0) > 0 ? { ...b, volume: prev.volume, volumeSource: prev.volumeSource, volumeProxySymbol: prev.volumeProxySymbol, mappedVwap: prev.mappedVwap } : b);
+    }
+    return Array.from(byTs.values()).sort((a, b) => a.time - b.time).slice(-2400);
+  };
+
   let ltf, htf, daily;
-  if (uiPrefs.dataAdapter === 'UPSTOX_WORKER' && state.conn.upstox.state === 'connected' && inst.upstoxKey) {
+  let fetched60mAt = existingCache?.fetched60mAt || 0;
+  let fetched1dAt = existingCache?.fetched1dAt || 0;
+
+  if (useUpstoxNow) {
     try {
       const [u5m, u60m, u1d] = await Promise.all([
-        fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, 25),
-        fetchUpstoxOHLC(state.workerUrl, inst, '60m', state.workerApiKey, 180).catch(() => null),
-        fetchUpstoxOHLC(state.workerUrl, inst, '1d', state.workerApiKey, 500).catch(() => null)
+        fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, fetchDays5m),
+        canReuse60m ? Promise.resolve({ bars: existingCache.bars60m }) : fetchUpstoxOHLC(state.workerUrl, inst, '60m', state.workerApiKey, 180).catch(() => null),
+        canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchUpstoxOHLC(state.workerUrl, inst, '1d', state.workerApiKey, 500).catch(() => null)
       ]);
       ltf = u5m;
+      if (!canReuse60m && u60m?.bars?.length >= 60) fetched60mAt = nowTs;
+      if (!canReuse1d && u1d?.bars?.length >= 20) fetched1dAt = nowTs;
       htf = (u60m?.bars?.length >= 60) ? u60m : { bars: resampleToHTF(ltf.bars, 60) };
       daily = (u1d?.bars?.length >= 20) ? u1d : { bars: resampleToDaily(ltf.bars) };
     } catch (_) { ltf = null; }
   }
   if (!ltf) {
     if (!inst.yahoo) throw new Error(`No Yahoo symbol mapping for ${symbol}`);
-    [ltf, htf, daily] = await Promise.all([
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '5m', '1mo'),
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '60m', '6mo'),
-      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '2y')
+    const [y5m, y60m, y1d] = await Promise.all([
+      fetchWorkerOHLC(state.workerUrl, inst.yahoo, '5m', (fromAutoPoll && hasWarm5m) ? '5d' : '1mo'),
+      canReuse60m ? Promise.resolve({ bars: existingCache.bars60m }) : fetchWorkerOHLC(state.workerUrl, inst.yahoo, '60m', '6mo'),
+      canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '2y')
     ]);
+    ltf = y5m; htf = y60m; daily = y1d;
+    if (!canReuse60m) fetched60mAt = nowTs;
+    if (!canReuse1d) fetched1dAt = nowTs;
     if (state.conn.upstox.state === 'disconnected') {
       state.conn.upstox = { state: 'data_delayed', detail: 'Using delayed Yahoo feed via Worker' };
       renderTopbarStatuses();
     }
   }
 
-  // Attach Real Institutional Volume & Basis-Adjusted Real VWAP onto zero-volume Spot Indices!
+  // Attach Real Near-Month Futures Volume & Basis-Adjusted Futures VWAP onto zero-volume Spot Indices!
   if (uiPrefs.useFuturesVolumeProxy !== false && inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX') {
     const hasOwnVol = ltf.bars.some((b) => (Number(b.volume) || 0) > 0);
     if (!hasOwnVol) {
@@ -1420,8 +1453,8 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
         const proxyPack = await fetchSpotVolumeProxyCandles({
           workerUrl: state.workerUrl,
           symbol: inst.symbol,
-          days: 25,
-          useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+          days: fetchDays5m,
+          useUpstox: true,
           upstoxConnected: state.conn.upstox.state === 'connected',
           apiSecret: state.workerApiKey
         });
@@ -1433,14 +1466,19 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     }
   }
 
+  const final5m = (fromAutoPoll && hasWarm5m) ? mergeIncrementalBars(existingCache.bars5m, ltf.bars) : ltf.bars;
+  ltf.bars = final5m;
+
   state.barsBySymbol.set(symbol, {
-    bars5m: ltf.bars,
-    bars15m: resampleToHTF(ltf.bars, 15),
+    bars5m: final5m,
+    bars15m: resampleToHTF(final5m, 15),
     bars60m: htf.bars,
     bars1d: daily.bars,
     ltp: ltf.ltp,
-    volumeProxyInfo: ltf.volumeProxyInfo || null,
-    fetchedAt: Date.now(),
+    volumeProxyInfo: ltf.volumeProxyInfo || existingCache?.volumeProxyInfo || null,
+    fetchedAt: nowTs,
+    fetched60mAt,
+    fetched1dAt,
     source: ltf.source
   });
 
@@ -1663,12 +1701,11 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
       }
       if (flash) {
         tkEl.classList.remove('tick-up', 'tick-dn');
-        void tkEl.offsetWidth;
-        tkEl.classList.add(flash);
+        requestAnimationFrame(() => tkEl.classList.add(flash));
       }
     }
 
-    // 2. Patch Market Overview tile in-place
+    // 2. Patch Market Overview tile in-place (zero forced layout reflow!)
     const mktEl = document.querySelector(`[data-mkt-sym="${sym}"]`);
     if (mktEl) {
       const pxNode = mktEl.querySelector('[data-mkt-px]');
@@ -1680,21 +1717,25 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
         chgNode.className = `num ${chgCls}`;
       }
       if (tmNode) tmNode.textContent = fmtISTTime(q.updatedAt);
-      if (flash) {
-        mktEl.classList.remove('tick-up', 'tick-dn');
-        void mktEl.offsetWidth;
-        mktEl.classList.add(flash);
-      }
     }
   }
 
-  // 3. Smoothly update active chart forming candle + Clean Levels live ticker stage
+  // 3. Smoothly update active chart forming candle + Clean Levels live price IN-PLACE (zero innerHTML rebuild!)
   const actQ = state.marketQuotes.get(state.activeSymbol);
   if (actQ && Number.isFinite(actQ.ltp) && !isDemoActive()) {
     state.ltp = actQ.ltp;
     if (state.activePage === 'dashboard') {
       mainChart.updateLiveTick(actQ.ltp, actQ.updatedAt || Date.now(), getIndianMarketStatus().isOpen);
-      renderCleanLevelsPanel();
+      const clPx = document.getElementById('cl-live-px-val');
+      const clTm = document.getElementById('cl-live-tm-val');
+      const clDiv = document.getElementById('cl-live-div-px');
+      if (clPx) {
+        clPx.textContent = actQ.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        if (clTm && actQ.updatedAt) clTm.textContent = `${fmtISTTime(actQ.updatedAt)} IST`;
+        if (clDiv) clDiv.textContent = actQ.ltp.toFixed(2);
+      } else {
+        renderCleanLevelsPanel();
+      }
     } else if (state.activePage === 'signals') {
       const ltpPill = document.getElementById('sig-live-ltp-pill');
       if (ltpPill) ltpPill.textContent = `${state.activeSymbol} LTP: ${actQ.ltp.toFixed(2)}`;
@@ -1725,8 +1766,10 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
 
   // 4. Live-patch Realised/Unrealised/Net P&L KPIs & Open Positions in-place at 0.5s/1s!
   patchLivePositionsAndKPIsDOM();
-  // 5. Update live status bar text without rebuilding selects/checkboxes
-  syncAutomationControlsUI();
+  // 5. Patch ONLY the 2 latency/status spans (zero full-settings DOM thrash!)
+  patchHeaderLatencyPill();
+  const stTxt = document.getElementById('auto-poll-status');
+  if (stTxt && Number.isFinite(state.lastLatencyMs)) stTxt.textContent = `${state.lastQuoteSource || 'Live'} · ${state.lastLatencyMs}ms`;
 }
 
 
@@ -2001,11 +2044,11 @@ function renderCleanLevelsPanel() {
         <div>
           <span class="muted" style="font-size:10.5px;font-weight:700;">LIVE TICKER · ${state.activeSymbol}</span>
           <div class="num" style="font-size:16px;font-weight:800;">
-            ${Number.isFinite(cmp) ? cmp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}
+            <span id="cl-live-px-val">${Number.isFinite(cmp) ? cmp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--'}</span>
             ${quote?.change != null ? `<span class="${chgCls}" style="font-size:11.5px;margin-left:4px;">${quote.change >= 0 ? '+' : ''}${quote.change} (${quote.changePct >= 0 ? '+' : ''}${quote.changePct}%)</span>` : ''}
           </div>
         </div>
-        <span class="num muted" style="font-size:10px;">${quote?.updatedAt ? fmtISTTime(quote.updatedAt) + ' IST' : '--'}</span>
+        <span id="cl-live-tm-val" class="num muted" style="font-size:10px;">${quote?.updatedAt ? fmtISTTime(quote.updatedAt) + ' IST' : '--'}</span>
       </div>
       <div style="margin-top:6px;">
         <span class="badge ${stageBadge}">${stageLabel}</span>
@@ -2027,7 +2070,7 @@ function renderCleanLevelsPanel() {
     const isRes = Number.isFinite(cmp) ? l.price >= cmp : false;
     if (!insertedPointer && Number.isFinite(cmp) && !isRes) {
       insertedPointer = true;
-      rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span class="num">${cmp.toFixed(2)}</span></div>`);
+      rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span id="cl-live-div-px" class="num">${cmp.toFixed(2)}</span></div>`);
     }
     const rsTag = isRes ? rIndexMap.get(l.id) : sIndexMap.get(l.id);
     const diffPts = Number.isFinite(cmp) ? (l.price - cmp) : null;
@@ -2047,7 +2090,7 @@ function renderCleanLevelsPanel() {
       </div>`);
   }
   if (!insertedPointer && Number.isFinite(cmp)) {
-    rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span class="num">${cmp.toFixed(2)}</span></div>`);
+    rowsHtml.push(`<div class="cl-live-divider"><span>▶ LIVE LTP (${state.activeSymbol})</span><span id="cl-live-div-px" class="num">${cmp.toFixed(2)}</span></div>`);
   }
   clBox.innerHTML = rowsHtml.join('');
 }
@@ -3707,7 +3750,8 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
     const sT3 = Number(document.getElementById('tk-spot-t3').value);
     const proj = projectOptionLevelsFromSpot({
       spotEntry: sE, spotSL: sSL, spotT1: sT1, spotT2: sT2, spotT3: sT3,
-      optionLeg: { ...leg, ltp: optPx }, lotSize: inst.lotSize
+      currentSpot: chain.spot,
+      optionLeg: { ...leg, ltp: optPx }, lotSize: inst.lotSize, side: orderSide
     });
     const box = document.getElementById('tk-greeks-preview');
     if (!proj || !box) return null;
@@ -3721,7 +3765,7 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
     const spanMarginEst = qtyRes.ok ? (orderSide === 'SELL' ? Math.round(spotEntry * qtyRes.quantity * 0.115) : qtyRes.requiredCapital) : 0;
 
     box.innerHTML =
-      `<strong>Greeks Delta-Gamma Projection (${orderSide}):</strong> Est. Option SL <strong class="num bear">₹${proj.sl}</strong> · ` +
+      `<strong>Greeks Projection (${orderSide}):</strong> Opt Entry <strong class="num">₹${proj.optionEntry}</strong> · Opt SL <strong class="num bear">₹${proj.sl}</strong> · ` +
       `Est. Option T1/T2/T3 <strong class="num bull">₹${proj.t1} / ₹${proj.t2} / ₹${proj.t3}</strong><br/>` +
       `Est. Risk/Lot: <strong class="num">₹${proj.estRiskPerLot.toLocaleString('en-IN')}</strong> · Est. Charges (0.15% STT): <strong class="num">₹${estCharges.toFixed(0)}</strong><br/>` +
       (qtyRes.ok
@@ -3829,22 +3873,37 @@ function buildSignalRealOptionGreeksPreview(sig) {
   const pick = selectStrikeByGreeks(chain, sig.direction, uiPrefs.greeksCfg);
   if (!pick?.ok || !pick.leg) return null;
   const leg = pick.leg;
-  const ltp = Number(leg.ltp) || 0;
-  const delta = Number(leg.delta) || (sig.direction === 'LONG' ? 0.52 : -0.52);
-  const gamma = Number(leg.gamma) || 0;
-  const theta = Number(leg.theta) || 0;
-  const iv = Number(leg.iv) || 0;
-  const refSpot = Number(chain.spot || sig.entry);
+
+  // Exact Greeks Projection of Option Entry, Option SL, Option T1/T2/T3 from the Given Spot Signal Levels!
+  const proj = projectOptionLevelsFromSpot({
+    spotEntry: sig.entry,
+    spotSL: sig.sl,
+    spotT1: sig.t1,
+    spotT2: sig.t2,
+    spotT3: sig.t3,
+    currentSpot: chain.spot,
+    optionLeg: leg,
+    lotSize: inst.lotSize,
+    side: 'BUY',
+    includeTheta: true
+  });
+  if (!proj) return null;
+
+  const ltp = proj.liveLtp;
+  const optEntry = proj.optionEntry;
+  const delta = proj.greeks.delta;
+  const gamma = proj.greeks.gamma;
+  const theta = proj.greeks.theta;
+  const iv = proj.greeks.iv;
+  const refSpot = Number(sig.entry || chain.spot);
   const isLong = sig.direction === 'LONG';
 
   const projAt = (dS, holdMin = 15) => {
-    const dOpt = (delta * dS) + (0.5 * gamma * dS * dS) + (theta * (holdMin / 375));
-    const px = Math.max(0.5, Number((ltp + dOpt).toFixed(2)));
-    return { dOpt: Number((px - ltp).toFixed(2)), px };
+    const px = proj.projectAtSpot(Number(sig.entry) + dS, holdMin);
+    return { dOpt: Number((px - optEntry).toFixed(2)), px };
   };
 
   const dS50 = isLong ? 50 : -50;
-  // Live Option Chain OI + Strike Volume Confirmation
   const pcr = Number(chain.analytics?.pcr);
   const legVol = Number(leg.volume) || 0;
   const legOiChg = Number(leg.oiChg) || 0;
@@ -3862,14 +3921,18 @@ function buildSignalRealOptionGreeksPreview(sig) {
   }
 
   return {
-    chain, leg, inst, ltp, delta, gamma, theta, iv, refSpot, legVol, legOiChg, oiConfirm,
+    chain, leg, inst, proj,
+    ltp, optEntry,
+    optSL: proj.sl, optT1: proj.t1, optT2: proj.t2, optT3: proj.t3,
+    optionRR: proj.optionRR, riskPerUnit: proj.riskPerUnit, estRiskPerLot: proj.estRiskPerLot,
+    delta, gamma, theta, iv, refSpot, legVol, legOiChg, oiConfirm,
     sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
     isLive: Boolean(chain.isLiveBrokerData),
     move50: projAt(dS50, 10),
-    moveT1: projAt(sig.t1 - sig.entry, 20),
-    moveT2: projAt(sig.t2 - sig.entry, 40),
-    moveT3: projAt(sig.t3 - sig.entry, 65),
-    moveSL: projAt(sig.sl - sig.entry, 15),
+    moveT1: { px: proj.t1, dOpt: Number((proj.t1 - optEntry).toFixed(2)) },
+    moveT2: { px: proj.t2, dOpt: Number((proj.t2 - optEntry).toFixed(2)) },
+    moveT3: { px: proj.t3, dOpt: Number((proj.t3 - optEntry).toFixed(2)) },
+    moveSL: { px: proj.sl, dOpt: Number((proj.sl - optEntry).toFixed(2)) },
     projAt
   };
 }
@@ -3920,7 +3983,8 @@ function renderSignals() {
     tbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals match the active filters.</td></tr>';
     cWrap.innerHTML = '<div class="muted" style="font-size:12px;">No confirmed signals to display.</div>';
   } else {
-    tbody.innerHTML = sigs.map((s) => {
+    const visibleSigs = sigs.slice(0, 80);
+    tbody.innerHTML = visibleSigs.map((s) => {
       const st = statusOf(s);
       const sc = evaluateSignalScenario(s);
       const symLtp = (isDemoActive() && s.instrument === demoEngine.symbol) ? demoEngine.getCurrentLTP() : (state.marketQuotes.get(s.instrument)?.ltp ?? curLtp);
@@ -3941,8 +4005,9 @@ function renderSignals() {
         : `<div class="num muted">${s.refStrike} ${s.optionBias} ${volBadgeHtml}</div><div class="muted" style="font-size:10px;">Loading chain…</div>`;
 
       const expMoveHtml = gk
-        ? `<div class="num bull" style="font-weight:700;">50pt → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt} (₹${gk.move50.px})</div>
-           <div class="num muted" style="font-size:10px;">T1 ₹${gk.moveT1.px} · T2 ₹${gk.moveT2.px} · SL <span class="bear">₹${gk.moveSL.px}</span></div>`
+        ? `<div class="num" style="font-weight:700;">Opt E <strong>₹${gk.optEntry.toFixed(1)}</strong> · SL <span class="bear">₹${gk.optSL.toFixed(1)}</span></div>
+           <div class="num bull" style="font-size:10.5px;font-weight:700;">T1 ₹${gk.optT1.toFixed(1)} / T2 ₹${gk.optT2.toFixed(1)} / T3 ₹${gk.optT3.toFixed(1)}</div>
+           <div class="num muted" style="font-size:9.5px;">Risk/Lot ₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')} · +50pt → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt}</div>`
         : `<span class="num muted">${s.riskReward}</span>`;
 
       return `
@@ -3976,7 +4041,7 @@ function renderSignals() {
         </tr>`;
     }).join('');
 
-    cWrap.innerHTML = sigs.map((s) => {
+    cWrap.innerHTML = visibleSigs.map((s) => {
       const st = statusOf(s);
       const sc = evaluateSignalScenario(s);
       const closeTimeMs = s.signalCloseTime || (s.timestamp + 300000);
@@ -4001,7 +4066,7 @@ function renderSignals() {
           ${gk ? `<div class="panel" style="background:var(--bg-subtle);padding:6px 8px;margin-bottom:7px;font-size:11px;">
             <div class="row"><strong>${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.ltp.toFixed(1)}</strong><span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}">${gk.sourceTag}</span></div>
             <div class="num muted">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>
-            <div class="num bull" style="font-weight:700;">50pt Spot → ${gk.move50.dOpt >= 0 ? '+' : ''}₹${gk.move50.dOpt} (₹${gk.move50.px}) · T1 ₹${gk.moveT1.px} · SL ₹${gk.moveSL.px}</div>
+            <div class="num" style="font-weight:700;">Opt Entry <strong>₹${gk.optEntry.toFixed(1)}</strong> · SL <span class="bear">₹${gk.optSL.toFixed(1)}</span> · <span class="bull">T1 ₹${gk.optT1.toFixed(1)} / T2 ₹${gk.optT2.toFixed(1)} / T3 ₹${gk.optT3.toFixed(1)}</span></div>
           </div>` : ''}
           <div class="flex">
             <button class="btn btn-sm" data-sig-exec="${s.id}">Execute (${state.workspaceMode})</button>
@@ -4195,7 +4260,7 @@ function renderSignals() {
     if (!scRes.rows.length) {
       scTbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals in the selected period &amp; strategy. Select a longer Period (30D / 90D / 1Y) to auto-fetch Upstox history.</td></tr>';
     } else {
-      scTbody.innerHTML = scRes.rows.map((r) => `
+      scTbody.innerHTML = scRes.rows.slice(0, 150).map((r) => `
         <tr>
           <td class="num"><strong>${fmtISTDateTime(r.entryTime || r.timestamp)}</strong><div class="muted" style="font-size:10px;">Entry (Next Open)</div></td>
           <td>
@@ -5406,7 +5471,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.5.1)',
+    'Complete Operations & User Manual (v3.6.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5416,7 +5481,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.5.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -5518,12 +5583,13 @@ async function runLiveQuoteTick(arg = false) {
 
     const res = await fetchBatchQuotes(state.workerUrl, syms, {
       apiSecret: state.workerApiKey,
-      useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+      useUpstox: state.conn.upstox.state === 'connected' || uiPrefs.dataAdapter === 'UPSTOX_WORKER',
       upstoxConnected: state.conn.upstox.state === 'connected'
     });
 
     if (res.ok && res.quotes) {
       state.lastLatencyMs = res.latencyMs;
+      state.lastWorkerLatencyMs = res.workerLatencyMs ?? null;
       state.lastQuoteSource = res.source;
       state.tickCount++;
       if (state.dataSource === 'AWAITING DATA') state.dataSource = res.source;
@@ -5815,7 +5881,7 @@ async function handleScorecardPeriodOrFilterChange(checkFetch = false) {
       workerUrl: state.workerUrl,
       instrument: inst,
       days: targetDays,
-      useUpstox: uiPrefs.dataAdapter === 'UPSTOX_WORKER',
+      useUpstox: state.conn.upstox.state === 'connected' || uiPrefs.dataAdapter === 'UPSTOX_WORKER',
       upstoxConnected: state.conn.upstox.state === 'connected',
       apiSecret: state.workerApiKey,
       onProgress: (msg) => { if (stBadge) stBadge.textContent = msg; }
@@ -6097,7 +6163,7 @@ document.getElementById('btn-upstox-futures-detect')?.addEventListener('click', 
   const btn = document.getElementById('btn-upstox-futures-detect');
   const out = document.getElementById('upstox-futures-out');
   if (btn) { btn.disabled = true; btn.textContent = 'Scanning Master…'; }
-  if (out) out.textContent = 'Streaming Upstox NSE/BSE instrument master for active near-month Futures keys…';
+  if (out) out.textContent = 'Querying Upstox V2 Instrument Search API for active near-month Index Futures…';
   try {
     const res = await refreshUpstoxFuturesKeys(state.workerUrl, state.workerApiKey, true);
     const list = Object.values(res.contracts || {});

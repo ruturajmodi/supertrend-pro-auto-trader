@@ -346,7 +346,17 @@ assert.equal(indFut.vwapMode, 'FUTURES_VWAP', 'Indicator suite must detect FUTUR
 assert.equal(indFut.volSource, 'FUTURES', 'Indicator suite must expose FUTURES volume source');
 assert.ok(Number.isFinite(indFut.volRatio[indFut.volRatio.length - 1]), 'Indicator suite must compute 20-SMA Volume Ratio');
 
-console.log('ALL v3.5.1 REDESIGN TESTS PASSED');
+// 22. Verify v3.6.0 Greeks Option Entry/SL/T1-T3 Projection from Given Spot Signal (with currentSpot adjustment + Theta)
+const sampleCeLeg = { tradingSymbol: 'NIFTY29DEC2625800CE', strike: 25800, optionType: 'CE', ltp: 160, delta: 0.54, gamma: 0.0007, theta: -18, vega: 11, iv: 14.2, greeksSource: 'UPSTOX_LIVE' };
+const projLive = projectOptionLevelsFromSpot({ spotEntry: 25800, spotSL: 25740, spotT1: 25860, spotT2: 25920, spotT3: 25980, currentSpot: 25800, optionLeg: sampleCeLeg, lotSize: 65, side: 'BUY' });
+assert.equal(projLive.optionEntry, 160, 'When spotEntry === currentSpot, Option Entry must match live LTP');
+assert.ok(projLive.sl < projLive.optionEntry && projLive.t1 > projLive.optionEntry && projLive.t2 > projLive.t1 && projLive.t3 > projLive.t2, 'Option SL < Entry < T1 < T2 < T3 must hold for CE BUY');
+
+const projShifted = projectOptionLevelsFromSpot({ spotEntry: 25760, spotSL: 25700, spotT1: 25820, spotT2: 25880, spotT3: 25940, currentSpot: 25800, optionLeg: sampleCeLeg, lotSize: 65, side: 'BUY' });
+assert.ok(projShifted.optionEntry < 160, 'When given Spot Entry is 40pts below live Spot, Greeks-projected CE Option Entry must adjust lower from live LTP');
+
+console.log('ALL v3.6.0 REDESIGN TESTS PASSED');
+
 
 
 

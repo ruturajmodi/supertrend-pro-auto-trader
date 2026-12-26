@@ -689,40 +689,96 @@ export function selectStrikeByGreeks(chain, direction, userGreeksCfg = {}) {
   };
 }
 
-export function projectOptionLevelsFromSpot({ spotEntry, spotSL, spotT1, spotT2, spotT3, optionLeg, lotSize = 65 }) {
-  const prem = Number(optionLeg?.ltp);
-  const delta = Number(optionLeg?.delta);
+export function projectOptionLevelsFromSpot({
+  spotEntry,
+  spotSL,
+  spotT1,
+  spotT2,
+  spotT3,
+  currentSpot = null,
+  optionLeg,
+  lotSize = 65,
+  side = 'BUY',
+  includeTheta = true
+}) {
+  const liveLtp = Number(optionLeg?.ltp);
+  const rawDelta = Number(optionLeg?.delta);
+  const optType = optionLeg?.optionType === 'PE' ? 'PE' : 'CE';
+  const deltaNow = Number.isFinite(rawDelta) && Math.abs(rawDelta) > 0.01 ? rawDelta : (optType === 'PE' ? -0.52 : 0.52);
   const gamma = Number(optionLeg?.gamma) || 0;
   const theta = Number(optionLeg?.theta) || 0;
   const vega = Number(optionLeg?.vega) || 0;
   const iv = Number(optionLeg?.iv) || 0;
 
-  if (!Number.isFinite(prem) || prem <= 0 || !Number.isFinite(spotEntry)) return null;
+  if (!Number.isFinite(liveLtp) || liveLtp <= 0 || !Number.isFinite(spotEntry)) return null;
 
-  const project = (targetSpot) => {
-    const dS = targetSpot - spotEntry;
-    const dOpt = (delta * dS) + (0.5 * gamma * dS * dS);
-    return Math.max(0.5, Number((prem + dOpt).toFixed(2)));
-  };
+  // Step 1: Project Option Entry price at exact given `spotEntry` from live (currentSpot, liveLtp) using Delta + 2nd-order Gamma
+  const refSpot = Number.isFinite(Number(currentSpot)) && Number(currentSpot) > 0 ? Number(currentSpot) : Number(spotEntry);
+  const dSEntry = Number(spotEntry) - refSpot;
+  const clampedDeltaNow = optType === 'PE'
+    ? Math.max(-0.98, Math.min(-0.05, deltaNow))
+    : Math.max(0.05, Math.min(0.98, deltaNow));
 
-  let estOptionSL = project(spotSL);
-  if (estOptionSL >= prem - 0.5) {
-    const fallbackRisk = Math.max(2, Math.abs(spotEntry - spotSL) * Math.max(0.35, Math.abs(delta || 0.5)));
-    estOptionSL = Math.max(0.5, Number((prem - fallbackRisk).toFixed(2)));
+  let optEntry = Number(liveLtp.toFixed(2));
+  let deltaAtEntry = clampedDeltaNow;
+  if (Math.abs(dSEntry) >= 0.5) {
+    const dOptEntry = (clampedDeltaNow * dSEntry) + (0.5 * gamma * dSEntry * dSEntry);
+    optEntry = Math.max(1.0, Number((liveLtp + dOptEntry).toFixed(2)));
+    const adjD = clampedDeltaNow + (gamma * dSEntry);
+    deltaAtEntry = optType === 'PE'
+      ? Math.max(-0.98, Math.min(-0.05, adjD))
+      : Math.max(0.05, Math.min(0.98, adjD));
   }
 
-  const estOptionT1 = Math.max(prem + 1, project(spotT1));
-  const estOptionT2 = Math.max(estOptionT1 + 1, project(spotT2));
-  const estOptionT3 = Math.max(estOptionT2 + 1, project(spotT3));
-  const riskPerUnit = Number((prem - estOptionSL).toFixed(2));
+  // Step 2: Project Option SL, T1, T2, T3 from (spotEntry, optEntry) using Delta + Gamma + expected Theta hold-time
+  const projectAtSpot = (targetSpot, holdMins = 0) => {
+    if (!Number.isFinite(Number(targetSpot))) return optEntry;
+    const dS = Number(targetSpot) - Number(spotEntry);
+    const thetaTerm = includeTheta ? (theta * (holdMins / 375)) : 0;
+    const dOpt = (deltaAtEntry * dS) + (0.5 * gamma * dS * dS) + thetaTerm;
+    return Math.max(0.5, Number((optEntry + dOpt).toFixed(2)));
+  };
+
+  const isSell = String(side || 'BUY').toUpperCase() === 'SELL';
+  const rawSL = projectAtSpot(spotSL, 15);
+  const rawT1 = projectAtSpot(spotT1, 20);
+  const rawT2 = projectAtSpot(spotT2, 40);
+  const rawT3 = projectAtSpot(spotT3, 65);
+
+  let estOptionSL, estOptionT1, estOptionT2, estOptionT3;
+  if (isSell) {
+    estOptionSL = rawSL > optEntry + 0.5
+      ? rawSL
+      : Number((optEntry + Math.max(2, Math.abs(spotEntry - spotSL) * Math.max(0.30, Math.abs(deltaAtEntry)))).toFixed(2));
+    estOptionT1 = Math.max(0.5, Math.min(optEntry - 0.5, rawT1));
+    estOptionT2 = Math.max(0.5, Math.min(estOptionT1 - 0.5, rawT2));
+    estOptionT3 = Math.max(0.5, Math.min(estOptionT2 - 0.5, rawT3));
+  } else {
+    estOptionSL = rawSL < optEntry - 0.5
+      ? rawSL
+      : Math.max(0.5, Number((optEntry - Math.max(2, Math.abs(spotEntry - spotSL) * Math.max(0.30, Math.abs(deltaAtEntry)))).toFixed(2)));
+    estOptionT1 = Math.max(optEntry + 0.5, rawT1);
+    estOptionT2 = Math.max(estOptionT1 + 0.5, rawT2);
+    estOptionT3 = Math.max(estOptionT2 + 0.5, rawT3);
+  }
+
+  const riskPerUnit = Number(Math.max(0.5, Math.abs(optEntry - estOptionSL)).toFixed(2));
+  const rewardT1Unit = Number(Math.max(0, Math.abs(estOptionT1 - optEntry)).toFixed(2));
+  const rewardT2Unit = Number(Math.max(0, Math.abs(estOptionT2 - optEntry)).toFixed(2));
+  const rewardT3Unit = Number(Math.max(0, Math.abs(estOptionT3 - optEntry)).toFixed(2));
   const estRiskPerLot = Number((riskPerUnit * lotSize).toFixed(2));
+  const rr1 = Number((rewardT1Unit / riskPerUnit).toFixed(2));
+  const rr2 = Number((rewardT2Unit / riskPerUnit).toFixed(2));
+  const rr3 = Number((rewardT3Unit / riskPerUnit).toFixed(2));
 
   return {
     contractSymbol: optionLeg.tradingSymbol,
     symbolToken: optionLeg.symbolToken || null,
     strike: optionLeg.strike,
-    optionType: optionLeg.optionType,
-    premium: prem,
+    optionType: optType,
+    liveLtp,
+    premium: optEntry,
+    optionEntry: optEntry,
     sl: estOptionSL,
     t1: estOptionT1,
     t2: estOptionT2,
@@ -730,12 +786,15 @@ export function projectOptionLevelsFromSpot({ spotEntry, spotSL, spotT1, spotT2,
     lotSize,
     riskPerUnit,
     estRiskPerLot,
-    greeks: { delta, gamma, theta, vega, iv, source: optionLeg.greeksSource || 'MODEL' },
+    optionRR: `1:${rr1} / 1:${rr2} / 1:${rr3}`,
+    projectAtSpot,
+    greeks: { delta: Number(deltaAtEntry.toFixed(3)), deltaNow: clampedDeltaNow, gamma, theta, vega, iv, source: optionLeg.greeksSource || 'MODEL' },
     spotTracking: {
-      spotEntry,
-      initialSpotSL: spotSL,
-      currentSpotSL: spotSL,
-      spotTargets: { t1: spotT1, t2: spotT2, t3: spotT3 }
+      spotEntry: Number(spotEntry),
+      initialSpotSL: Number(spotSL),
+      currentSpotSL: Number(spotSL),
+      spotTargets: { t1: Number(spotT1), t2: Number(spotT2), t3: Number(spotT3) },
+      lastSpot: refSpot
     }
   };
 }
