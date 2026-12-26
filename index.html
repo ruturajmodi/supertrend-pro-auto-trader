@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.7.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.7.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.7.1" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.7.1" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.7.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.7.1) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.7.0</div>
+        <div class="splash-sub">AUTO TRADER · v3.7.1</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.7.0</span>
+          <span class="num">v3.7.1</span>
         </div>
       </div>
     </aside>
@@ -1549,7 +1549,17 @@
                 <button id="btn-enable-push" class="btn btn-sm">Enable Browser Push</button>
               </div>
               <label class="row" style="padding:5px 0;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
-              <label class="row" style="padding:5px 0;"><span><strong>Auto-Send Pre-Market (09:05 IST) &amp; Post-Market (15:35 IST) Trade-List Chart PNGs to Telegram</strong> (Cloud 24×7)</span><input type="checkbox" id="notif-auto-chart-briefings" checked /></label>
+              <label class="row" style="padding:5px 0;"><span><strong>Auto-Send Pre-Market &amp; Post-Market Trade-List Chart PNGs to Telegram</strong> (Cloud 24×7)</span><input type="checkbox" id="notif-auto-chart-briefings" checked /></label>
+              <div class="grid-2" style="margin:6px 0 8px;">
+                <div>
+                  <label class="field-lbl">Pre-Market Chart Auto-Send Time (IST · Default 09:05)</label>
+                  <input id="notif-pre-chart-time" type="time" class="inp num" value="09:05" />
+                </div>
+                <div>
+                  <label class="field-lbl">Post-Market Review Auto-Send Time (IST · Default 15:35)</label>
+                  <input id="notif-post-chart-time" type="time" class="inp num" value="15:35" />
+                </div>
+              </div>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
               <div style="margin-bottom:8px;">
                 <label class="field-lbl">ntfy.sh Private Push Topic (Zero-Secret Closed-App Android Alerts)</label>
@@ -1826,6 +1836,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.7.0"></script>
+  <script type="module" src="./js/app.js?v=3.7.1"></script>
 </body>
 </html>

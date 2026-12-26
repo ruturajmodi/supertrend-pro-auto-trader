@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.7.0):
+// Cloudflare Worker (Production v3.7.1):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -515,20 +515,20 @@ function analyzeSessionLevelReactionsCloud(sessionBars = [], levels = [], dailyA
 
 async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null }) {
   const isPost = phase === 'POST';
-  const W = 960, H = 620;
+  const W = 1080, H = 880;
   const g = _createCanvasBuf(W, H);
 
-  // Background & Border
-  g.fillRect(0, 0, W, H, 8, 14, 27, 255);
-  g.strokeRect(8, 8, W - 16, H - 16, 40, 56, 84, 255);
+  // 1. Crisp Pure WHITE Background + Clean Slate Border
+  g.fillRect(0, 0, W, H, 255, 255, 255, 255);
+  g.strokeRect(10, 10, W - 20, H - 20, 203, 213, 225, 255);
 
-  // Header Banner
-  g.fillRect(18, 18, W - 36, 62, 15, 27, 49, 255);
-  g.strokeRect(18, 18, W - 36, 62, isPost ? 16 : 56, isPost ? 185 : 189, isPost ? 129 : 248, 220);
+  // 2. Light Slate Header Card
+  g.fillRect(22, 22, W - 44, 82, 248, 250, 252, 255);
+  g.strokeRect(22, 22, W - 44, 82, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
 
   const badgeTxt = isPost ? 'POST-MARKET LEVELS REVIEW' : 'PRE-MARKET DRAWN LEVELS';
-  g.drawText(`${symbol}  -  ${badgeTxt}`, 30, 28, isPost ? 52 : 56, isPost ? 211 : 189, isPost ? 153 : 248, 2, 'left');
-  g.drawText(`DATE: ${dateStr}  |  5M CHART`, W - 30, 30, 148, 163, 184, 1, 'right');
+  g.drawText(`${symbol} - ${badgeTxt}`, 36, 34, isPost ? 4 : 3, isPost ? 120 : 105, isPost ? 87 : 161, 2, 'left');
+  g.drawText(`DATE: ${dateStr} | 5M`, W - 36, 38, 71, 85, 105, 2, 'right');
 
   const plotBars = bars5m.slice(-78);
   const lastB = plotBars[plotBars.length - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
@@ -539,17 +539,17 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   const chgPct = (prevClose || firstB.open) > 0 ? (chg / (prevClose || firstB.open)) * 100 : 0;
 
   const subHdr = isPost
-    ? `O ${Math.round(firstB.open)}  H ${Math.round(dayHigh)}  L ${Math.round(dayLow)}  C ${Math.round(lastB.close)}  (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
-    : `PREV CLOSE ${Math.round(prevClose || lastB.close)}  |  DAILY ATR ${Math.round(dailyATR)} PTS  |  6 CLEAN ZONES`;
-  g.drawText(subHdr, 30, 56, 226, 232, 240, 1, 'left');
+    ? `O ${Math.round(firstB.open)}  H ${Math.round(dayHigh)}  L ${Math.round(dayLow)}  C ${Math.round(lastB.close)} (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
+    : `PREV CLOSE ${Math.round(prevClose || lastB.close)} | ATR ${Math.round(dailyATR)} PTS | 6 CLEAN ZONES`;
+  g.drawText(subHdr, 36, 72, 15, 23, 42, 2, 'left');
   if (isPost && analysis) {
-    g.drawText(`TESTED ${analysis.testedCount}/6  |  BNC:${analysis.bounceCount} REJ:${analysis.rejectCount} BRK:${analysis.breakCount}`, W - 30, 56, 52, 211, 153, 1, 'right');
+    g.drawText(`TESTED ${analysis.testedCount}/6 | B:${analysis.bounceCount} R:${analysis.rejectCount} K:${analysis.breakCount}`, W - 36, 74, 4, 120, 87, 1, 'right');
   }
 
-  // Plot Area
-  const pX = 24, pY = 92, pW = W - 150, pH = H - 178;
-  g.fillRect(pX, pY, pW, pH, 9, 16, 30, 255);
-  g.strokeRect(pX, pY, pW, pH, 32, 46, 70, 255);
+  // 3. Tall White Plot Area (`pH = 602px`!)
+  const pX = 28, pY = 120, pW = W - 186, pH = 602;
+  g.fillRect(pX, pY, pW, pH, 255, 255, 255, 255);
+  g.strokeRect(pX, pY, pW, pH, 203, 213, 225, 255);
 
   const allP = [];
   plotBars.forEach((b) => { allP.push(b.high, b.low); });
@@ -561,104 +561,108 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   minP -= pad; maxP += pad;
   const yOf = (p) => pY + ((maxP - p) / (maxP - minP)) * pH;
 
-  // Grid lines
-  for (let k = 1; k <= 5; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 6, 30, 44, 68, 120, 0);
+  // Soft Light Horizontal Grid Lines
+  for (let k = 1; k <= 7; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 8, 226, 232, 240, 255, 0);
 
   // Forward space divider on Pre-Market chart
-  const candleWArea = isPost ? (pW - 18) : Math.round(pW * 0.76);
+  const candleWArea = isPost ? (pW - 20) : Math.round(pW * 0.76);
   if (!isPost) {
     const sx = pX + candleWArea + 6;
-    g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 56, 189, 248, 14);
-    g.vLine(sx, pY + 1, pY + pH - 1, 56, 189, 248, 150, 4);
-    g.drawText('TODAY LEVELS', sx + Math.round((pX + pW - sx) / 2), pY + 10, 56, 189, 248, 1, 'center');
+    g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 240, 249, 255, 255);
+    g.vLine(sx, pY + 1, pY + pH - 1, 2, 132, 199, 210, 5);
+    g.drawText('TODAY LEVELS', sx + Math.round((pX + pW - sx) / 2), pY + 14, 3, 105, 161, 1, 'center');
   }
 
-  // Draw 6 Clean Level Bands & Right-Axis Pills
+  // Draw 6 Clean Level Bands & Bold Colored Right-Axis Price Pills
   const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
-  const axisX = pX + pW + 6, tagW = W - axisX - 18;
+  const axisX = pX + pW + 8, tagW = W - axisX - 20;
   const usedYs = [];
 
   levels.forEach((lv) => {
     const isRes = lv.price >= dividerRef;
     const yMid = yOf(lv.price);
     const yT = yOf(lv.high), yB = yOf(lv.low);
-    const bandH = Math.max(5, yB - yT);
-    g.fillRect(pX + 1, yT, pW - 2, bandH, isRes ? 244 : 16, isRes ? 63 : 185, isRes ? 94 : 129, 32);
-    g.hLine(pX + 1, pX + pW - 1, yMid, isRes ? 251 : 52, isRes ? 113 : 211, isRes ? 133 : 153, 220, 6);
+    const bandH = Math.max(8, yB - yT);
+    g.fillRect(pX + 1, yT, pW - 2, bandH, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 28);
+    g.hLine(pX + 1, pX + pW - 1, yMid, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 245, 7);
+    g.hLine(pX + 1, pX + pW - 1, yMid + 1, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 180, 7);
 
     const stRow = analysis?.levelStats?.find((x) => x.id === lv.id);
     const leftLabel = isPost && stRow && stRow.touches > 0 ? `${lv.id} ${stRow.summaryTag}` : `${lv.id} ${isRes ? 'RES' : 'SUP'}`;
-    g.drawText(leftLabel, pX + 8, Math.max(pY + 4, yMid - 10), isRes ? 253 : 110, isRes ? 164 : 231, isRes ? 175 : 183, 1, 'left');
+    const lbW = leftLabel.length * 6 + 10;
+    const lbY = Math.max(pY + 4, Math.round(yMid) - 15);
+    g.fillRect(pX + 6, lbY, lbW, 13, 255, 255, 255, 230);
+    g.drawText(leftLabel, pX + 10, lbY + 3, isRes ? 185 : 4, isRes ? 28 : 120, isRes ? 28 : 87, 1, 'left');
 
     let ty = Math.round(yMid);
-    for (const py of usedYs) if (Math.abs(ty - py) < 20) ty = py + 20;
-    ty = Math.max(pY + 10, Math.min(pY + pH - 10, ty));
+    for (const py of usedYs) if (Math.abs(ty - py) < 28) ty = py + 28;
+    ty = Math.max(pY + 14, Math.min(pY + pH - 14, ty));
     usedYs.push(ty);
-    g.fillRect(axisX, ty - 9, tagW, 18, isRes ? 159 : 6, isRes ? 18 : 95, isRes ? 57 : 70, 255);
-    g.strokeRect(axisX, ty - 9, tagW, 18, isRes ? 251 : 52, isRes ? 113 : 211, isRes ? 133 : 153, 255);
-    g.drawText(`${lv.id} ${lv.price}`, axisX + tagW / 2, ty - 3, 248, 250, 252, 1, 'center');
+    g.fillRect(axisX, ty - 12, tagW, 24, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 255);
+    g.drawText(`${lv.id} ${lv.price}`, axisX + tagW / 2, ty - 6, 255, 255, 255, 2, 'center');
   });
 
   // Prev Close reference dashed blue line
   if (prevClose > 0 && prevClose >= minP && prevClose <= maxP) {
-    g.hLine(pX + 1, pX + pW - 1, yOf(prevClose), 56, 189, 248, 175, 4);
+    g.hLine(pX + 1, pX + pW - 1, yOf(prevClose), 2, 132, 199, 200, 5);
   }
 
-  // Draw 5m Candlesticks
+  // Draw Crisp 5m Candlesticks
   const nB = Math.max(1, plotBars.length);
-  const stepX = (candleWArea - 14) / Math.max(nB, 10);
-  const bodyW = Math.max(3, Math.min(8, Math.floor(stepX * 0.65)));
-  const xOf = (idx) => pX + 10 + idx * stepX + stepX * 0.5;
+  const stepX = (candleWArea - 16) / Math.max(nB, 10);
+  const bodyW = Math.max(4, Math.min(10, Math.floor(stepX * 0.68)));
+  const xOf = (idx) => pX + 12 + idx * stepX + stepX * 0.5;
 
   for (let i = 0; i < plotBars.length; i++) {
     const b = plotBars[i];
     const cx = Math.round(xOf(i));
     const isUp = b.close >= b.open;
-    const r = isUp ? 16 : 244, gr = isUp ? 185 : 63, bl = isUp ? 129 : 94;
+    const r = isUp ? 5 : 220, gr = isUp ? 150 : 38, bl = isUp ? 105 : 38;
     g.vLine(cx, yOf(b.high), yOf(b.low), r, gr, bl, 255);
     const y1 = yOf(b.open), y2 = yOf(b.close);
     g.fillRect(cx - Math.floor(bodyW / 2), Math.min(y1, y2), bodyW, Math.max(2, Math.abs(y2 - y1)), r, gr, bl, 255);
   }
 
-  // Post-Market Reaction Diamonds & Labels on Candles
+  // Post-Market Reaction Diamonds & White-Card Labels on Candles
   if (isPost && analysis?.events?.length) {
     analysis.events.forEach((ev) => {
       const cx = Math.round(xOf(ev.barIdx));
       const cy = Math.round(yOf(ev.price));
-      const col = ev.kind === 'BREAKOUT' ? [56, 189, 248] : ev.kind === 'BREAKDOWN' ? [245, 158, 11] : ev.isBull ? [52, 211, 153] : [251, 113, 133];
-      g.drawDiamond(cx, cy, 6, col[0], col[1], col[2]);
-      const lw = ev.label.length * 6 + 10;
+      const col = ev.kind === 'BREAKOUT' ? [2, 132, 199] : ev.kind === 'BREAKDOWN' ? [217, 119, 6] : ev.isBull ? [5, 150, 105] : [220, 38, 38];
+      g.drawDiamond(cx, cy, 7, col[0], col[1], col[2]);
+      const lw = ev.label.length * 6 + 12;
       const bx = Math.max(pX + 4, Math.min(pX + pW - lw - 4, cx - Math.round(lw / 2)));
-      const by = ev.isBull ? Math.min(pY + pH - 18, cy + 10) : Math.max(pY + 4, cy - 22);
-      g.fillRect(bx, by, lw, 14, 15, 23, 42, 240);
-      g.strokeRect(bx, by, lw, 14, col[0], col[1], col[2], 255);
-      g.drawText(ev.label, bx + Math.round(lw / 2), by + 4, col[0], col[1], col[2], 1, 'center');
+      const by = ev.isBull ? Math.min(pY + pH - 22, cy + 12) : Math.max(pY + 6, cy - 26);
+      g.fillRect(bx, by, lw, 17, 255, 255, 255, 248);
+      g.strokeRect(bx, by, lw, 17, col[0], col[1], col[2], 255);
+      g.drawText(ev.label, bx + Math.round(lw / 2), by + 5, col[0], col[1], col[2], 1, 'center');
     });
   }
 
-  // Time labels along X-axis
-  const nTicks = Math.min(6, plotBars.length);
+  // X-Axis Time Labels
+  const nTicks = Math.min(7, plotBars.length);
   for (let t = 0; t < nTicks; t++) {
     const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, nTicks - 1)));
     const dt = new Date(plotBars[bi].time + 19800000);
     const tStr = `${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
-    g.drawText(tStr, Math.round(xOf(bi)), pY + pH + 8, 148, 163, 184, 1, 'center');
+    g.drawText(tStr, Math.round(xOf(bi)), pY + pH + 10, 51, 65, 85, 1, 'center');
   }
 
-  // Bottom Summary Bar
-  const fY = pY + pH + 24;
-  g.fillRect(18, fY, W - 36, H - fY - 18, 15, 27, 49, 255);
-  g.strokeRect(18, fY, W - 36, H - fY - 18, 40, 56, 84, 255);
+  // 4. Spacious Light Footer Summary Strip
+  const fY = pY + pH + 30;
+  g.fillRect(22, fY, W - 44, H - fY - 22, 248, 250, 252, 255);
+  g.strokeRect(22, fY, W - 44, H - fY - 22, 203, 213, 225, 255);
   if (isPost && analysis) {
     const tested = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 3);
     const line1 = tested.length
       ? tested.map((x) => `${x.id}(${x.price}): ${x.summaryTag}`).join('  |  ')
       : 'RANGE-BOUND SESSION INSIDE INNER LEVELS';
-    g.drawText('HOW LEVELS WORKED TODAY:', 30, fY + 10, 52, 211, 153, 1, 'left');
-    g.drawText(line1.slice(0, 142), 30, fY + 26, 226, 232, 240, 1, 'left');
+    g.drawText('HOW LEVELS WORKED TODAY:', 36, fY + 14, 4, 120, 87, 2, 'left');
+    g.drawText(line1.slice(0, 155), 36, fY + 46, 15, 23, 42, 1, 'left');
+    g.drawText(`BOUNCES: ${analysis.bounceCount}   REJECTIONS: ${analysis.rejectCount}   BREAKOUTS/DOWNS: ${analysis.breakCount}`, 36, fY + 68, 71, 85, 105, 1, 'left');
   } else {
-    g.drawText('PRE-MARKET 6 CLEAN LEVELS (RED=RESISTANCE  GREEN=SUPPORT):', 30, fY + 10, 56, 189, 248, 1, 'left');
-    g.drawText(levels.map((x) => `${x.id}:${x.price}`).join('   '), 30, fY + 26, 226, 232, 240, 1, 'left');
+    g.drawText('PRE-MARKET 6 CLEAN LEVELS (RED=RES  GREEN=SUP):', 36, fY + 14, 3, 105, 161, 2, 'left');
+    g.drawText(levels.map((x) => `${x.id}:${x.price}`).join('   '), 36, fY + 48, 15, 23, 42, 2, 'left');
   }
 
   return _encodeRgbaToPngBlob(W, H, g.buf);
@@ -1456,9 +1460,18 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   // Automated Trade-List Chart PNG Briefings (works 100% closed-app!):
   // 1) PRE-MARKET  (09:00–09:14 IST): Candlestick Chart PNG with 6 Drawn Clean Levels
   // 2) POST-MARKET (15:35–15:55 IST): Completed Session Chart PNG showing How Levels Worked (Bounces / Rejections / Breakouts)
+  const parseHHMM = (str, fallbackMins) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(str || '').trim());
+    if (!m) return fallbackMins;
+    const hh = Number(m[1]), mm = Number(m[2]);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return fallbackMins;
+    return hh * 60 + mm;
+  };
+  const preStartMins = parseHHMM(cloudCfg?.notif?.preMarketChartTime, 545);   // Default 09:05 IST
+  const postStartMins = parseHHMM(cloudCfg?.notif?.postMarketChartTime, 935); // Default 15:35 IST
   const autoChartsOn = cloudCfg?.notif?.autoChartBriefings !== false && cloudCfg?.notif?.telegramEnabled !== false;
-  const isPreMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 540 && mins <= 554;
-  const isPostMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 935 && mins <= 955;
+  const isPreMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= preStartMins && mins <= (preStartMins + 14);
+  const isPostMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= postStartMins && mins <= (postStartMins + 14);
 
   if (autoChartsOn && isPreMarketWindow) {
     const preRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'PRE', dateKey, force: false });
@@ -2027,7 +2040,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.7.0',
+        version: '3.7.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
