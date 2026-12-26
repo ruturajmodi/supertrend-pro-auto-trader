@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.6.1):
+// Cloudflare Worker (Production v3.6.2):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -223,9 +223,25 @@ async function sendTelegram(env, chatId, text) {
   const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: targetChat, text, parse_mode: 'HTML' })
+    body: JSON.stringify({ chat_id: targetChat, text, parse_mode: 'HTML', disable_web_page_preview: true })
   });
   return { ok: res.ok, status: res.status };
+}
+
+async function sendTelegramPhoto(env, chatId, photoBlob, caption = '', filename = 'levels.png') {
+  const token = env?.TELEGRAM_BOT_TOKEN;
+  const targetChat = chatId || env?.TELEGRAM_CHAT_ID;
+  if (!token || !targetChat) return { ok: false, status: 503, error: 'Telegram secret/chatId not configured in Worker.' };
+  const fd = new FormData();
+  fd.append('chat_id', String(targetChat));
+  fd.append('photo', photoBlob, filename || 'levels.png');
+  if (caption) {
+    fd.append('caption', String(caption).slice(0, 1020));
+    fd.append('parse_mode', 'HTML');
+  }
+  const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: fd });
+  const d = await res.json().catch(() => ({}));
+  return { ok: Boolean(res.ok && d.ok), status: res.status, error: d.description || null, messageId: d.result?.message_id || null };
 }
 
 async function sendEmail(env, to, subject, text) {
@@ -241,7 +257,7 @@ async function sendEmail(env, to, subject, text) {
 }
 
 async function dispatchNotifications(env, payload) {
-  const { eventId, type, title, body, telegram, email, ntfyTopic, includeWebPush = true } = payload;
+  const { eventId, type, title, body, telegramHtml = '', telegram, email, ntfyTopic, includeWebPush = true } = payload;
   if (env?.DB && eventId) {
     const exists = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(eventId).first();
     if (exists) return { ok: true, duplicate: true };
@@ -250,7 +266,7 @@ async function dispatchNotifications(env, payload) {
   // Save latest alert in D1 so SW background push wakes up and displays the exact message!
   await kvSet(env, 'latest_push_alert', { eventId, type, title, body, timestamp: Date.now() });
 
-  const msg = `<b>${title}</b>\n${body}`;
+  const msg = telegramHtml ? telegramHtml : `<b>${title}</b>\n${body}`;
   const results = { ok: true, telegram: null, email: null, ntfy: null, webPush: null };
   const channels = [];
 
@@ -869,6 +885,67 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     return report;
   }
 
+
+  // 09:00–09:14 IST Pre-Market Briefing: Send Trade-List Clean Levels & 5m Intraday Playbook to Telegram (once daily!)
+  const isPreMarketMorning = !holidayName && dow >= 1 && dow <= 5 && mins >= 540 && mins <= 554;
+  if (isPreMarketMorning && cloudCfg?.notif?.telegramEnabled !== false) {
+    const symsMorning = (Array.isArray(cloudCfg.tradingInstruments) && cloudCfg.tradingInstruments.length ? cloudCfg.tradingInstruments : ['NIFTY', 'SENSEX']).filter((s) => INDEX_META[s]);
+    for (const sym of symsMorning) {
+      const evId = `MORNING_LVL_${dateKey}_${sym}`;
+      const already = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(evId).first();
+      if (already) continue;
+      try {
+        const meta = INDEX_META[sym];
+        const dRes = await fetchYahooBars(meta.yahoo, '1d', '1mo');
+        const dbars = dRes?.bars || [];
+        if (dbars.length < 2) continue;
+        const prev = dbars[dbars.length - 1];
+        const range = Math.max(10, prev.high - prev.low);
+        const P = (prev.high + prev.low + prev.close) / 3;
+        const lvls = [
+          { id: 'L6', p: Math.round(P + range) },
+          { id: 'L5', p: Math.round(prev.high) },
+          { id: 'L4', p: Math.round(2 * P - prev.low) },
+          { id: 'L3', p: Math.round(P) },
+          { id: 'L2', p: Math.round(2 * P - prev.high) },
+          { id: 'L1', p: Math.round(prev.low) }
+        ].sort((a, b) => b.p - a.p);
+        const cmp = prev.close;
+        const r1 = lvls.filter((x) => x.p >= cmp).slice(-1)[0] || lvls[2];
+        const r2 = lvls.filter((x) => x.p > r1.p).slice(-1)[0] || lvls[1];
+        const s1 = lvls.find((x) => x.p < cmp) || lvls[3];
+        const s2 = lvls.find((x) => x.p < s1.p) || lvls[4];
+        const slBuf = Math.max(15, Math.round(range * 0.22));
+        const tgHtml = [
+          `📊 <b>${sym} · PRE-MARKET LEVELS &amp; 5m PLAYBOOK</b>`,
+          `📅 <code>${dateKey}</code> · Prev Close <code>${cmp.toFixed(1)}</code> · Range <code>${Math.round(range)} pts</code>`,
+          '',
+          `<b>KEY LEVELS &amp; ZONES</b>`,
+          ...lvls.map((x) => `${x.p >= cmp ? '🔴' : '🟢'} <b>${x.id}</b> <code>${x.p}</code>  <i>(Zone ${x.p - 12}–${x.p + 12})</i>`),
+          '',
+          `<b>5-MINUTE INTRADAY PLAYBOOK</b>`,
+          `🔴 <b>SHORT · Resistance Rejection at ${r1.id}</b>`,
+          `Bearish 5m wick/close at ${r1.p} → Entry <code>${r1.p}</code> · SL <code>${r1.p + slBuf}</code> · T1 <code>${s1.p}</code>`,
+          `🟢 <b>LONG · Resistance Breakout above ${r1.id}</b>`,
+          `Clean 5m body close above ${r1.p} → Entry <code>${r1.p}</code> · SL <code>${r1.p - slBuf}</code> · T1 <code>${r2.p}</code>`,
+          `🟢 <b>LONG · Support Bounce at ${s1.id}</b>`,
+          `Bullish 5m reversal candle at ${s1.p} → Entry <code>${s1.p}</code> · SL <code>${s1.p - slBuf}</code> · T1 <code>${r1.p}</code>`,
+          `🔴 <b>SHORT · Support Breakdown below ${s1.id}</b>`,
+          `Clean 5m body close below ${s1.p} → Entry <code>${s1.p}</code> · SL <code>${s1.p + slBuf}</code> · T1 <code>${s2.p}</code>`
+        ].join('\n');
+        await dispatchNotifications(env, {
+          eventId: evId,
+          type: 'MORNING_LEVELS',
+          title: `${sym} Pre-Market Levels & 5m Playbook`,
+          body: `Spot ${cmp.toFixed(1)} | R1 ${r1.p} | S1 ${s1.p}`,
+          telegramHtml: tgHtml,
+          telegram: { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID || '' }
+        });
+        report.actions.push(`MORNING_LEVELS_SENT:${sym}`);
+      } catch (_) {}
+    }
+  }
+
   if (!isMarketOpen && !manualTrigger) {
     report.note = holidayName ? `NSE/BSE Holiday (${holidayName}). Auto-trading paused.` : 'Outside NSE/BSE market hours (09:20–15:25 IST). Sleeping.';
     await kvSet(env, 'cloud_auto_status', report);
@@ -1427,7 +1504,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.6.1',
+        version: '3.6.2',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1695,6 +1772,37 @@ export default {
 
     if (u.pathname === '/api/notify' && request.method === 'POST') {
       return new Response(JSON.stringify(await dispatchNotifications(env, await request.json())), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/telegram/send-photo' && request.method === 'POST') {
+      try {
+        const ct = request.headers.get('content-type') || '';
+        let photoBlob = null, caption = '', chatId = '', filename = 'levels.png';
+        if (ct.includes('multipart/form-data')) {
+          const form = await request.formData();
+          photoBlob = form.get('photo');
+          caption = String(form.get('caption') || '');
+          chatId = String(form.get('chatId') || '');
+          filename = photoBlob?.name || 'levels.png';
+        } else {
+          const body = await request.json().catch(() => ({}));
+          caption = String(body.caption || '');
+          chatId = String(body.chatId || '');
+          filename = String(body.filename || 'levels.png');
+          const b64 = String(body.pngBase64 || '').replace(/^data:image\/\w+;base64,/, '');
+          if (b64) {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+            photoBlob = new Blob([bytes], { type: 'image/png' });
+          }
+        }
+        if (!photoBlob) return new Response(JSON.stringify({ ok: false, error: 'Missing photo PNG payload.' }), { status: 400, headers: cors });
+        const out = await sendTelegramPhoto(env, chatId, photoBlob, caption, filename);
+        return new Response(JSON.stringify(out), { status: out.ok ? 200 : (out.status || 502), headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 500, headers: cors });
+      }
     }
 
     if (u.pathname === '/api/backup' && request.method === 'GET') {

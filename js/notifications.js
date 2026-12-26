@@ -206,6 +206,7 @@ export class NotificationManager {
             type,
             title,
             body,
+            telegramHtml: telegramHtml || '',
             telegram: this.prefs.telegramEnabled ? { chatId: this.prefs.telegramChatId } : null,
             email: this.prefs.emailEnabled ? { to: this.prefs.emailTo } : null,
             ntfyTopic: this.prefs.ntfyTopic || ''
@@ -225,5 +226,24 @@ export class NotificationManager {
     this.unreadCount++;
     if (this.history.length > 100) this.history.length = 100;
     return { ok: true, record };
+  }
+
+  async sendTelegramPhoto(pngBlob, { caption = '', filename = 'levels.png' } = {}) {
+    if (!this.workerUrl) throw new Error('Cloudflare Worker URL not configured.');
+    if (!pngBlob) throw new Error('PNG image data missing.');
+    const form = new FormData();
+    form.append('photo', pngBlob, filename);
+    form.append('caption', caption || '');
+    if (this.prefs.telegramChatId) form.append('chatId', this.prefs.telegramChatId);
+    const headers = {};
+    if (this.apiSecret) headers['X-API-Key'] = this.apiSecret;
+    const res = await fetch(`${this.workerUrl}/api/telegram/send-photo`, {
+      method: 'POST',
+      headers,
+      body: form
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) throw new Error(d.error || d.reason || `Telegram Photo HTTP ${res.status}`);
+    return d;
   }
 }

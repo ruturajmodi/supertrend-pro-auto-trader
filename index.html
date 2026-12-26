@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.6.1" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.6.1" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.6.2" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.6.2" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.6.1) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.6.2) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.6.1</div>
+        <div class="splash-sub">AUTO TRADER · v3.6.2</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.6.1</span>
+          <span class="num">v3.6.2</span>
         </div>
       </div>
     </aside>
@@ -362,9 +362,13 @@
             </div>
 
             <div class="panel">
-              <div class="panel-hdr">
+              <div class="panel-hdr" style="flex-wrap:wrap;gap:6px;">
                 <span class="panel-title">Clean Levels — Live Stage &amp; R/S</span>
-                <span id="cl-ohlc-meta" class="num muted" style="font-size:10.5px;">--</span>
+                <div class="flex" style="gap:5px;">
+                  <span id="cl-ohlc-meta" class="num muted" style="font-size:10.5px;">--</span>
+                  <button id="btn-cl-download-png" class="btn btn-sm btn-ghost" title="Download high-aesthetic Levels &amp; 5m Playbook PNG">↓ PNG</button>
+                  <button id="btn-cl-send-tg" class="btn btn-sm btn-bull" title="Send Trade-List Derivatives Levels &amp; 5m Playbook PNGs to Telegram">✈ TG PNGs</button>
+                </div>
               </div>
               <div id="cl-live-stage"></div>
               <div id="cl-ladder-body"></div>
@@ -685,6 +689,12 @@
                   <option value="365D">Period: Last 1 Year (Upstox)</option>
                   <option value="730D">Period: Last 2 Years (Upstox)</option>
                 </select>
+                <select id="sc-exit-rule" class="sel sel-sm" title="Exit Style: Book at T1/SL vs Partial 50% T1 + Trail vs Full Trail">
+                  <option value="BOOK_T1" selected>Exit: Book 100% at T1 / SL</option>
+                  <option value="PARTIAL_T1_TRAIL">Exit: 50% at T1 + Trail 50%</option>
+                  <option value="BOOK_T2">Exit: Book 100% at T2 / SL</option>
+                  <option value="FULL_TRAIL">Exit: Full Trail (T1→BE, T2→T1)</option>
+                </select>
                 <select id="sc-exec-lens" class="sel sel-sm" title="Choose Option Strategy Lens (Greeks Adjusted)">
                   <option value="SINGLE_OPT" selected>Lens: Single Option Buyer</option>
                   <option value="DEBIT_SPREAD">Lens: Debit Spread (Hedged)</option>
@@ -713,6 +723,9 @@
 
             <!-- 8-Card Dual Spot vs. Greeks Option KPI Grid -->
             <div id="sig-scorecard-kpis" class="sc-kpi-grid-8"></div>
+
+            <!-- What-If Exit Comparison: Close 100% at T1/SL vs 50% T1 + Trail vs Full Trail (Combined + Strategy-Wise) -->
+            <div id="sc-whatif-exit-panel" class="panel" style="padding:9px 11px;margin-bottom:10px;"></div>
 
             <!-- Setup Type & Session Hour Effectiveness Breakdown -->
             <div id="sc-breakdown-grid" class="sc-breakdown-grid"></div>
@@ -1543,6 +1556,8 @@
               <div class="flex">
                 <button id="btn-save-notif" class="btn btn-sm">Save Notification Prefs</button>
                 <button id="btn-test-notif" class="btn btn-sm btn-bull">Test Full Alert + Sound</button>
+                <button id="btn-test-signal-tg" class="btn btn-sm btn-ghost" title="Preview &amp; send redesigned Signal Notification Card to Telegram">✈ Test Signal Msg</button>
+                <button id="btn-send-tradelist-pngs-set" class="btn btn-sm btn-bull" title="Generate &amp; send high-aesthetic Levels + 5m Playbook PNGs for all Trade-List derivatives to Telegram">✈ Send Trade-List PNGs</button>
               </div>
             </div>
 
@@ -1805,6 +1820,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.6.1"></script>
+  <script type="module" src="./js/app.js?v=3.6.2"></script>
 </body>
 </html>

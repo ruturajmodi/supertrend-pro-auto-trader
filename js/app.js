@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.6.1)
+// js/app.js — Institutional Workstation Controller (v3.6.2)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -6,7 +6,8 @@
 import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
-import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateSignalsPredictionVsActual, computeChartIndicators } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateSignalsPredictionVsActual, evaluateWhatIfExitComparison, estimateHistoricalOptionSetupForSignal, computeChartIndicators } from './strategy-supertrend.js';
+import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, buildSignalNotificationMessages } from './levels-poster.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_SPREAD_CONFIG,
@@ -1343,11 +1344,18 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
   if (!state.seenAlertSignalIds.has(latestSig.id)) {
     state.seenAlertSignalIds.add(latestSig.id);
     if (isFresh) {
+      if (inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && !state.optionChainsBySymbol.has(inst.symbol)) {
+        await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => {});
+      }
+      const gkPreview = buildSignalRealOptionGreeksPreview(latestSig);
+      const scPreview = evaluateSignalScenario(latestSig);
+      const formatted = buildSignalNotificationMessages({ signal: latestSig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
       await notifMgr.notify({
         eventId: `SIG_${latestSig.id}`,
         type: latestSig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-        title: `${latestSig.tier} ${latestSig.direction}: ${inst.symbol}`,
-        body: `${latestSig.setup} @ ${latestSig.entry} | Spot SL ${latestSig.sl} | Spot T1 ${latestSig.t1} (${latestSig.quality.label})`
+        title: formatted.title,
+        body: formatted.body,
+        telegramHtml: formatted.telegramHtml
       });
     }
   }
@@ -3893,72 +3901,99 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
 function buildSignalRealOptionGreeksPreview(sig) {
   const inst = getInstrumentBySymbol(sig.instrument);
   if (!inst || inst.category !== 'INDEX' || sig.instrument === 'INDIAVIX') return null;
+
   const chain = state.optionChainsBySymbol.get(sig.instrument);
-  if (!chain || !Array.isArray(chain.rows) || !chain.rows.length) return null;
+  const refNow = isDemoActive() ? (demoEngine.getVisibleBars().slice(-1)[0]?.time || Date.now()) : Date.now();
+  const closeMs = sig.signalCloseTime || (sig.timestamp + 300000);
+  const ageMin = (refNow - closeMs) / 60000;
+  const maxFreshMin = Math.max(25, Number(uiPrefs.signalFreshnessMin) || 25);
+  const liveSpot = Number(chain?.spot || state.marketQuotes.get(sig.instrument)?.ltp || sig.entry);
+  const spotDrift = Math.abs(liveSpot - Number(sig.entry));
+  const strikeStep = inst.strikeStep || 50;
 
-  const pick = selectStrikeByGreeks(chain, sig.direction, uiPrefs.greeksCfg);
-  if (!pick?.ok || !pick.leg) return null;
-  const leg = pick.leg;
+  const useLiveChainForSignal = Boolean(
+    chain && Array.isArray(chain.rows) && chain.rows.length &&
+    ageMin <= maxFreshMin && spotDrift <= strikeStep * 2.2
+  );
 
-  // Exact Greeks Projection of Option Entry, Option SL, Option T1/T2/T3 from the Given Spot Signal Levels!
-  const proj = projectOptionLevelsFromSpot({
-    spotEntry: sig.entry,
-    spotSL: sig.sl,
-    spotT1: sig.t1,
-    spotT2: sig.t2,
-    spotT3: sig.t3,
-    currentSpot: chain.spot,
-    optionLeg: leg,
-    lotSize: inst.lotSize,
-    side: 'BUY',
-    includeTheta: true
-  });
-  if (!proj) return null;
-
-  const ltp = proj.liveLtp;
-  const optEntry = proj.optionEntry;
-  const delta = proj.greeks.delta;
-  const gamma = proj.greeks.gamma;
-  const theta = proj.greeks.theta;
-  const iv = proj.greeks.iv;
-  const refSpot = Number(sig.entry || chain.spot);
-  const isLong = sig.direction === 'LONG';
-
-  const projAt = (dS, holdMin = 15) => {
-    const px = proj.projectAtSpot(Number(sig.entry) + dS, holdMin);
-    return { dOpt: Number((px - optEntry).toFixed(2)), px };
-  };
-
-  const dS50 = isLong ? 50 : -50;
-  const pcr = Number(chain.analytics?.pcr);
-  const legVol = Number(leg.volume) || 0;
-  const legOiChg = Number(leg.oiChg) || 0;
-  let oiConfirm = { label: 'OI NEUTRAL', cls: 'b-neutral', detail: '' };
-  if (Number.isFinite(pcr)) {
-    if (isLong) {
-      if (pcr >= 1.0) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Strong PE support wall · Strike Vol ${(legVol / 1000).toFixed(0)}K` };
-      else if (pcr < 0.78) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: `Heavy CE call writing overhead` };
-      else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Strike Vol ${(legVol / 1000).toFixed(0)}K` };
-    } else {
-      if (pcr <= 0.88) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Heavy CE resistance wall · Strike Vol ${(legVol / 1000).toFixed(0)}K` };
-      else if (pcr > 1.18) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: `Strong PE put writing support below` };
-      else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Strike Vol ${(legVol / 1000).toFixed(0)}K` };
+  if (useLiveChainForSignal) {
+    const pick = selectStrikeByGreeks(chain, sig.direction, uiPrefs.greeksCfg);
+    if (pick?.ok && pick.leg) {
+      const leg = pick.leg;
+      const proj = projectOptionLevelsFromSpot({
+        spotEntry: sig.entry, spotSL: sig.sl, spotT1: sig.t1, spotT2: sig.t2, spotT3: sig.t3,
+        currentSpot: chain.spot, optionLeg: leg, lotSize: inst.lotSize, side: 'BUY', includeTheta: true
+      });
+      if (proj) {
+        const ltp = proj.liveLtp, optEntry = proj.optionEntry;
+        const delta = proj.greeks.delta, gamma = proj.greeks.gamma, theta = proj.greeks.theta, iv = proj.greeks.iv;
+        const isLong = sig.direction === 'LONG';
+        const projAt = (dS, holdMin = 15) => {
+          const px = proj.projectAtSpot(Number(sig.entry) + dS, holdMin);
+          return { dOpt: Number((px - optEntry).toFixed(2)), px };
+        };
+        const dS50 = isLong ? 50 : -50;
+        const pcr = Number(chain.analytics?.pcr);
+        const legVol = Number(leg.volume) || 0;
+        let oiConfirm = { label: 'OI NEUTRAL', cls: 'b-neutral', detail: '' };
+        if (Number.isFinite(pcr)) {
+          if (isLong) {
+            if (pcr >= 1.0) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Strong PE support · Vol ${(legVol / 1000).toFixed(0)}K` };
+            else if (pcr < 0.78) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: 'Heavy CE resistance overhead' };
+            else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Vol ${(legVol / 1000).toFixed(0)}K` };
+          } else {
+            if (pcr <= 0.88) oiConfirm = { label: `OI CONFIRMED (PCR ${pcr})`, cls: 'b-bull', detail: `Heavy CE resistance · Vol ${(legVol / 1000).toFixed(0)}K` };
+            else if (pcr > 1.18) oiConfirm = { label: `OI CAUTION (PCR ${pcr})`, cls: 'b-warn', detail: 'Strong PE support below' };
+            else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Vol ${(legVol / 1000).toFixed(0)}K` };
+          }
+        }
+        return {
+          chain, leg, inst, proj,
+          ltp, optEntry, optSL: proj.sl, optT1: proj.t1, optT2: proj.t2, optT3: proj.t3,
+          optionRR: proj.optionRR, riskPerUnit: proj.riskPerUnit, estRiskPerLot: proj.estRiskPerLot,
+          delta, gamma, theta, iv, refSpot: Number(sig.entry), legVol, oiConfirm,
+          sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
+          isLive: Boolean(chain.isLiveBrokerData),
+          move50: projAt(dS50, 10),
+          moveT1: { px: proj.t1, dOpt: Number((proj.t1 - optEntry).toFixed(2)) },
+          moveT2: { px: proj.t2, dOpt: Number((proj.t2 - optEntry).toFixed(2)) },
+          moveT3: { px: proj.t3, dOpt: Number((proj.t3 - optEntry).toFixed(2)) },
+          moveSL: { px: proj.sl, dOpt: Number((proj.sl - optEntry).toFixed(2)) },
+          projAt
+        };
+      }
     }
   }
 
+  const atmIv = Number(chain?.analytics?.atmIV) || Number(state.marketQuotes.get('INDIAVIX')?.ltp) || 13.5;
+  const hist = estimateHistoricalOptionSetupForSignal(sig, {
+    lotSize: inst.lotSize || 65, strikeStep,
+    targetDelta: uiPrefs.greeksCfg?.targetDelta || 0.55, ivPct: atmIv
+  });
+  if (!hist) return null;
+  const isLong = sig.direction === 'LONG';
+  const dS50 = isLong ? 50 : -50;
+  const projAt = (dS, holdMin = 15) => {
+    const px = hist.projectAt(Number(sig.entry) + dS, holdMin);
+    return { dOpt: Number((px - hist.optEntry).toFixed(2)), px };
+  };
   return {
-    chain, leg, inst, proj,
-    ltp, optEntry,
-    optSL: proj.sl, optT1: proj.t1, optT2: proj.t2, optT3: proj.t3,
-    optionRR: proj.optionRR, riskPerUnit: proj.riskPerUnit, estRiskPerLot: proj.estRiskPerLot,
-    delta, gamma, theta, iv, refSpot, legVol, legOiChg, oiConfirm,
-    sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
-    isLive: Boolean(chain.isLiveBrokerData),
+    chain: chain || null,
+    leg: { strike: hist.strike, optionType: hist.optionType, ltp: hist.optEntry },
+    inst,
+    ltp: hist.optEntry, optEntry: hist.optEntry,
+    optSL: hist.optSL, optT1: hist.optT1, optT2: hist.optT2, optT3: hist.optT3,
+    riskPerUnit: hist.riskPerUnit, estRiskPerLot: hist.estRiskPerLot,
+    delta: hist.delta, gamma: hist.gamma, theta: hist.theta, iv: hist.iv,
+    refSpot: Number(sig.entry), legVol: 0,
+    oiConfirm: { label: `AT-SIGNAL STRIKE (${hist.dte}d DTE)`, cls: 'b-neutral', detail: `Strike anchored to signal Spot ${sig.entry}` },
+    sourceTag: 'HIST GREEKS',
+    isLive: false,
     move50: projAt(dS50, 10),
-    moveT1: { px: proj.t1, dOpt: Number((proj.t1 - optEntry).toFixed(2)) },
-    moveT2: { px: proj.t2, dOpt: Number((proj.t2 - optEntry).toFixed(2)) },
-    moveT3: { px: proj.t3, dOpt: Number((proj.t3 - optEntry).toFixed(2)) },
-    moveSL: { px: proj.sl, dOpt: Number((proj.sl - optEntry).toFixed(2)) },
+    moveT1: { px: hist.optT1, dOpt: Number((hist.optT1 - hist.optEntry).toFixed(2)) },
+    moveT2: { px: hist.optT2, dOpt: Number((hist.optT2 - hist.optEntry).toFixed(2)) },
+    moveT3: { px: hist.optT3, dOpt: Number((hist.optT3 - hist.optEntry).toFixed(2)) },
+    moveSL: { px: hist.optSL, dOpt: Number((hist.optSL - hist.optEntry).toFixed(2)) },
     projAt
   };
 }
@@ -4198,6 +4233,7 @@ function renderSignals() {
 
     const strategyFilter = document.getElementById('sc-strat-filter')?.value || 'ALL';
     const periodFilter = document.getElementById('sc-period-filter')?.value || 'ALL';
+    const exitRule = document.getElementById('sc-exit-rule')?.value || 'BOOK_T1';
     const executionLens = document.getElementById('sc-exec-lens')?.value || 'SINGLE_OPT';
     const targetDelta = Number(document.getElementById('sc-target-delta')?.value) || 0.55;
     const ivInp = document.getElementById('sc-iv-input');
@@ -4212,6 +4248,7 @@ function renderSignals() {
       eodSquareOff: true,
       strategyFilter,
       periodFilter,
+      exitRule,
       executionLens,
       symbol: state.activeSymbol,
       lotSize: instObj?.lotSize || 65,
@@ -4253,7 +4290,7 @@ function renderSignals() {
 
     scKpis.innerHTML = [
       { lbl: 'True Option Net P&L', val: fmtINR(sm.totalOptionNetINR, true), cls: sm.totalOptionNetINR >= 0 ? 'bull' : 'bear', sub: `Gross ${fmtINR(sm.totalOptionGrossINR, true)} · ${lots}L (${pi.qty} qty)` },
-      { lbl: 'Spot Win vs Option Win', val: `${sm.accuracyPct}% → ${sm.optionNetWinPct}%`, cls: sm.optionNetWinPct >= 50 ? 'bull' : 'warn', sub: `${sm.optionWins}W / ${sm.optionLosses}L net after Greeks` },
+      { lbl: 'Spot Exit Win → Option Win', val: `${sm.spotExitWinPct}% → ${sm.optionNetWinPct}%`, cls: sm.optionNetWinPct >= 50 ? 'bull' : 'warn', sub: `${sm.optionWins}W / ${sm.optionLosses}L · T1 touched ${sm.accuracyPct}%` },
       { lbl: 'Option Profit Factor', val: String(sm.optionProfitFactor), cls: sm.optionProfitFactor >= 1.5 ? 'bull' : sm.optionProfitFactor < 1 ? 'bear' : 'warn', sub: `Avg Option ROI ${sm.avgOptionRoiPct >= 0 ? '+' : ''}${sm.avgOptionRoiPct}%` },
       { lbl: 'Theta Decay Impact', val: fmtINR(sm.totalThetaBurnINR, true), cls: sm.totalThetaBurnINR >= 0 ? 'bull' : 'bear', sub: executionLens === 'CREDIT_SPREAD' ? 'Positive Theta tailwind' : 'Time + IV decay burn' },
       { lbl: 'Theta Traps (Spot W / Opt L)', val: String(sm.thetaTrapCount), cls: sm.thetaTrapCount > 0 ? 'warn' : 'bull', sub: 'Spot won, Greeks/costs lost' },
@@ -4261,6 +4298,54 @@ function renderSignals() {
       { lbl: 'Spot Milestones (T1/T2/T3/SL)', val: `${sm.t1PlusHits}/${sm.t2PlusHits}/${sm.t3Hits}/${sm.slHits}`, sub: `Spot Net ${sm.netActualPts >= 0 ? '+' : ''}${sm.netActualPts} pts` },
       { lbl: 'Avg Spot MFE / MAE', val: `+${sm.avgMfePts} / -${sm.avgMaePts}`, cls: sm.avgMfePts > sm.avgMaePts ? 'bull' : 'bear', sub: `Dir Accuracy ${sm.dirWinPct}%` }
     ].map((k) => `<div class="kpi-card"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val num ${k.cls || ''}">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join('');
+
+
+    const wiPanel = document.getElementById('sc-whatif-exit-panel');
+    if (wiPanel) {
+      const wiRows = evaluateWhatIfExitComparison(allRawSigs, evalBars, {
+        eodSquareOff: true, periodFilter, executionLens, symbol: state.activeSymbol,
+        lotSize: instObj?.lotSize || 65, strikeStep: instObj?.strikeStep || 50,
+        lots, ivPct, targetDelta,
+        brokeragePerOrder: activeExec().riskCfg?.brokeragePerOrder ?? 20,
+        sttAndTaxesPct: activeExec().riskCfg?.sttAndTaxesPct ?? 0.0015
+      });
+      const fmtCell = (s) => `
+        <div class="num" style="font-weight:800;">
+          <span class="${s.optionNetWinPct >= 48 ? 'bull' : 'warn'}">${s.optionNetWinPct}%</span>
+          <span class="muted" style="font-weight:500;font-size:10px;">(Spot ${s.spotExitWinPct}%)</span>
+        </div>
+        <div class="num ${s.totalOptionNetINR >= 0 ? 'bull' : 'bear'}" style="font-size:11px;font-weight:800;">${fmtINR(s.totalOptionNetINR, true)}</div>
+        <div class="muted num" style="font-size:9.5px;">PF ${s.optionProfitFactor} · Θ ${fmtINR(s.totalThetaBurnINR, true)}</div>`;
+
+      wiPanel.innerHTML = `
+        <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+          <strong style="font-size:12px;">What-If Exit Comparison: Close All at T1/SL vs 50% T1 + Trail vs Full Trail</strong>
+          <span class="muted" style="font-size:10.5px;">Combined &amp; Strategy-Wise · After Real Greeks Theta + 0.15% STT (${lots}L)</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Sigs</th>
+                <th>Book 100% at T1 / SL</th>
+                <th>50% at T1 + Trail 50%</th>
+                <th>Full Trail (T1→BE, T2→T1)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${wiRows.map((w) => `
+                <tr style="${w.id === 'ALL' ? 'background:var(--bg-subtle);font-weight:700;' : ''}">
+                  <td><strong>${escapeHtml(w.label)}</strong></td>
+                  <td class="num">${w.count}</td>
+                  <td>${fmtCell(w.t1Book)}</td>
+                  <td>${fmtCell(w.partialT1)}</td>
+                  <td>${fmtCell(w.fullTrail)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
 
     if (scBreak) {
       const renderMiniTable = (title, items) => `
@@ -5614,7 +5699,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.6.1)',
+    'Complete Operations & User Manual (v3.6.2)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5624,7 +5709,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.2.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6055,7 +6140,7 @@ async function handleScorecardPeriodOrFilterChange(checkFetch = false) {
 
 document.getElementById('sig-filter-strat')?.addEventListener('change', renderSignals);
 document.getElementById('sc-period-filter')?.addEventListener('change', () => handleScorecardPeriodOrFilterChange(true));
-['sc-strat-filter', 'sc-exec-lens', 'sc-target-delta', 'sc-lots-input'].forEach((id) => {
+['sc-strat-filter', 'sc-exit-rule', 'sc-exec-lens', 'sc-target-delta', 'sc-lots-input'].forEach((id) => {
   document.getElementById(id)?.addEventListener('change', () => handleScorecardPeriodOrFilterChange(false));
 });
 document.getElementById('sc-iv-input')?.addEventListener('input', (e) => {
@@ -6528,6 +6613,133 @@ document.getElementById('btn-save-notif')?.addEventListener('click', () => {
   syncCloudAutomationConfig(true);
   showToast({ type: 'NEW_SIGNAL', title: 'Notifications & Sound Saved', body: `Pack: ${soundEngine.prefs.pack} · Volume: ${Math.round(vol * 100)}%` });
 });
+
+async function buildLevelsDataForSymbol(symbol) {
+  const inst = getInstrumentBySymbol(symbol);
+  if (!inst) return null;
+  let barsPack = state.barsBySymbol.get(symbol);
+  let snap = state.analysisBySymbol.get(symbol);
+  if (!snap?.cleanLevels?.levels?.length || !barsPack?.bars1d?.length) {
+    try { await fetchInstrumentData(symbol, true, false); } catch (_) {}
+    barsPack = state.barsBySymbol.get(symbol);
+    snap = state.analysisBySymbol.get(symbol);
+  }
+  const cl = snap?.cleanLevels || (symbol === state.activeSymbol ? state.cleanLevels : null);
+  const pb = snap?.playbook || (symbol === state.activeSymbol ? state.playbook : null);
+  if (!cl?.levels?.length) return null;
+  const q = state.marketQuotes.get(symbol);
+  const spot = q?.ltp ?? barsPack?.ltp ?? cl.raw?.prevClose;
+  return {
+    symbol: inst.symbol, name: inst.name, exchange: inst.exchange,
+    levels: cl.levels, playbook: pb, spot,
+    prevClose: q?.prevClose ?? cl.raw?.prevClose ?? null,
+    changePct: q?.changePct ?? null,
+    dailyATR: snap?.dailyATR ?? state.dailyATR ?? null,
+    ohlcDate: snap?.ohlcDate ?? state.ohlcDate ?? '',
+    precision: inst.precision ?? 2, mode: state.workspaceMode
+  };
+}
+
+document.getElementById('btn-cl-download-png')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-cl-download-png');
+  if (btn) { btn.disabled = true; btn.textContent = 'Rendering…'; }
+  try {
+    const sym = isDemoActive() ? demoEngine.symbol : state.activeSymbol;
+    const params = isDemoActive()
+      ? {
+          symbol: demoEngine.symbol,
+          name: getInstrumentBySymbol(demoEngine.symbol)?.name || demoEngine.symbol,
+          exchange: getInstrumentBySymbol(demoEngine.symbol)?.exchange || 'NSE',
+          levels: demoEngine.cleanLevels?.levels || [],
+          playbook: demoEngine.playbook,
+          spot: demoEngine.getCurrentLTP(),
+          prevClose: demoEngine.cleanLevels?.raw?.prevClose ?? null,
+          dailyATR: demoEngine.dailyATR,
+          ohlcDate: demoEngine.ohlcDate || 'Demo',
+          precision: getInstrumentBySymbol(demoEngine.symbol)?.precision ?? 2,
+          mode: 'DEMO'
+        }
+      : await buildLevelsDataForSymbol(sym);
+    if (!params?.levels?.length) { alert(`Fetch data for ${sym} first to generate Levels PNG.`); return; }
+    const blob = await renderLevelsPosterPNGBlob(params);
+    const stamp = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sym.toLowerCase()}-levels-playbook-${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1200);
+    showToast({ type: 'ENTRY', title: 'Levels PNG Saved', body: `Downloaded ${sym} Levels & 5m Intraday Playbook PNG.` });
+  } catch (err) {
+    alert(`PNG Generation Failed: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↓ PNG'; }
+  }
+});
+
+async function sendTradeListLevelsPNGsToTelegram(triggerBtn = null) {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const syms = uiPrefs.tradingInstruments.length ? [...uiPrefs.tradingInstruments] : [state.activeSymbol];
+  const origTxt = triggerBtn?.textContent || '';
+  if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = `Sending 0/${syms.length}…`; }
+  let sentCount = 0;
+  const errs = [];
+  try {
+    for (let idx = 0; idx < syms.length; idx++) {
+      const sym = syms[idx];
+      if (triggerBtn) triggerBtn.textContent = `Sending ${idx + 1}/${syms.length} (${sym})…`;
+      const params = await buildLevelsDataForSymbol(sym);
+      if (!params?.levels?.length) { errs.push(`${sym}: No levels loaded`); continue; }
+      const blob = await renderLevelsPosterPNGBlob(params);
+      const caption = buildLevelsTelegramCaption(params);
+      const stamp = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+      await notifMgr.sendTelegramPhoto(blob, { caption, filename: `${sym.toLowerCase()}-levels-${stamp}.png` });
+      sentCount++;
+      if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 1100));
+    }
+    if (sentCount > 0) {
+      soundEngine.playTune('ENTRY', true);
+      showToast({ type: 'ENTRY', title: 'Telegram PNGs Sent', body: `Sent ${sentCount}/${syms.length} Trade-List Levels & 5m Playbook PNG(s) to Telegram.` });
+    }
+    if (errs.length) alert(`Completed ${sentCount}/${syms.length}. Notes:\n${errs.join('\n')}`);
+  } catch (err) {
+    alert(`Telegram Photo Send Failed: ${err.message}`);
+  } finally {
+    if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origTxt; }
+  }
+}
+
+document.getElementById('btn-cl-send-tg')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
+document.getElementById('btn-send-tradelist-pngs-set')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
+
+document.getElementById('btn-test-signal-tg')?.addEventListener('click', async () => {
+  const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
+  const latest = stRes?.signals?.[stRes.signals.length - 1] || {
+    id: `TEST_${Date.now()}`, strategyId: 'ORB_930_935', strategyTag: 'ORB',
+    instrument: state.activeSymbol || 'NIFTY', direction: 'LONG', optionBias: 'CE',
+    tier: 'STRONG', setup: 'ORB_BREAKOUT', timestamp: Date.now() - 300000,
+    signalCloseTime: Date.now(), entryTime: Date.now() + 1000,
+    entry: state.ltp || 25340, sl: (state.ltp || 25340) - 45,
+    t1: (state.ltp || 25340) + 45, t2: (state.ltp || 25340) + 90, t3: (state.ltp || 25340) + 135,
+    riskReward: '1:1 / 1:2 / 1:3', refStrike: Math.round((state.ltp || 25340) / 50) * 50,
+    quality: { label: '6/6', volRatio: 1.6, volState: 'SURGE' }
+  };
+  const gk = buildSignalRealOptionGreeksPreview(latest);
+  const sc = evaluateSignalScenario(latest);
+  const msg = buildSignalNotificationMessages({ signal: latest, gk, scenario: sc, mode: state.workspaceMode });
+  await notifMgr.notify({
+    eventId: `TEST_SIG_${Date.now()}`,
+    type: 'STRONG_SIGNAL',
+    title: msg.title,
+    body: msg.body,
+    telegramHtml: msg.telegramHtml,
+    force: true
+  });
+  showToast({ type: 'STRONG_SIGNAL', title: 'Test Signal Card Sent', body: 'Check your Telegram for the formatted Signal Notification card.' });
+});
+
 document.getElementById('btn-test-notif')?.addEventListener('click', async () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
   await notifMgr.notify({
