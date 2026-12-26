@@ -1,4 +1,4 @@
-// js/levels-poster.js — Institutional Aesthetic Derivative Levels & 5m Intraday Playbook PNG Generator (v3.6.2)
+// js/levels-poster.js — Institutional Aesthetic Derivative Levels & 5m Intraday Playbook PNG Generator (v3.7.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (no Camarilla/PDH/CPR formula jargon)
 // + 5-Minute Intraday Playbook cards (Entry, SL, T1/T2/T3, R:R) + Redesigned Telegram Signal HTML cards.
 
@@ -512,4 +512,560 @@ export function buildSignalNotificationMessages({ signal, gk = null, scenario = 
     body: shortBody,
     telegramHtml: htmlLines.join('\n')
   };
+}
+
+/**
+ * Analyze how each Clean Level (L6..L1) performed during a completed 5m trading session:
+ * detects Support Bounces, Resistance Rejections, Clean Breakouts, and Breakdowns + max move in pts.
+ */
+export function analyzeSessionLevelReactions(sessionBars = [], levels = [], dailyATR = 150) {
+  const atr = Number.isFinite(Number(dailyATR)) && Number(dailyATR) > 10 ? Number(dailyATR) : 150;
+  const minFollowMove = Math.max(12, atr * 0.18);
+  const events = [];
+  const levelStats = (levels || []).map((lv) => ({
+    id: lv.id,
+    price: Number(lv.price),
+    low: Number(lv.low ?? (lv.price - 10)),
+    high: Number(lv.high ?? (lv.price + 10)),
+    touches: 0,
+    bounces: 0,
+    rejections: 0,
+    breakouts: 0,
+    breakdowns: 0,
+    bestMovePts: 0,
+    summaryTag: 'UNTESTED'
+  }));
+
+  if (!Array.isArray(sessionBars) || sessionBars.length < 3 || !levelStats.length) {
+    return { events: [], levelStats, testedCount: 0, bounceCount: 0, rejectCount: 0, breakCount: 0 };
+  }
+
+  for (const st of levelStats) {
+    const tol = Math.max(8, (st.high - st.low) * 0.9, st.price * 0.00055);
+    let lastEvtBar = -6;
+
+    for (let i = 1; i < sessionBars.length - 1; i++) {
+      const b = sessionBars[i];
+      const prev = sessionBars[i - 1];
+      const touched = b.low <= (st.high + tol) && b.high >= (st.low - tol);
+      if (!touched) continue;
+      st.touches++;
+      if ((i - lastEvtBar) < 5) continue;
+
+      // Measure subsequent 6-bar directional follow-through after bar i
+      const lookEnd = Math.min(sessionBars.length - 1, i + 6);
+      let maxUp = 0, maxDn = 0;
+      for (let k = i + 1; k <= lookEnd; k++) {
+        maxUp = Math.max(maxUp, sessionBars[k].high - b.close);
+        maxDn = Math.max(maxDn, b.close - sessionBars[k].low);
+      }
+
+      const prevAbove = prev.close >= st.low;
+      const prevBelow = prev.close <= st.high;
+
+      // 1. Resistance Breakout (crossed from below to cleanly above zone)
+      if (prev.close < st.price && b.close > (st.high + tol * 0.25) && b.close > b.open && maxUp >= minFollowMove * 0.7) {
+        st.breakouts++;
+        const pts = Math.round(maxUp);
+        if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, time: b.time, price: b.close, levelId: st.id, levelPrice: st.price, kind: 'BREAKOUT', label: `${st.id} BRK +${pts}`, pts, isBull: true });
+        lastEvtBar = i;
+        continue;
+      }
+
+      // 2. Support Breakdown (crossed from above to cleanly below zone)
+      if (prev.close > st.price && b.close < (st.low - tol * 0.25) && b.close < b.open && maxDn >= minFollowMove * 0.7) {
+        st.breakdowns++;
+        const pts = Math.round(maxDn);
+        if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, time: b.time, price: b.close, levelId: st.id, levelPrice: st.price, kind: 'BREAKDOWN', label: `${st.id} BDN -${pts}`, pts, isBull: false });
+        lastEvtBar = i;
+        continue;
+      }
+
+      // 3. Support Bounce (dipped into zone from above & closed above with upward move)
+      if (prevAbove && b.low <= (st.high + tol) && b.close >= st.low && maxUp >= minFollowMove) {
+        st.bounces++;
+        const pts = Math.round(maxUp);
+        if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, time: b.time, price: b.low, levelId: st.id, levelPrice: st.price, kind: 'BOUNCE', label: `${st.id} BOUNCE +${pts}`, pts, isBull: true });
+        lastEvtBar = i;
+        continue;
+      }
+
+      // 4. Resistance Rejection (poked into zone from below & closed below with downward move)
+      if (prevBelow && b.high >= (st.low - tol) && b.close <= st.high && maxDn >= minFollowMove) {
+        st.rejections++;
+        const pts = Math.round(maxDn);
+        if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, time: b.time, price: b.high, levelId: st.id, levelPrice: st.price, kind: 'REJECT', label: `${st.id} REJECT -${pts}`, pts, isBull: false });
+        lastEvtBar = i;
+      }
+    }
+
+    const parts = [];
+    if (st.bounces) parts.push(`Bounce ${st.bounces}×`);
+    if (st.rejections) parts.push(`Reject ${st.rejections}×`);
+    if (st.breakouts) parts.push(`Breakout ${st.breakouts}×`);
+    if (st.breakdowns) parts.push(`Breakdown ${st.breakdowns}×`);
+    if (parts.length) st.summaryTag = `${parts.join(' · ')} (${st.bestMovePts}pt)`;
+    else if (st.touches > 0) st.summaryTag = `Touched (${st.touches}×)`;
+  }
+
+  // Keep highest-impact distinct events (up to 7 non-overlapping markers on chart)
+  const sortedEvents = events.sort((a, b) => b.pts - a.pts);
+  const pickedEvents = [];
+  for (const ev of sortedEvents) {
+    if (pickedEvents.length >= 7) break;
+    if (!pickedEvents.some((p) => Math.abs(p.barIdx - ev.barIdx) < 4)) pickedEvents.push(ev);
+  }
+  pickedEvents.sort((a, b) => a.barIdx - b.barIdx);
+
+  return {
+    events: pickedEvents,
+    allEvents: events,
+    levelStats,
+    testedCount: levelStats.filter((x) => x.touches > 0).length,
+    bounceCount: levelStats.reduce((s, x) => s + x.bounces, 0),
+    rejectCount: levelStats.reduce((s, x) => s + x.rejections, 0),
+    breakCount: levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0)
+  };
+}
+
+/**
+ * Render an Ultra-HD 1280×840 Institutional Candlestick Chart PNG with Drawn Clean Levels:
+ * - phase === 'PRE'  -> Pre-Market Chart: Previous session 5m candles + forward projection space + 6 locked Clean Levels (L6..L1 zones)
+ * - phase === 'POST' -> Post-Market Review Chart: Today's completed 5m session candles + 6 Clean Levels + Bounce / Reject / Breakout markers & session review strip!
+ */
+export function renderChartWithLevelsCanvas({
+  phase = 'PRE',
+  symbol = 'NIFTY',
+  name = 'NIFTY 50',
+  exchange = 'NSE',
+  bars5m = [],
+  levels = [],
+  spot = null,
+  prevClose = null,
+  dailyATR = null,
+  sessionDate = '',
+  precision = 2,
+  mode = 'PAPER'
+}) {
+  const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
+  const W = 1280;
+  const H = 840;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // Slice relevant 5m bars: latest full trading day (or last 78 bars)
+  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const cleanBars = (bars5m || []).filter((b) => Number.isFinite(b?.open) && Number.isFinite(b?.close));
+  const uniqueDays = Array.from(new Set(cleanBars.map((b) => getDayIST(b.time)))).sort();
+  const targetDay = uniqueDays.length ? uniqueDays[uniqueDays.length - 1] : '';
+  let plotBars = targetDay ? cleanBars.filter((b) => getDayIST(b.time) === targetDay) : cleanBars.slice(-78);
+  if (plotBars.length < 8) plotBars = cleanBars.slice(-78);
+
+  const lastBar = plotBars[plotBars.length - 1] || null;
+  const firstBar = plotBars[0] || null;
+  const refSpot = Number.isFinite(Number(spot)) ? Number(spot) : (lastBar?.close ?? Number(prevClose) ?? 0);
+  const refPrev = Number.isFinite(Number(prevClose)) ? Number(prevClose) : (firstBar?.open ?? refSpot);
+  const dayOpen = firstBar?.open ?? refSpot;
+  const dayHigh = plotBars.length ? Math.max(...plotBars.map((b) => b.high)) : refSpot;
+  const dayLow = plotBars.length ? Math.min(...plotBars.map((b) => b.low)) : refSpot;
+  const dayClose = lastBar?.close ?? refSpot;
+  const dayChg = dayClose - refPrev;
+  const dayChgPct = refPrev > 0 ? (dayChg / refPrev) * 100 : 0;
+  const dec = precision === 0 ? 0 : (refSpot >= 1000 ? 1 : 2);
+
+  const sortedLvls = [...(levels || [])].sort((a, b) => b.price - a.price).slice(0, 6);
+  const analysis = isPost ? analyzeSessionLevelReactions(plotBars, sortedLvls, dailyATR) : null;
+
+  // 1. Deep Obsidian-Navy Background
+  const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+  bgGrad.addColorStop(0, '#070D19');
+  bgGrad.addColorStop(1, '#0B1325');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  drawRoundedRect(ctx, 14, 14, W - 28, H - 28, 20);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // 2. Top Institutional Header Bar
+  const hdrX = 28, hdrY = 26, hdrW = W - 56, hdrH = 88;
+  drawRoundedRect(ctx, hdrX, hdrY, hdrW, hdrH, 16);
+  ctx.fillStyle = '#0F1B31';
+  ctx.fill();
+  ctx.strokeStyle = isPost ? 'rgba(16, 185, 129, 0.42)' : 'rgba(56, 189, 248, 0.42)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // Phase Pill
+  const phaseLabel = isPost ? 'POST-MARKET  ·  HOW LEVELS WORKED' : 'PRE-MARKET  ·  DRAWN LEVELS CHART';
+  drawRoundedRect(ctx, hdrX + 18, hdrY + 14, isPost ? 316 : 310, 26, 13);
+  ctx.fillStyle = isPost ? 'rgba(16, 185, 129, 0.18)' : 'rgba(56, 189, 248, 0.18)';
+  ctx.fill();
+  ctx.strokeStyle = isPost ? 'rgba(16, 185, 129, 0.55)' : 'rgba(56, 189, 248, 0.55)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = isPost ? '#34D399' : '#38BDF8';
+  ctx.font = '800 12px Inter, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(phaseLabel, hdrX + 32, hdrY + 31);
+
+  // Title
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '900 28px Inter, sans-serif';
+  ctx.fillText(`${name || symbol} · ${exchange} (5m)`, hdrX + 18, hdrY + 72);
+
+  // Right-side session stats
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '600 13px "JetBrains Mono", Consolas, monospace';
+  const dispDate = sessionDate || targetDay || fmtISTDateShort();
+  ctx.fillText(`Session: ${dispDate}  ·  ${fmtISTTimeShort()} IST  ·  ${mode}`, hdrX + hdrW - 18, hdrY + 30);
+
+  const chgColor = dayChg >= 0 ? '#34D399' : '#FB7185';
+  ctx.font = '800 16px "JetBrains Mono", Consolas, monospace';
+  ctx.fillStyle = '#E2E8F0';
+  const statLine = isPost
+    ? `O ${fmtPx(dayOpen, dec)}  H ${fmtPx(dayHigh, dec)}  L ${fmtPx(dayLow, dec)}  C ${fmtPx(dayClose, dec)}  (${dayChg >= 0 ? '+' : ''}${dayChgPct.toFixed(2)}%)`
+    : `Spot Ref ${fmtPx(refSpot, dec)}  ·  Prev Close ${fmtPx(refPrev, dec)}  ·  Daily ATR ${dailyATR ? Math.round(dailyATR) + ' pts' : '--'}`;
+  ctx.fillStyle = isPost ? chgColor : '#38BDF8';
+  ctx.fillText(statLine, hdrX + hdrW - 18, hdrY + 68);
+
+  // 3. Chart Plot Frame
+  const plotX = 42, plotY = 130, plotW = W - 188, plotH = H - 266;
+  drawRoundedRect(ctx, plotX, plotY, plotW, plotH, 14);
+  ctx.fillStyle = '#09101E';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Compute Y Price Range including BOTH candles AND all 6 Clean Levels!
+  const allPrices = [];
+  plotBars.forEach((b) => { allPrices.push(b.high, b.low); });
+  sortedLvls.forEach((lv) => { allPrices.push(lv.high ?? lv.price, lv.low ?? lv.price); });
+  if (Number.isFinite(refSpot) && refSpot > 0) allPrices.push(refSpot);
+
+  let minP = Math.min(...allPrices);
+  let maxP = Math.max(...allPrices);
+  if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) { minP = refSpot - 100; maxP = refSpot + 100; }
+  const padP = (maxP - minP) * 0.08;
+  minP -= padP;
+  maxP += padP;
+  const yOf = (p) => plotY + ((maxP - p) / (maxP - minP)) * plotH;
+
+  // Clip inside plot area for grid, zones & candles
+  ctx.save();
+  drawRoundedRect(ctx, plotX, plotY, plotW, plotH, 14);
+  ctx.clip();
+
+  // Horizontal & Vertical subtle grid lines
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  ctx.lineWidth = 1;
+  for (let g = 1; g <= 5; g++) {
+    const gy = Math.round(plotY + (plotH * g) / 6) + 0.5;
+    ctx.beginPath(); ctx.moveTo(plotX, gy); ctx.lineTo(plotX + plotW, gy); ctx.stroke();
+  }
+
+  // Reserve forward right zone on Pre-Market chart (`TODAY'S SESSION`)
+  const candleAreaW = isPost ? (plotW - 24) : Math.round(plotW * 0.77);
+  if (!isPost) {
+    const splitX = plotX + candleAreaW + 10;
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
+    ctx.fillRect(splitX, plotY, plotW - (splitX - plotX), plotH);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath(); ctx.moveTo(splitX, plotY); ctx.lineTo(splitX, plotY + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.75)';
+    ctx.font = '800 11px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('TODAY SESSION LEVELS', splitX + (plotX + plotW - splitX) / 2, plotY + 22);
+  }
+
+  // Draw 6 Clean Level Bands & Horizontal Lines
+  const refDivider = isPost ? dayOpen : refSpot;
+  sortedLvls.forEach((lv, idx) => {
+    const isRes = lv.price >= refDivider;
+    const yMid = Math.round(yOf(lv.price)) + 0.5;
+    const yTop = yOf(lv.high ?? (lv.price + 8));
+    const yBot = yOf(lv.low ?? (lv.price - 8));
+    const bandH = Math.max(6, yBot - yTop);
+
+    // Translucent zone band
+    ctx.fillStyle = isRes ? 'rgba(244, 63, 94, 0.11)' : 'rgba(16, 185, 129, 0.11)';
+    ctx.fillRect(plotX, yTop, plotW, bandH);
+
+    // Crisp horizontal level line
+    ctx.strokeStyle = isRes ? 'rgba(251, 113, 133, 0.82)' : 'rgba(52, 211, 153, 0.82)';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash(idx === 0 || idx === 5 ? [] : [8, 4]);
+    ctx.beginPath(); ctx.moveTo(plotX, yMid); ctx.lineTo(plotX + plotW, yMid); ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Left subtle zone badge inside chart
+    ctx.fillStyle = isRes ? '#FDA4AF' : '#6EE7B7';
+    ctx.font = '800 11px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = 'left';
+    const statRow = analysis?.levelStats?.find((s) => s.id === lv.id);
+    const leftTxt = isPost && statRow && statRow.touches > 0
+      ? `${lv.id} · ${statRow.summaryTag}`
+      : `${lv.id} ${isRes ? 'RES' : 'SUP'} (${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)})`;
+    ctx.fillText(leftTxt, plotX + 10, yMid - 5);
+  });
+
+  // Draw Reference Line (Prev Close / Spot Ref)
+  if (Number.isFinite(refPrev) && refPrev >= minP && refPrev <= maxP) {
+    const ry = Math.round(yOf(refPrev)) + 0.5;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(plotX, ry); ctx.lineTo(plotX + plotW, ry); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Draw 5-Minute Candlesticks
+  const nBars = Math.max(1, plotBars.length);
+  const stepX = (candleAreaW - 16) / Math.max(nBars, 12);
+  const bodyW = Math.max(3, Math.min(11, Math.floor(stepX * 0.66)));
+  const xOf = (idx) => plotX + 14 + idx * stepX + stepX * 0.5;
+
+  for (let i = 0; i < plotBars.length; i++) {
+    const b = plotBars[i];
+    const cx = Math.round(xOf(i)) + 0.5;
+    const isUp = b.close >= b.open;
+    const col = isUp ? '#10B981' : '#F43F5E';
+    const yH = yOf(b.high), yL = yOf(b.low);
+    const yO = yOf(b.open), yC = yOf(b.close);
+    const topY = Math.min(yO, yC);
+    const hBody = Math.max(1.5, Math.abs(yC - yO));
+
+    // Wick
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(cx, yH); ctx.lineTo(cx, yL); ctx.stroke();
+
+    // Body
+    ctx.fillStyle = col;
+    ctx.fillRect(Math.round(cx - bodyW / 2), Math.round(topY), bodyW, Math.max(2, Math.round(hBody)));
+  }
+
+  // Post-Market Reaction Callout Markers directly on Candles!
+  if (isPost && analysis?.events?.length) {
+    analysis.events.forEach((ev) => {
+      const cx = xOf(ev.barIdx);
+      const cy = yOf(ev.price);
+      const col = ev.kind === 'BREAKOUT' ? '#38BDF8' : ev.kind === 'BREAKDOWN' ? '#F59E0B' : ev.isBull ? '#34D399' : '#FB7185';
+
+      // Glowing outer ring + center dot
+      ctx.beginPath();
+      ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+      ctx.fillStyle = ev.isBull ? 'rgba(16, 185, 129, 0.25)' : 'rgba(244, 63, 94, 0.25)';
+      ctx.fill();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Callout Pill above or below candle
+      ctx.font = '800 10.5px "JetBrains Mono", Consolas, monospace';
+      const lblW = ctx.measureText(ev.label).width + 14;
+      const boxX = Math.max(plotX + 6, Math.min(plotX + plotW - lblW - 6, cx - lblW / 2));
+      const boxY = ev.isBull ? Math.min(plotY + plotH - 26, cy + 14) : Math.max(plotY + 6, cy - 34);
+      drawRoundedRect(ctx, boxX, boxY, lblW, 20, 6);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+      ctx.fill();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.textAlign = 'center';
+      ctx.fillText(ev.label, boxX + lblW / 2, boxY + 13.5);
+    });
+  }
+
+  ctx.restore(); // End chart clip
+
+  // 4. Right Price Axis + Colored Level Price Tags (`L6 25482`)
+  const axisX = plotX + plotW + 8;
+  const tagW = W - axisX - 24;
+  // Base grid axis ticks
+  ctx.fillStyle = '#64748B';
+  ctx.font = '600 11px "JetBrains Mono", Consolas, monospace';
+  ctx.textAlign = 'left';
+  for (let g = 0; g <= 6; g++) {
+    const pVal = maxP - ((maxP - minP) * g) / 6;
+    const ty = plotY + (plotH * g) / 6;
+    ctx.fillText(fmtPx(pVal, dec), axisX + 6, ty + 4);
+  }
+
+  // Colored L6..L1 Price Pills on Right Axis (collision-guarded)
+  const placedYs = [];
+  sortedLvls.forEach((lv) => {
+    const isRes = lv.price >= refDivider;
+    let ty = yOf(lv.price);
+    for (const py of placedYs) {
+      if (Math.abs(ty - py) < 25) ty = py + 25;
+    }
+    ty = Math.max(plotY + 12, Math.min(plotY + plotH - 12, ty));
+    placedYs.push(ty);
+
+    drawRoundedRect(ctx, axisX, ty - 12, tagW, 24, 6);
+    ctx.fillStyle = isRes ? '#9F1239' : '#065F46';
+    ctx.fill();
+    ctx.strokeStyle = isRes ? '#FB7185' : '#34D399';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#F8FAFC';
+    ctx.font = '800 11.5px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${lv.id} ${fmtPx(lv.price, dec)}`, axisX + tagW / 2, ty + 4);
+  });
+
+  // Live/Close Spot Pill on Right Axis
+  const spotY = Math.max(plotY + 14, Math.min(plotY + plotH - 14, yOf(dayClose)));
+  drawRoundedRect(ctx, axisX, spotY - 12, tagW, 24, 6);
+  ctx.fillStyle = '#0284C7';
+  ctx.fill();
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '900 11.5px "JetBrains Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(fmtPx(dayClose, dec), axisX + tagW / 2, spotY + 4);
+
+  // X-Axis Time Labels (IST)
+  const timeTicks = Math.min(7, plotBars.length);
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '600 11px "JetBrains Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  for (let t = 0; t < timeTicks; t++) {
+    const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, timeTicks - 1)));
+    const cx = xOf(bi);
+    ctx.fillText(fmtISTTimeShort(plotBars[bi].time, false), cx, plotY + plotH + 18);
+  }
+
+  // 5. Bottom Summary Strip (Pre-Market Levels Legend OR Post-Market Session Review Scorecard!)
+  const ftrY = plotY + plotH + 30;
+  const ftrH = H - ftrY - 26;
+  drawRoundedRect(ctx, hdrX, ftrY, hdrW, ftrH, 14);
+  ctx.fillStyle = '#0F1B31';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  if (isPost && analysis) {
+    ctx.fillStyle = '#34D399';
+    ctx.font = '800 13px Inter, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      `SESSION LEVELS SCORECARD  ·  ${analysis.testedCount}/6 Levels Tested  ·  Bounces: ${analysis.bounceCount}  ·  Rejections: ${analysis.rejectCount}  ·  Breakouts/Downs: ${analysis.breakCount}`,
+      hdrX + 18,
+      ftrY + 26
+    );
+    const activeStats = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 4);
+    const chipRowY = ftrY + 40;
+    if (activeStats.length) {
+      const cw = (hdrW - 36 - (activeStats.length - 1) * 10) / activeStats.length;
+      activeStats.forEach((st, k) => {
+        const cx = hdrX + 18 + k * (cw + 10);
+        drawRoundedRect(ctx, cx, chipRowY, cw, 34, 8);
+        const goodHold = st.bounces > 0 || st.rejections > 0;
+        ctx.fillStyle = goodHold ? 'rgba(16, 185, 129, 0.14)' : 'rgba(56, 189, 248, 0.14)';
+        ctx.fill();
+        ctx.strokeStyle = goodHold ? 'rgba(16, 185, 129, 0.45)' : 'rgba(56, 189, 248, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = '#F8FAFC';
+        ctx.font = '700 12px "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${st.id} (${fmtPx(st.price, dec)}): ${st.summaryTag}`, cx + cw / 2, chipRowY + 21);
+      });
+    } else {
+      ctx.fillStyle = '#94A3B8';
+      ctx.font = '600 13px Inter, sans-serif';
+      ctx.fillText('Session remained inside mid-range without major outer zone test.', hdrX + 18, chipRowY + 21);
+    }
+  } else {
+    ctx.fillStyle = '#38BDF8';
+    ctx.font = '800 13px Inter, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('LOCKED PRE-MARKET RESISTANCE & SUPPORT LEVELS (RED = RESISTANCE · GREEN = SUPPORT)', hdrX + 18, ftrY + 26);
+    const cw = (hdrW - 36 - 50) / Math.max(1, sortedLvls.length);
+    sortedLvls.forEach((lv, k) => {
+      const isRes = lv.price >= refDivider;
+      const cx = hdrX + 18 + k * (cw + 10);
+      drawRoundedRect(ctx, cx, ftrY + 40, cw, 34, 8);
+      ctx.fillStyle = isRes ? 'rgba(244, 63, 94, 0.14)' : 'rgba(16, 185, 129, 0.14)';
+      ctx.fill();
+      ctx.strokeStyle = isRes ? 'rgba(244, 63, 94, 0.45)' : 'rgba(16, 185, 129, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = isRes ? '#FDA4AF' : '#6EE7B7';
+      ctx.font = '800 12.5px "JetBrains Mono", Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${lv.id}  ${fmtPx(lv.price, dec)}`, cx + cw / 2, ftrY + 61);
+    });
+  }
+
+  return { canvas, analysis };
+}
+
+export function renderChartWithLevelsPNGBlob(params) {
+  return new Promise((resolve, reject) => {
+    try {
+      const { canvas, analysis } = renderChartWithLevelsCanvas(params);
+      canvas.toBlob((blob) => {
+        if (blob) resolve({ blob, analysis });
+        else reject(new Error('Chart PNG export failed.'));
+      }, 'image/png', 1.0);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+export function buildChartTelegramCaption({ phase = 'PRE', symbol, name, spot, prevClose, levels = [], playbook = null, analysis = null, sessionDate = '' }) {
+  const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
+  const sorted = [...(levels || [])].sort((a, b) => b.price - a.price).slice(0, 6);
+  const dt = sessionDate || fmtISTDateShort();
+
+  if (isPost) {
+    const lines = [
+      `🏁 <b>${escHtml(name || symbol)} · POST-MARKET LEVELS REVIEW CHART</b>`,
+      `📅 <code>${escHtml(dt)}</code> · Close <code>${fmtPx(spot, 2)}</code> · Tested <code>${analysis?.testedCount ?? 0}/6</code>`,
+      `📊 Bounces: <code>${analysis?.bounceCount ?? 0}</code> · Rejections: <code>${analysis?.rejectCount ?? 0}</code> · Breakouts/Downs: <code>${analysis?.breakCount ?? 0}</code>`,
+      ''
+    ];
+    const tested = (analysis?.levelStats || []).filter((x) => x.touches > 0);
+    if (tested.length) {
+      lines.push(`<b>HOW LEVELS WORKED TODAY</b>`);
+      tested.forEach((x) => {
+        lines.push(`• <b>${x.id}</b> (<code>${x.price}</code>): ${escHtml(x.summaryTag)}`);
+      });
+    } else {
+      lines.push(`<i>Price stayed range-bound between inner levels today.</i>`);
+    }
+    return lines.join('\n').slice(0, 1000);
+  }
+
+  const lines = [
+    `🌅 <b>${escHtml(name || symbol)} · PRE-MARKET CHART &amp; DRAWN LEVELS</b>`,
+    `📅 <code>${escHtml(dt)}</code> · Spot Ref <code>${fmtPx(spot, 2)}</code>`,
+    '',
+    ...sorted.map((x) => `${x.price >= (spot || prevClose || 0) ? '🔴' : '🟢'} <b>${x.id}</b> <code>${x.price}</code> <i>(${x.low}–${x.high})</i>`)
+  ];
+  const setups = (playbook?.setups || []).slice(0, 2);
+  if (setups.length) {
+    lines.push('', `<b>5m PLAYBOOK TRIGGERS</b>`);
+    setups.forEach((s) => {
+      lines.push(`${s.direction === 'LONG' ? '🟢' : '🔴'} ${escHtml(s.title)} · E <code>${s.entry}</code> · SL <code>${s.sl}</code> · T1 <code>${s.t1}</code>`);
+    });
+  }
+  return lines.join('\n').slice(0, 1000);
 }

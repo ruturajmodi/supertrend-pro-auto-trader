@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.6.3)
+// js/app.js — Institutional Workstation Controller (v3.7.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -7,7 +7,7 @@ import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
 import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateSignalsPredictionVsActual, evaluateWhatIfExitComparison, estimateHistoricalOptionSetupForSignal, computeChartIndicators } from './strategy-supertrend.js';
-import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, buildSignalNotificationMessages } from './levels-poster.js';
+import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, renderChartWithLevelsPNGBlob, buildChartTelegramCaption, buildSignalNotificationMessages } from './levels-poster.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_SPREAD_CONFIG,
@@ -1832,6 +1832,7 @@ async function syncCloudAutomationConfig(silent = true) {
       notif: {
         telegramEnabled: Boolean(notifMgr.prefs.telegramEnabled),
         telegramChatId: notifMgr.prefs.telegramChatId || '',
+        autoChartBriefings: notifMgr.prefs.autoChartBriefings !== false,
         emailEnabled: Boolean(notifMgr.prefs.emailEnabled),
         emailTo: notifMgr.prefs.emailTo || '',
         ntfyTopic: notifMgr.prefs.ntfyTopic || ''
@@ -5574,6 +5575,7 @@ function syncSettingsInputs() {
   const volLbl = document.getElementById('notif-vol-lbl');
   if (volLbl) volLbl.textContent = `${volPct}%`;
   setChk('notif-tg', notifMgr.prefs.telegramEnabled);
+  setChk('notif-auto-chart-briefings', notifMgr.prefs.autoChartBriefings !== false);
   setVal('notif-tg-chat', notifMgr.prefs.telegramChatId || '');
   setVal('notif-ntfy-topic', notifMgr.prefs.ntfyTopic || '');
   renderCloudStatusText();
@@ -5699,7 +5701,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.6.3)',
+    'Complete Operations & User Manual (v3.7.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5709,7 +5711,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.3.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.7.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6603,6 +6605,7 @@ document.getElementById('btn-save-notif')?.addEventListener('click', () => {
     inAppEnabled: document.getElementById('notif-inapp').checked,
     soundEnabled: soundOn,
     telegramEnabled: document.getElementById('notif-tg').checked,
+    autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
     telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
     ntfyTopic: document.getElementById('notif-ntfy-topic')?.value.trim() || '',
     emailEnabled: document.getElementById('notif-email').checked,
@@ -6713,6 +6716,173 @@ async function sendTradeListLevelsPNGsToTelegram(triggerBtn = null) {
   }
 }
 
+
+async function buildChartDataForSymbol(symbol, phase = 'PRE') {
+  const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
+  const inst = getInstrumentBySymbol(symbol);
+  if (!inst) return null;
+
+  let barsPack = state.barsBySymbol.get(symbol);
+  let snap = state.scannerRows.get(symbol);
+  if (!barsPack?.bars5m?.length || !barsPack?.bars1d?.length || !snap?.cleanLevels?.levels?.length) {
+    try { await fetchInstrumentData(symbol, true, false); } catch (_) {}
+    barsPack = state.barsBySymbol.get(symbol);
+    snap = state.scannerRows.get(symbol);
+  }
+  const bars5m = barsPack?.bars5m || [];
+  const dailyBars = barsPack?.bars1d || [];
+  if (!bars5m.length) return null;
+
+  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const unique5mDays = Array.from(new Set(bars5m.map((b) => getDayIST(b.time)))).sort();
+  const latest5mDay = unique5mDays[unique5mDays.length - 1] || '';
+  const session5m = latest5mDay ? bars5m.filter((b) => getDayIST(b.time) === latest5mDay) : bars5m.slice(-78);
+
+  const q = state.marketQuotes.get(symbol);
+  const lastSpot = q?.ltp ?? session5m[session5m.length - 1]?.close ?? barsPack?.ltp ?? null;
+  let levels = snap?.cleanLevels?.levels || (symbol === state.activeSymbol ? state.cleanLevels?.levels : []) || [];
+  let playbook = snap?.playbook || (symbol === state.activeSymbol ? state.playbook : null);
+  let prevClose = q?.prevClose ?? snap?.cleanLevels?.raw?.prevClose ?? null;
+  let dailyATR = snap?.dailyATR ?? state.dailyATR ?? null;
+
+  // For POST-MARKET review of `latest5mDay`, strictly recompute the Clean Levels from the daily bar
+  // COMPLETED BEFORE `latest5mDay` (+ session Open) so we audit the exact levels traders had BEFORE market open!
+  if (isPost && dailyBars.length >= 2 && latest5mDay) {
+    const strictlyBefore = dailyBars.filter((d) => getDayIST(d.time) < latest5mDay);
+    const prevDaily = strictlyBefore.length ? strictlyBefore[strictlyBefore.length - 1] : dailyBars[dailyBars.length - 2];
+    if (prevDaily) {
+      const sessOpen = session5m[0]?.open ?? null;
+      const postCL = computeCleanLevels(prevDaily, sessOpen, { levelDecimals: inst.levelDecimals ?? 0 });
+      if (postCL?.levels?.length) {
+        levels = postCL.levels;
+        prevClose = prevDaily.close;
+        dailyATR = computeDailyATR14(dailyBars, lastSpot || prevDaily.close);
+        playbook = buildIntradayPlaybook(levels, sessOpen || prevDaily.close, dailyATR, inst.precision ?? 2);
+      }
+    }
+  } else if (!isPost && dailyBars.length >= 1) {
+    // For PRE-MARKET briefing of the upcoming session, lock levels from the latest completed daily bar!
+    const latestDaily = dailyBars[dailyBars.length - 1];
+    if (latestDaily) {
+      const preCL = computeCleanLevels(latestDaily, null, { levelDecimals: inst.levelDecimals ?? 0 });
+      if (preCL?.levels?.length) {
+        levels = preCL.levels;
+        prevClose = latestDaily.close;
+        dailyATR = computeDailyATR14(dailyBars, latestDaily.close);
+        playbook = buildIntradayPlaybook(levels, latestDaily.close, dailyATR, inst.precision ?? 2);
+      }
+    }
+  }
+
+  if (!levels.length) return null;
+  return {
+    phase: isPost ? 'POST' : 'PRE',
+    symbol: inst.symbol,
+    name: inst.name,
+    exchange: inst.exchange,
+    bars5m: session5m.length >= 8 ? session5m : bars5m.slice(-78),
+    levels,
+    playbook,
+    spot: isPost ? (session5m[session5m.length - 1]?.close ?? lastSpot) : (lastSpot ?? prevClose),
+    prevClose,
+    dailyATR,
+    sessionDate: latest5mDay,
+    precision: inst.precision ?? 2,
+    mode: state.workspaceMode
+  };
+}
+
+document.getElementById('btn-cl-download-chart-png')?.addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  const orig = btn?.textContent || '↓ Chart';
+  if (btn) { btn.disabled = true; btn.textContent = 'Rendering…'; }
+  try {
+    const sym = isDemoActive() ? demoEngine.symbol : state.activeSymbol;
+    const params = isDemoActive()
+      ? {
+          phase: 'POST',
+          symbol: demoEngine.symbol,
+          name: getInstrumentBySymbol(demoEngine.symbol)?.name || demoEngine.symbol,
+          exchange: getInstrumentBySymbol(demoEngine.symbol)?.exchange || 'NSE',
+          bars5m: demoEngine.getVisibleBars().slice(-78),
+          levels: demoEngine.cleanLevels?.levels || [],
+          playbook: demoEngine.playbook,
+          spot: demoEngine.getCurrentLTP(),
+          prevClose: demoEngine.cleanLevels?.raw?.prevClose ?? null,
+          dailyATR: demoEngine.dailyATR,
+          sessionDate: demoEngine.ohlcDate || 'Demo',
+          precision: getInstrumentBySymbol(demoEngine.symbol)?.precision ?? 2,
+          mode: 'DEMO'
+        }
+      : await buildChartDataForSymbol(sym, 'POST');
+    if (!params?.levels?.length) { alert(`Fetch data for ${sym} first to generate Chart PNG.`); return; }
+    const { blob } = await renderChartWithLevelsPNGBlob(params);
+    const stamp = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sym.toLowerCase()}-chart-levels-review-${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1200);
+    showToast({ type: 'ENTRY', title: 'Chart PNG Saved', body: `Downloaded ${sym} 5m Candlestick Chart + Levels Review PNG.` });
+  } catch (err) {
+    alert(`Chart PNG Failed: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
+
+async function sendTradeListChartPNGsToTelegram(phase = 'PRE', triggerBtn = null) {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+  const liveChatId = document.getElementById('notif-tg-chat')?.value.trim() || notifMgr.prefs.telegramChatId || '';
+  const syms = uiPrefs.tradingInstruments.length ? [...uiPrefs.tradingInstruments] : [state.activeSymbol];
+  const isPost = String(phase).toUpperCase() === 'POST';
+  const origTxt = triggerBtn?.textContent || '';
+  if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = `Sending 0/${syms.length}…`; }
+
+  let sentCount = 0;
+  const errs = [];
+  try {
+    for (let idx = 0; idx < syms.length; idx++) {
+      const sym = syms[idx];
+      if (triggerBtn) triggerBtn.textContent = `${isPost ? 'Post' : 'Pre'} ${idx + 1}/${syms.length} (${sym})…`;
+      const params = await buildChartDataForSymbol(sym, isPost ? 'POST' : 'PRE');
+      if (!params?.levels?.length) { errs.push(`${sym}: No 5m/1D bars loaded`); continue; }
+      const { blob, analysis } = await renderChartWithLevelsPNGBlob(params);
+      const caption = buildChartTelegramCaption({ ...params, analysis });
+      const stamp = params.sessionDate || new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+      await notifMgr.sendTelegramPhoto(blob, {
+        caption,
+        filename: `${sym.toLowerCase()}-${isPost ? 'post-market-review' : 'pre-market-levels'}-${stamp}.png`,
+        chatId: liveChatId
+      });
+      sentCount++;
+      if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 1100));
+    }
+    if (sentCount > 0) {
+      soundEngine.playTune('ENTRY', true);
+      showToast({
+        type: 'ENTRY',
+        title: isPost ? 'Post-Market Review Charts Sent!' : 'Pre-Market Levels Charts Sent!',
+        body: `Sent ${sentCount}/${syms.length} Trade-List ${isPost ? 'Session Review' : 'Pre-Market Drawn Levels'} Chart PNG(s) to Telegram.`
+      });
+    }
+    if (errs.length) alert(`Completed ${sentCount}/${syms.length}. Notes:\n${errs.join('\n')}`);
+  } catch (err) {
+    alert(`Telegram Chart PNG Send Failed: ${err.message}`);
+  } finally {
+    if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origTxt; }
+  }
+}
+
+document.getElementById('btn-cl-send-pre-tg')?.addEventListener('click', (e) => sendTradeListChartPNGsToTelegram('PRE', e.currentTarget));
+document.getElementById('btn-cl-send-post-tg')?.addEventListener('click', (e) => sendTradeListChartPNGsToTelegram('POST', e.currentTarget));
+document.getElementById('btn-send-pre-charts-set')?.addEventListener('click', (e) => sendTradeListChartPNGsToTelegram('PRE', e.currentTarget));
+document.getElementById('btn-send-post-charts-set')?.addEventListener('click', (e) => sendTradeListChartPNGsToTelegram('POST', e.currentTarget));
+
 document.getElementById('btn-cl-send-tg')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
 document.getElementById('btn-send-tradelist-pngs-set')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
 
@@ -6750,7 +6920,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.6.3 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.7.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

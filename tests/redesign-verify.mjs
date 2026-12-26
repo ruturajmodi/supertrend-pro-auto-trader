@@ -379,7 +379,15 @@ if (stDemo.signals.length) {
 const cap = buildLevelsTelegramCaption({ symbol: 'NIFTY', name: 'NIFTY 50', spot: 25326, dailyATR: 172, playbook: { setups: [] }, mode: 'PAPER' });
 assert.ok(cap.includes('NIFTY 50') && !cap.includes('Camarilla') && !cap.includes('PDH'), 'Levels Telegram caption must not include Camarilla/PDH jargon');
 
-console.log('ALL v3.6.3 REDESIGN TESTS PASSED');
+// 25. Verify v3.7.0 Pre-Market & Post-Market Session Level Reaction Analyzer + Chart Telegram Captions
+const reactOut = analyzeSessionLevelReactions(gen.bars.slice(-78), demoCL.levels, 175);
+assert.ok(Array.isArray(reactOut.levelStats) && reactOut.levelStats.length === demoCL.levels.length, 'Reaction analyzer must score all 6 Clean Levels');
+const preCap = buildChartTelegramCaption({ phase: 'PRE', symbol: 'NIFTY', name: 'NIFTY 50', spot: 25326, prevClose: 25312, levels: demoCL.levels });
+const postCap = buildChartTelegramCaption({ phase: 'POST', symbol: 'NIFTY', name: 'NIFTY 50', spot: 25390, prevClose: 25312, levels: demoCL.levels, analysis: reactOut });
+assert.ok(preCap.includes('PRE-MARKET CHART') && postCap.includes('POST-MARKET LEVELS REVIEW'), 'Chart captions must format PRE & POST market Telegram briefings');
+
+console.log('ALL v3.7.0 REDESIGN TESTS PASSED');
+
 
 
 

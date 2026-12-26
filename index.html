@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.6</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.7</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.6.3" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.6.3" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.7.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.7.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.6.3) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.7.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.6.3</div>
+        <div class="splash-sub">AUTO TRADER · v3.7.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.6.3</span>
+          <span class="num">v3.7.0</span>
         </div>
       </div>
     </aside>
@@ -366,8 +366,11 @@
                 <span class="panel-title">Clean Levels — Live Stage &amp; R/S</span>
                 <div class="flex" style="gap:5px;">
                   <span id="cl-ohlc-meta" class="num muted" style="font-size:10.5px;">--</span>
-                  <button id="btn-cl-download-png" class="btn btn-sm btn-ghost" title="Download high-aesthetic Levels &amp; 5m Playbook PNG">↓ PNG</button>
-                  <button id="btn-cl-send-tg" class="btn btn-sm btn-bull" title="Send Trade-List Derivatives Levels &amp; 5m Playbook PNGs to Telegram">✈ TG PNGs</button>
+                  <button id="btn-cl-download-png" class="btn btn-sm btn-ghost" title="Download Levels &amp; 5m Playbook Poster PNG">↓ Levels</button>
+                  <button id="btn-cl-download-chart-png" class="btn btn-sm btn-ghost" title="Download Candlestick Chart with Drawn Levels &amp; Session Reactions PNG">↓ Chart</button>
+                  <button id="btn-cl-send-pre-tg" class="btn btn-sm btn-bull" title="Send Pre-Market Candlestick Chart PNGs (with Drawn Levels) for all Trade-List derivatives to Telegram">✈ Pre-Mkt</button>
+                  <button id="btn-cl-send-post-tg" class="btn btn-sm btn-bull" title="Send Post-Market Session Review Chart PNGs (How Levels Worked Today) for all Trade-List derivatives to Telegram">✈ Post-Mkt</button>
+                  <button id="btn-cl-send-tg" class="btn btn-sm btn-ghost" title="Send Levels &amp; 5m Playbook Poster PNGs for all Trade-List derivatives to Telegram">✈ Poster</button>
                 </div>
               </div>
               <div id="cl-live-stage"></div>
@@ -1546,6 +1549,7 @@
                 <button id="btn-enable-push" class="btn btn-sm">Enable Browser Push</button>
               </div>
               <label class="row" style="padding:5px 0;"><span>Telegram Alerts (via Worker Secret)</span><input type="checkbox" id="notif-tg" /></label>
+              <label class="row" style="padding:5px 0;"><span><strong>Auto-Send Pre-Market (09:05 IST) &amp; Post-Market (15:35 IST) Trade-List Chart PNGs to Telegram</strong> (Cloud 24×7)</span><input type="checkbox" id="notif-auto-chart-briefings" checked /></label>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
               <div style="margin-bottom:8px;">
                 <label class="field-lbl">ntfy.sh Private Push Topic (Zero-Secret Closed-App Android Alerts)</label>
@@ -1557,7 +1561,9 @@
                 <button id="btn-save-notif" class="btn btn-sm">Save Notification Prefs</button>
                 <button id="btn-test-notif" class="btn btn-sm btn-bull">Test Full Alert + Sound</button>
                 <button id="btn-test-signal-tg" class="btn btn-sm btn-ghost" title="Preview &amp; send redesigned Signal Notification Card to Telegram">✈ Test Signal Msg</button>
-                <button id="btn-send-tradelist-pngs-set" class="btn btn-sm btn-bull" title="Generate &amp; send high-aesthetic Levels + 5m Playbook PNGs for all Trade-List derivatives to Telegram">✈ Send Trade-List PNGs</button>
+                <button id="btn-send-pre-charts-set" class="btn btn-sm btn-bull" title="Send Pre-Market Chart PNGs (with Drawn Levels) for all Trade-List derivatives to Telegram">✈ Pre-Mkt Charts</button>
+                <button id="btn-send-post-charts-set" class="btn btn-sm btn-bull" title="Send Post-Market Review Chart PNGs (How Levels Worked) for all Trade-List derivatives to Telegram">✈ Post-Mkt Review</button>
+                <button id="btn-send-tradelist-pngs-set" class="btn btn-sm btn-ghost" title="Generate &amp; send Levels + 5m Playbook Poster PNGs for all Trade-List derivatives to Telegram">✈ Levels Posters</button>
               </div>
             </div>
 
@@ -1820,6 +1826,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.6.3"></script>
+  <script type="module" src="./js/app.js?v=3.7.0"></script>
 </body>
 </html>

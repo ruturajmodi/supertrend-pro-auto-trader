@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.6.3):
+// Cloudflare Worker (Production v3.7.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -227,6 +227,572 @@ async function sendTelegram(env, chatId, text) {
   });
   const d = await res.json().catch(() => ({}));
   return { ok: Boolean(res.ok && d.ok), status: res.status, error: d.description || null, messageId: d.result?.message_id || null };
+}
+
+
+/* ---------- Pure-JS Zero-Dependency PNG Candlestick Chart Renderer (Cloudflare Worker Native `CompressionStream('deflate')`) ---------- */
+const _CRC32_TBL = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function _crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = _CRC32_TBL[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function _pngChunk(typeStr, dataBytes) {
+  const len = dataBytes.length;
+  const out = new Uint8Array(12 + len);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, len, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = typeStr.charCodeAt(i);
+  out.set(dataBytes, 8);
+  const crcInput = out.subarray(4, 8 + len);
+  dv.setUint32(8 + len, _crc32(crcInput), false);
+  return out;
+}
+
+async function _encodeRgbaToPngBlob(width, height, rgba) {
+  const stride = width * 4;
+  const raw = new Uint8Array(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (1 + stride);
+    raw[rowStart] = 0; // filter type 0 (None)
+    raw.set(rgba.subarray(y * stride, (y + 1) * stride), rowStart + 1);
+  }
+
+  // Native Cloudflare Worker zlib (deflate) stream!
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  writer.write(raw);
+  writer.close();
+  const compressedBuf = await new Response(cs.readable).arrayBuffer();
+  const idatBytes = new Uint8Array(compressedBuf);
+
+  const ihdr = new Uint8Array(13);
+  const idv = new DataView(ihdr.buffer);
+  idv.setUint32(0, width, false);
+  idv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const cIHDR = _pngChunk('IHDR', ihdr);
+  const cIDAT = _pngChunk('IDAT', idatBytes);
+  const cIEND = _pngChunk('IEND', new Uint8Array(0));
+
+  const full = new Uint8Array(sig.length + cIHDR.length + cIDAT.length + cIEND.length);
+  let off = 0;
+  full.set(sig, off); off += sig.length;
+  full.set(cIHDR, off); off += cIHDR.length;
+  full.set(cIDAT, off); off += cIDAT.length;
+  full.set(cIEND, off);
+  return new Blob([full], { type: 'image/png' });
+}
+
+// Compact crisp 5x7 pixel font for digits, uppercase, punctuation
+const _FONT5X7 = {
+  '0': [14,17,19,21,25,17,14], '1': [4,12,4,4,4,4,14], '2': [14,17,1,6,8,16,31],
+  '3': [30,1,1,14,1,1,30], '4': [2,6,10,18,31,2,2], '5': [31,16,30,1,1,17,14],
+  '6': [14,16,30,17,17,17,14], '7': [31,1,2,4,8,8,8], '8': [14,17,17,14,17,17,14],
+  '9': [14,17,17,15,1,2,12], 'A': [14,17,17,31,17,17,17], 'B': [30,17,17,30,17,17,30],
+  'C': [14,17,16,16,16,17,14], 'D': [30,17,17,17,17,17,30], 'E': [31,16,16,30,16,16,31],
+  'F': [31,16,16,30,16,16,16], 'G': [14,17,16,19,17,17,14], 'H': [17,17,17,31,17,17,17],
+  'I': [14,4,4,4,4,4,14], 'J': [7,2,2,2,18,18,12], 'K': [17,18,20,24,20,18,17],
+  'L': [16,16,16,16,16,16,31], 'M': [17,27,21,21,17,17,17], 'N': [17,25,21,19,17,17,17],
+  'O': [14,17,17,17,17,17,14], 'P': [30,17,17,30,16,16,16], 'Q': [14,17,17,17,21,18,13],
+  'R': [30,17,17,30,20,18,17], 'S': [14,17,16,14,1,17,14], 'T': [31,4,4,4,4,4,4],
+  'U': [17,17,17,17,17,17,14], 'V': [17,17,17,17,17,10,4], 'W': [17,17,17,21,21,27,17],
+  'X': [17,17,10,4,10,17,17], 'Y': [17,17,10,4,4,4,4], 'Z': [31,1,2,4,8,16,31],
+  '.': [0,0,0,0,0,12,12], ',': [0,0,0,0,0,4,8], ':': [0,12,12,0,12,12,0],
+  '-': [0,0,0,31,0,0,0], '+': [0,4,4,31,4,4,0], '/': [1,2,4,4,8,16,0],
+  '%': [25,26,4,4,11,19,0], '(': [2,4,8,8,8,4,2], ')': [8,4,2,2,2,4,8],
+  '|': [4,4,4,4,4,4,4], ' ': [0,0,0,0,0,0,0]
+};
+
+function _createCanvasBuf(W, H) {
+  const buf = new Uint8Array(W * H * 4);
+  const blendPx = (x, y, r, g, b, a = 255) => {
+    const ix = Math.round(x), iy = Math.round(y);
+    if (ix < 0 || ix >= W || iy < 0 || iy >= H) return;
+    const off = (iy * W + ix) * 4;
+    if (a >= 255) { buf[off] = r; buf[off + 1] = g; buf[off + 2] = b; buf[off + 3] = 255; return; }
+    const fa = a / 255, ia = 1 - fa;
+    buf[off] = Math.round(r * fa + buf[off] * ia);
+    buf[off + 1] = Math.round(g * fa + buf[off + 1] * ia);
+    buf[off + 2] = Math.round(b * fa + buf[off + 2] * ia);
+    buf[off + 3] = 255;
+  };
+  const fillRect = (x, y, w, h, r, g, b, a = 255) => {
+    const x0 = Math.max(0, Math.floor(x)), x1 = Math.min(W, Math.ceil(x + w));
+    const y0 = Math.max(0, Math.floor(y)), y1 = Math.min(H, Math.ceil(y + h));
+    for (let py = y0; py < y1; py++) {
+      for (let px = x0; px < x1; px++) blendPx(px, py, r, g, b, a);
+    }
+  };
+  const strokeRect = (x, y, w, h, r, g, b, a = 255) => {
+    fillRect(x, y, w, 1, r, g, b, a);
+    fillRect(x, y + h - 1, w, 1, r, g, b, a);
+    fillRect(x, y, 1, h, r, g, b, a);
+    fillRect(x + w - 1, y, 1, h, r, g, b, a);
+  };
+  const hLine = (x0, x1, y, r, g, b, a = 255, dash = 0) => {
+    const iy = Math.round(y);
+    if (iy < 0 || iy >= H) return;
+    const s = Math.max(0, Math.round(x0)), e = Math.min(W - 1, Math.round(x1));
+    for (let x = s; x <= e; x++) {
+      if (dash > 0 && (Math.floor((x - s) / dash) % 2 === 1)) continue;
+      blendPx(x, iy, r, g, b, a);
+    }
+  };
+  const vLine = (x, y0, y1, r, g, b, a = 255, dash = 0) => {
+    const ix = Math.round(x);
+    if (ix < 0 || ix >= W) return;
+    const s = Math.max(0, Math.round(Math.min(y0, y1))), e = Math.min(H - 1, Math.round(Math.max(y0, y1)));
+    for (let y = s; y <= e; y++) {
+      if (dash > 0 && (Math.floor((y - s) / dash) % 2 === 1)) continue;
+      blendPx(ix, y, r, g, b, a);
+    }
+  };
+  const drawDiamond = (cx, cy, rad, r, g, b) => {
+    for (let dy = -rad; dy <= rad; dy++) {
+      const span = rad - Math.abs(dy);
+      for (let dx = -span; dx <= span; dx++) blendPx(cx + dx, cy + dy, r, g, b, 255);
+    }
+  };
+  const drawText = (str, x, y, r, g, b, scale = 1, align = 'left') => {
+    const up = String(str || '').toUpperCase();
+    const charW = 6 * scale;
+    const totalW = up.length * charW;
+    let cx = align === 'right' ? Math.round(x - totalW) : align === 'center' ? Math.round(x - totalW / 2) : Math.round(x);
+    const cy = Math.round(y);
+    for (let i = 0; i < up.length; i++) {
+      const glyph = _FONT5X7[up[i]] || _FONT5X7[' '];
+      for (let row = 0; row < 7; row++) {
+        const bits = glyph[row];
+        for (let col = 0; col < 5; col++) {
+          if ((bits >> (4 - col)) & 1) {
+            fillRect(cx + col * scale, cy + row * scale, scale, scale, r, g, b, 255);
+          }
+        }
+      }
+      cx += charW;
+    }
+  };
+  return { buf, fillRect, strokeRect, hLine, vLine, drawDiamond, drawText };
+}
+
+/**
+ * Exact Cloud mirror of Clean Levels algorithm (L6..L1 sorted High -> Low with zones, NO Camarilla/PDH text).
+ */
+function computeCleanLevelsCloud(prevBar, todayOpen = null) {
+  const o = Number(prevBar.open), h = Number(prevBar.high), l = Number(prevBar.low), c = Number(prevBar.close);
+  const range = Math.max(10, h - l);
+  const P = (h + l + c) / 3;
+  const bcRaw = (h + l) / 2, tcRaw = (2 * P) - bcRaw;
+  const cprTop = Math.max(bcRaw, tcRaw), cprBase = Math.min(bcRaw, tcRaw);
+  const R1 = 2 * P - l, S1 = 2 * P - h, R2 = P + range, S2 = P - range;
+  const camH3 = c + (range * 1.1) / 4, camH4 = c + (range * 1.1) / 2, camH5 = (h / l) * c;
+  const camL3 = c - (range * 1.1) / 4, camL4 = c - (range * 1.1) / 2;
+
+  const candidates = [
+    { price: h, weight: 10, core: true }, { price: l, weight: 10, core: true },
+    { price: P, weight: 10, core: true }, { price: cprTop, weight: 9, core: true },
+    { price: cprBase, weight: 9, core: true }, { price: R1, weight: 8.5, core: true },
+    { price: S1, weight: 8.5, core: false }, { price: camH4, weight: 6, core: false },
+    { price: camL4, weight: 6, core: false }, { price: camH3, weight: 5, core: false },
+    { price: camL3, weight: 5, core: false }, { price: o, weight: 5, core: false },
+    { price: R2, weight: 4, core: false }, { price: S2, weight: 4, core: false },
+    { price: camH5, weight: 3, core: false }
+  ];
+  if (Number.isFinite(todayOpen) && todayOpen > 0) candidates.push({ price: todayOpen, weight: 5, core: false });
+
+  const clusters = [];
+  candidates.filter((x) => Number.isFinite(x.price) && x.price > 0).sort((a, b) => b.weight - a.weight).forEach((cand) => {
+    const tol = cand.price * 0.0018;
+    const m = clusters.find((cl) => Math.abs(cl.anchorPrice - cand.price) <= tol);
+    if (m) { m.totalWeight += cand.weight * 0.25; if (cand.core) m.isCore = true; }
+    else clusters.push({ anchorPrice: cand.price, totalWeight: cand.weight, isCore: cand.core });
+  });
+  clusters.sort((a, b) => (a.isCore !== b.isCore ? (a.isCore ? -1 : 1) : b.totalWeight - a.totalWeight));
+
+  const selected = [];
+  clusters.forEach((cl) => {
+    if (selected.length >= 6) return;
+    if (!selected.some((s) => Math.abs(s.anchorPrice - cl.anchorPrice) < cl.anchorPrice * 0.0032)) selected.push(cl);
+  });
+  const step = Math.max(range * 0.25, c * 0.0035);
+  while (selected.length < 6) {
+    selected.sort((a, b) => b.anchorPrice - a.anchorPrice);
+    const hi = selected[0]?.anchorPrice ?? c, lo = selected[selected.length - 1]?.anchorPrice ?? c;
+    selected.push({ anchorPrice: selected.length % 2 === 0 ? hi + step : Math.max(1, lo - step) });
+  }
+  selected.sort((a, b) => b.anchorPrice - a.anchorPrice);
+  return selected.slice(0, 6).map((cl, idx) => {
+    const p = Math.round(cl.anchorPrice);
+    const hz = Math.max(5, Math.round(p * 0.000465));
+    return { id: `L${6 - idx}`, price: p, low: p - hz, high: p + hz };
+  });
+}
+
+function analyzeSessionLevelReactionsCloud(sessionBars = [], levels = [], dailyATR = 150) {
+  const atr = Number.isFinite(Number(dailyATR)) && Number(dailyATR) > 10 ? Number(dailyATR) : 150;
+  const minFollow = Math.max(12, atr * 0.18);
+  const events = [];
+  const levelStats = (levels || []).map((lv) => ({
+    id: lv.id, price: lv.price, low: lv.low, high: lv.high,
+    touches: 0, bounces: 0, rejections: 0, breakouts: 0, breakdowns: 0, bestMovePts: 0, summaryTag: 'UNTESTED'
+  }));
+  if (!sessionBars.length || sessionBars.length < 3) return { events: [], levelStats, testedCount: 0, bounceCount: 0, rejectCount: 0, breakCount: 0 };
+
+  for (const st of levelStats) {
+    const tol = Math.max(8, (st.high - st.low) * 0.9, st.price * 0.00055);
+    let lastEvtBar = -6;
+    for (let i = 1; i < sessionBars.length - 1; i++) {
+      const b = sessionBars[i], prev = sessionBars[i - 1];
+      if (!(b.low <= (st.high + tol) && b.high >= (st.low - tol))) continue;
+      st.touches++;
+      if ((i - lastEvtBar) < 5) continue;
+      const lookEnd = Math.min(sessionBars.length - 1, i + 6);
+      let maxUp = 0, maxDn = 0;
+      for (let k = i + 1; k <= lookEnd; k++) {
+        maxUp = Math.max(maxUp, sessionBars[k].high - b.close);
+        maxDn = Math.max(maxDn, b.close - sessionBars[k].low);
+      }
+      if (prev.close < st.price && b.close > (st.high + tol * 0.25) && b.close > b.open && maxUp >= minFollow * 0.7) {
+        st.breakouts++; const pts = Math.round(maxUp); if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, price: b.close, levelId: st.id, kind: 'BREAKOUT', label: `${st.id} BRK +${pts}`, pts, isBull: true });
+        lastEvtBar = i; continue;
+      }
+      if (prev.close > st.price && b.close < (st.low - tol * 0.25) && b.close < b.open && maxDn >= minFollow * 0.7) {
+        st.breakdowns++; const pts = Math.round(maxDn); if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, price: b.close, levelId: st.id, kind: 'BREAKDOWN', label: `${st.id} BDN -${pts}`, pts, isBull: false });
+        lastEvtBar = i; continue;
+      }
+      if (prev.close >= st.low && b.low <= (st.high + tol) && b.close >= st.low && maxUp >= minFollow) {
+        st.bounces++; const pts = Math.round(maxUp); if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, price: b.low, levelId: st.id, kind: 'BOUNCE', label: `${st.id} BNC +${pts}`, pts, isBull: true });
+        lastEvtBar = i; continue;
+      }
+      if (prev.close <= st.high && b.high >= (st.low - tol) && b.close <= st.high && maxDn >= minFollow) {
+        st.rejections++; const pts = Math.round(maxDn); if (pts > st.bestMovePts) st.bestMovePts = pts;
+        events.push({ barIdx: i, price: b.high, levelId: st.id, kind: 'REJECT', label: `${st.id} REJ -${pts}`, pts, isBull: false });
+        lastEvtBar = i;
+      }
+    }
+    const parts = [];
+    if (st.bounces) parts.push(`Bounce ${st.bounces}x`);
+    if (st.rejections) parts.push(`Reject ${st.rejections}x`);
+    if (st.breakouts) parts.push(`Breakout ${st.breakouts}x`);
+    if (st.breakdowns) parts.push(`Breakdown ${st.breakdowns}x`);
+    if (parts.length) st.summaryTag = `${parts.join(' / ')} (${st.bestMovePts}pt)`;
+    else if (st.touches > 0) st.summaryTag = `Touched (${st.touches}x)`;
+  }
+
+  const picked = [];
+  for (const ev of events.sort((a, b) => b.pts - a.pts)) {
+    if (picked.length >= 6) break;
+    if (!picked.some((p) => Math.abs(p.barIdx - ev.barIdx) < 4)) picked.push(ev);
+  }
+  picked.sort((a, b) => a.barIdx - b.barIdx);
+  return {
+    events: picked,
+    levelStats,
+    testedCount: levelStats.filter((x) => x.touches > 0).length,
+    bounceCount: levelStats.reduce((s, x) => s + x.bounces, 0),
+    rejectCount: levelStats.reduce((s, x) => s + x.rejections, 0),
+    breakCount: levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0)
+  };
+}
+
+async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null }) {
+  const isPost = phase === 'POST';
+  const W = 960, H = 620;
+  const g = _createCanvasBuf(W, H);
+
+  // Background & Border
+  g.fillRect(0, 0, W, H, 8, 14, 27, 255);
+  g.strokeRect(8, 8, W - 16, H - 16, 40, 56, 84, 255);
+
+  // Header Banner
+  g.fillRect(18, 18, W - 36, 62, 15, 27, 49, 255);
+  g.strokeRect(18, 18, W - 36, 62, isPost ? 16 : 56, isPost ? 185 : 189, isPost ? 129 : 248, 220);
+
+  const badgeTxt = isPost ? 'POST-MARKET LEVELS REVIEW' : 'PRE-MARKET DRAWN LEVELS';
+  g.drawText(`${symbol}  -  ${badgeTxt}`, 30, 28, isPost ? 52 : 56, isPost ? 211 : 189, isPost ? 153 : 248, 2, 'left');
+  g.drawText(`DATE: ${dateStr}  |  5M CHART`, W - 30, 30, 148, 163, 184, 1, 'right');
+
+  const plotBars = bars5m.slice(-78);
+  const lastB = plotBars[plotBars.length - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
+  const firstB = plotBars[0] || lastB;
+  const dayHigh = plotBars.length ? Math.max(...plotBars.map((b) => b.high)) : lastB.close;
+  const dayLow = plotBars.length ? Math.min(...plotBars.map((b) => b.low)) : lastB.close;
+  const chg = lastB.close - (prevClose || firstB.open);
+  const chgPct = (prevClose || firstB.open) > 0 ? (chg / (prevClose || firstB.open)) * 100 : 0;
+
+  const subHdr = isPost
+    ? `O ${Math.round(firstB.open)}  H ${Math.round(dayHigh)}  L ${Math.round(dayLow)}  C ${Math.round(lastB.close)}  (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
+    : `PREV CLOSE ${Math.round(prevClose || lastB.close)}  |  DAILY ATR ${Math.round(dailyATR)} PTS  |  6 CLEAN ZONES`;
+  g.drawText(subHdr, 30, 56, 226, 232, 240, 1, 'left');
+  if (isPost && analysis) {
+    g.drawText(`TESTED ${analysis.testedCount}/6  |  BNC:${analysis.bounceCount} REJ:${analysis.rejectCount} BRK:${analysis.breakCount}`, W - 30, 56, 52, 211, 153, 1, 'right');
+  }
+
+  // Plot Area
+  const pX = 24, pY = 92, pW = W - 150, pH = H - 178;
+  g.fillRect(pX, pY, pW, pH, 9, 16, 30, 255);
+  g.strokeRect(pX, pY, pW, pH, 32, 46, 70, 255);
+
+  const allP = [];
+  plotBars.forEach((b) => { allP.push(b.high, b.low); });
+  levels.forEach((lv) => { allP.push(lv.high, lv.low); });
+  if (prevClose > 0) allP.push(prevClose);
+  let minP = Math.min(...allP), maxP = Math.max(...allP);
+  if (!Number.isFinite(minP) || maxP <= minP) { minP = (prevClose || 25000) - 100; maxP = (prevClose || 25000) + 100; }
+  const pad = (maxP - minP) * 0.08;
+  minP -= pad; maxP += pad;
+  const yOf = (p) => pY + ((maxP - p) / (maxP - minP)) * pH;
+
+  // Grid lines
+  for (let k = 1; k <= 5; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 6, 30, 44, 68, 120, 0);
+
+  // Forward space divider on Pre-Market chart
+  const candleWArea = isPost ? (pW - 18) : Math.round(pW * 0.76);
+  if (!isPost) {
+    const sx = pX + candleWArea + 6;
+    g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 56, 189, 248, 14);
+    g.vLine(sx, pY + 1, pY + pH - 1, 56, 189, 248, 150, 4);
+    g.drawText('TODAY LEVELS', sx + Math.round((pX + pW - sx) / 2), pY + 10, 56, 189, 248, 1, 'center');
+  }
+
+  // Draw 6 Clean Level Bands & Right-Axis Pills
+  const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
+  const axisX = pX + pW + 6, tagW = W - axisX - 18;
+  const usedYs = [];
+
+  levels.forEach((lv) => {
+    const isRes = lv.price >= dividerRef;
+    const yMid = yOf(lv.price);
+    const yT = yOf(lv.high), yB = yOf(lv.low);
+    const bandH = Math.max(5, yB - yT);
+    g.fillRect(pX + 1, yT, pW - 2, bandH, isRes ? 244 : 16, isRes ? 63 : 185, isRes ? 94 : 129, 32);
+    g.hLine(pX + 1, pX + pW - 1, yMid, isRes ? 251 : 52, isRes ? 113 : 211, isRes ? 133 : 153, 220, 6);
+
+    const stRow = analysis?.levelStats?.find((x) => x.id === lv.id);
+    const leftLabel = isPost && stRow && stRow.touches > 0 ? `${lv.id} ${stRow.summaryTag}` : `${lv.id} ${isRes ? 'RES' : 'SUP'}`;
+    g.drawText(leftLabel, pX + 8, Math.max(pY + 4, yMid - 10), isRes ? 253 : 110, isRes ? 164 : 231, isRes ? 175 : 183, 1, 'left');
+
+    let ty = Math.round(yMid);
+    for (const py of usedYs) if (Math.abs(ty - py) < 20) ty = py + 20;
+    ty = Math.max(pY + 10, Math.min(pY + pH - 10, ty));
+    usedYs.push(ty);
+    g.fillRect(axisX, ty - 9, tagW, 18, isRes ? 159 : 6, isRes ? 18 : 95, isRes ? 57 : 70, 255);
+    g.strokeRect(axisX, ty - 9, tagW, 18, isRes ? 251 : 52, isRes ? 113 : 211, isRes ? 133 : 153, 255);
+    g.drawText(`${lv.id} ${lv.price}`, axisX + tagW / 2, ty - 3, 248, 250, 252, 1, 'center');
+  });
+
+  // Prev Close reference dashed blue line
+  if (prevClose > 0 && prevClose >= minP && prevClose <= maxP) {
+    g.hLine(pX + 1, pX + pW - 1, yOf(prevClose), 56, 189, 248, 175, 4);
+  }
+
+  // Draw 5m Candlesticks
+  const nB = Math.max(1, plotBars.length);
+  const stepX = (candleWArea - 14) / Math.max(nB, 10);
+  const bodyW = Math.max(3, Math.min(8, Math.floor(stepX * 0.65)));
+  const xOf = (idx) => pX + 10 + idx * stepX + stepX * 0.5;
+
+  for (let i = 0; i < plotBars.length; i++) {
+    const b = plotBars[i];
+    const cx = Math.round(xOf(i));
+    const isUp = b.close >= b.open;
+    const r = isUp ? 16 : 244, gr = isUp ? 185 : 63, bl = isUp ? 129 : 94;
+    g.vLine(cx, yOf(b.high), yOf(b.low), r, gr, bl, 255);
+    const y1 = yOf(b.open), y2 = yOf(b.close);
+    g.fillRect(cx - Math.floor(bodyW / 2), Math.min(y1, y2), bodyW, Math.max(2, Math.abs(y2 - y1)), r, gr, bl, 255);
+  }
+
+  // Post-Market Reaction Diamonds & Labels on Candles
+  if (isPost && analysis?.events?.length) {
+    analysis.events.forEach((ev) => {
+      const cx = Math.round(xOf(ev.barIdx));
+      const cy = Math.round(yOf(ev.price));
+      const col = ev.kind === 'BREAKOUT' ? [56, 189, 248] : ev.kind === 'BREAKDOWN' ? [245, 158, 11] : ev.isBull ? [52, 211, 153] : [251, 113, 133];
+      g.drawDiamond(cx, cy, 6, col[0], col[1], col[2]);
+      const lw = ev.label.length * 6 + 10;
+      const bx = Math.max(pX + 4, Math.min(pX + pW - lw - 4, cx - Math.round(lw / 2)));
+      const by = ev.isBull ? Math.min(pY + pH - 18, cy + 10) : Math.max(pY + 4, cy - 22);
+      g.fillRect(bx, by, lw, 14, 15, 23, 42, 240);
+      g.strokeRect(bx, by, lw, 14, col[0], col[1], col[2], 255);
+      g.drawText(ev.label, bx + Math.round(lw / 2), by + 4, col[0], col[1], col[2], 1, 'center');
+    });
+  }
+
+  // Time labels along X-axis
+  const nTicks = Math.min(6, plotBars.length);
+  for (let t = 0; t < nTicks; t++) {
+    const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, nTicks - 1)));
+    const dt = new Date(plotBars[bi].time + 19800000);
+    const tStr = `${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
+    g.drawText(tStr, Math.round(xOf(bi)), pY + pH + 8, 148, 163, 184, 1, 'center');
+  }
+
+  // Bottom Summary Bar
+  const fY = pY + pH + 24;
+  g.fillRect(18, fY, W - 36, H - fY - 18, 15, 27, 49, 255);
+  g.strokeRect(18, fY, W - 36, H - fY - 18, 40, 56, 84, 255);
+  if (isPost && analysis) {
+    const tested = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 3);
+    const line1 = tested.length
+      ? tested.map((x) => `${x.id}(${x.price}): ${x.summaryTag}`).join('  |  ')
+      : 'RANGE-BOUND SESSION INSIDE INNER LEVELS';
+    g.drawText('HOW LEVELS WORKED TODAY:', 30, fY + 10, 52, 211, 153, 1, 'left');
+    g.drawText(line1.slice(0, 142), 30, fY + 26, 226, 232, 240, 1, 'left');
+  } else {
+    g.drawText('PRE-MARKET 6 CLEAN LEVELS (RED=RESISTANCE  GREEN=SUPPORT):', 30, fY + 10, 56, 189, 248, 1, 'left');
+    g.drawText(levels.map((x) => `${x.id}:${x.price}`).join('   '), 30, fY + 26, 226, 232, 240, 1, 'left');
+  }
+
+  return _encodeRgbaToPngBlob(W, H, g.buf);
+}
+
+/**
+ * Send Automated Pre-Market (`phase='PRE'`) or Post-Market (`phase='POST'`) Candlestick Chart PNGs
+ * for every derivative in the synced Trade List directly to Telegram via Bot API `sendPhoto`.
+ */
+async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey = '', force = false } = {}) {
+  const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
+  const syms = (Array.isArray(cloudCfg?.tradingInstruments) && cloudCfg.tradingInstruments.length
+    ? cloudCfg.tradingInstruments
+    : ['NIFTY', 'SENSEX']
+  ).filter((s) => INDEX_META[s]);
+
+  const chatId = cloudCfg?.notif?.telegramChatId || env?.TELEGRAM_CHAT_ID || '';
+  const results = [];
+  const upstoxTok = await getUpstoxToken(env);
+
+  for (let idx = 0; idx < syms.length; idx++) {
+    const sym = syms[idx];
+    const meta = INDEX_META[sym];
+    const evId = `${isPost ? 'POST' : 'PRE'}_CHART_${dateKey}_${sym}`;
+    if (!force && env?.DB) {
+      const already = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(evId).first();
+      if (already) continue;
+    }
+
+    try {
+      // Fetch 1D & 5m bars (prefer Upstox Free API V3 when token configured, Yahoo fallback)
+      let dailyBars = [], bars5m = [];
+      const uKey = SYMBOL_TO_UPSTOX_INDEX[sym];
+      if (upstoxTok && uKey) {
+        const [u1d, u5m] = await Promise.all([
+          fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1d', days: 35 }).catch(() => null),
+          fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 7 }).catch(() => null)
+        ]);
+        if (u1d?.ok && u1d.bars?.length >= 2) dailyBars = u1d.bars;
+        if (u5m?.ok && u5m.bars?.length >= 10) bars5m = u5m.bars;
+      }
+      if (dailyBars.length < 2) {
+        const yd = await fetchYahooBars(meta.yahoo, '1d', '1mo').catch(() => null);
+        if (yd?.bars?.length) dailyBars = yd.bars;
+      }
+      if (bars5m.length < 10) {
+        const y5 = await fetchYahooBars(meta.yahoo, '5m', '5d').catch(() => null);
+        if (y5?.bars?.length) bars5m = y5.bars;
+      }
+      if (dailyBars.length < 2 || bars5m.length < 5) {
+        results.push({ sym, ok: false, error: 'Insufficient candle data' });
+        continue;
+      }
+
+      const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+      const unique5mDays = Array.from(new Set(bars5m.map((b) => getDayIST(b.time)))).sort();
+      const latest5mDay = unique5mDays[unique5mDays.length - 1];
+      const session5m = bars5m.filter((b) => getDayIST(b.time) === latest5mDay);
+
+      // For POST-MARKET review of `latest5mDay`, lock levels using the daily bar STRICTLY BEFORE `latest5mDay`!
+      // For PRE-MARKET briefing before market open, lock levels using the latest completed daily bar!
+      let prevDailyBar = dailyBars[dailyBars.length - 1];
+      let todayOpenRef = null;
+      if (isPost) {
+        const strictlyBefore = dailyBars.filter((d) => getDayIST(d.time) < latest5mDay);
+        prevDailyBar = strictlyBefore.length ? strictlyBefore[strictlyBefore.length - 1] : dailyBars[dailyBars.length - 2];
+        todayOpenRef = session5m[0]?.open ?? null;
+      } else {
+        const strictlyBeforeToday = dailyBars.filter((d) => getDayIST(d.time) < dateKey);
+        prevDailyBar = strictlyBeforeToday.length ? strictlyBeforeToday[strictlyBeforeToday.length - 1] : dailyBars[dailyBars.length - 1];
+      }
+
+      // Compute 14-day ATR estimate
+      const recentD = dailyBars.slice(-15);
+      let trSum = 0, trCnt = 0;
+      for (let k = 1; k < recentD.length; k++) {
+        const tr = Math.max(recentD[k].high - recentD[k].low, Math.abs(recentD[k].high - recentD[k - 1].close), Math.abs(recentD[k].low - recentD[k - 1].close));
+        if (Number.isFinite(tr)) { trSum += tr; trCnt++; }
+      }
+      const dailyATR = trCnt > 0 ? (trSum / trCnt) : (prevDailyBar.high - prevDailyBar.low);
+
+      const levels = computeCleanLevelsCloud(prevDailyBar, todayOpenRef);
+      const analysis = isPost ? analyzeSessionLevelReactionsCloud(session5m, levels, dailyATR) : null;
+      const chartDateLabel = isPost ? latest5mDay : dateKey;
+      const pngBlob = await renderCloudLevelsChartPNG({
+        phase: isPost ? 'POST' : 'PRE',
+        symbol: sym,
+        dateStr: chartDateLabel,
+        bars5m: session5m.length >= 8 ? session5m : bars5m.slice(-78),
+        levels,
+        prevClose: prevDailyBar.close,
+        dailyATR,
+        analysis
+      });
+
+      const lastClose = session5m[session5m.length - 1]?.close ?? prevDailyBar.close;
+      let caption = '';
+      if (isPost) {
+        const testedLines = analysis.levelStats.filter((x) => x.touches > 0).map((x) => `• <b>${x.id}</b> (<code>${x.price}</code>): ${x.summaryTag}`);
+        caption = [
+          `🏁 <b>${sym} · POST-MARKET LEVELS REVIEW CHART</b>`,
+          `📅 <code>${latest5mDay}</code> · Close <code>${lastClose.toFixed(1)}</code> · Tested <code>${analysis.testedCount}/6</code>`,
+          `📊 Bounces: <code>${analysis.bounceCount}</code> · Rejections: <code>${analysis.rejectCount}</code> · Breakouts/Downs: <code>${analysis.breakCount}</code>`,
+          '',
+          testedLines.length ? `<b>HOW LEVELS WORKED TODAY</b>\n${testedLines.join('\n')}` : `<i>Session remained inside inner levels today.</i>`
+        ].join('\n');
+      } else {
+        const cmp = prevDailyBar.close;
+        const r1 = levels.filter((x) => x.price >= cmp).slice(-1)[0] || levels[2];
+        const s1 = levels.find((x) => x.price < cmp) || levels[3];
+        const slBuf = Math.max(15, Math.round(dailyATR * 0.22));
+        caption = [
+          `🌅 <b>${sym} · PRE-MARKET CHART &amp; DRAWN LEVELS</b>`,
+          `📅 <code>${dateKey}</code> · Prev Close <code>${cmp.toFixed(1)}</code> · ATR <code>${Math.round(dailyATR)} pts</code>`,
+          '',
+          ...levels.map((x) => `${x.price >= cmp ? '🔴' : '🟢'} <b>${x.id}</b> <code>${x.price}</code> <i>(${x.low}–${x.high})</i>`),
+          '',
+          `<b>5m PLAYBOOK</b>`,
+          `🟢 LONG Breakout &gt; <code>${r1.price}</code> (SL <code>${r1.price - slBuf}</code>) | Bounce @ <code>${s1.price}</code>`,
+          `🔴 SHORT Reject @ <code>${r1.price}</code> (SL <code>${r1.price + slBuf}</code>) | Breakdown &lt; <code>${s1.price}</code>`
+        ].join('\n');
+      }
+
+      const tgOut = await sendTelegramPhoto(env, chatId, pngBlob, caption, `${sym.toLowerCase()}-${isPost ? 'post-review' : 'pre-levels'}-${chartDateLabel}.png`);
+      if (tgOut.ok && env?.DB && !force) {
+        await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, channel, sent_at) VALUES (?, ?, ?)').bind(evId, 'TELEGRAM_PHOTO', Date.now()).run();
+      }
+      results.push({ sym, phase: isPost ? 'POST' : 'PRE', ok: tgOut.ok, error: tgOut.error || null });
+      if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 1100));
+    } catch (err) {
+      results.push({ sym, phase: isPost ? 'POST' : 'PRE', ok: false, error: err.message });
+    }
+  }
+  return results;
 }
 
 async function sendTelegramPhoto(env, chatId, photoBlob, caption = '', filename = 'levels.png') {
@@ -887,64 +1453,20 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   }
 
 
-  // 09:00–09:14 IST Pre-Market Briefing: Send Trade-List Clean Levels & 5m Intraday Playbook to Telegram (once daily!)
-  const isPreMarketMorning = !holidayName && dow >= 1 && dow <= 5 && mins >= 540 && mins <= 554;
-  if (isPreMarketMorning && cloudCfg?.notif?.telegramEnabled !== false) {
-    const symsMorning = (Array.isArray(cloudCfg.tradingInstruments) && cloudCfg.tradingInstruments.length ? cloudCfg.tradingInstruments : ['NIFTY', 'SENSEX']).filter((s) => INDEX_META[s]);
-    for (const sym of symsMorning) {
-      const evId = `MORNING_LVL_${dateKey}_${sym}`;
-      const already = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(evId).first();
-      if (already) continue;
-      try {
-        const meta = INDEX_META[sym];
-        const dRes = await fetchYahooBars(meta.yahoo, '1d', '1mo');
-        const dbars = dRes?.bars || [];
-        if (dbars.length < 2) continue;
-        const prev = dbars[dbars.length - 1];
-        const range = Math.max(10, prev.high - prev.low);
-        const P = (prev.high + prev.low + prev.close) / 3;
-        const lvls = [
-          { id: 'L6', p: Math.round(P + range) },
-          { id: 'L5', p: Math.round(prev.high) },
-          { id: 'L4', p: Math.round(2 * P - prev.low) },
-          { id: 'L3', p: Math.round(P) },
-          { id: 'L2', p: Math.round(2 * P - prev.high) },
-          { id: 'L1', p: Math.round(prev.low) }
-        ].sort((a, b) => b.p - a.p);
-        const cmp = prev.close;
-        const r1 = lvls.filter((x) => x.p >= cmp).slice(-1)[0] || lvls[2];
-        const r2 = lvls.filter((x) => x.p > r1.p).slice(-1)[0] || lvls[1];
-        const s1 = lvls.find((x) => x.p < cmp) || lvls[3];
-        const s2 = lvls.find((x) => x.p < s1.p) || lvls[4];
-        const slBuf = Math.max(15, Math.round(range * 0.22));
-        const tgHtml = [
-          `📊 <b>${sym} · PRE-MARKET LEVELS &amp; 5m PLAYBOOK</b>`,
-          `📅 <code>${dateKey}</code> · Prev Close <code>${cmp.toFixed(1)}</code> · Range <code>${Math.round(range)} pts</code>`,
-          '',
-          `<b>KEY LEVELS &amp; ZONES</b>`,
-          ...lvls.map((x) => `${x.p >= cmp ? '🔴' : '🟢'} <b>${x.id}</b> <code>${x.p}</code>  <i>(Zone ${x.p - 12}–${x.p + 12})</i>`),
-          '',
-          `<b>5-MINUTE INTRADAY PLAYBOOK</b>`,
-          `🔴 <b>SHORT · Resistance Rejection at ${r1.id}</b>`,
-          `Bearish 5m wick/close at ${r1.p} → Entry <code>${r1.p}</code> · SL <code>${r1.p + slBuf}</code> · T1 <code>${s1.p}</code>`,
-          `🟢 <b>LONG · Resistance Breakout above ${r1.id}</b>`,
-          `Clean 5m body close above ${r1.p} → Entry <code>${r1.p}</code> · SL <code>${r1.p - slBuf}</code> · T1 <code>${r2.p}</code>`,
-          `🟢 <b>LONG · Support Bounce at ${s1.id}</b>`,
-          `Bullish 5m reversal candle at ${s1.p} → Entry <code>${s1.p}</code> · SL <code>${s1.p - slBuf}</code> · T1 <code>${r1.p}</code>`,
-          `🔴 <b>SHORT · Support Breakdown below ${s1.id}</b>`,
-          `Clean 5m body close below ${s1.p} → Entry <code>${s1.p}</code> · SL <code>${s1.p + slBuf}</code> · T1 <code>${s2.p}</code>`
-        ].join('\n');
-        await dispatchNotifications(env, {
-          eventId: evId,
-          type: 'MORNING_LEVELS',
-          title: `${sym} Pre-Market Levels & 5m Playbook`,
-          body: `Spot ${cmp.toFixed(1)} | R1 ${r1.p} | S1 ${s1.p}`,
-          telegramHtml: tgHtml,
-          telegram: { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID || '' }
-        });
-        report.actions.push(`MORNING_LEVELS_SENT:${sym}`);
-      } catch (_) {}
-    }
+  // Automated Trade-List Chart PNG Briefings (works 100% closed-app!):
+  // 1) PRE-MARKET  (09:00–09:14 IST): Candlestick Chart PNG with 6 Drawn Clean Levels
+  // 2) POST-MARKET (15:35–15:55 IST): Completed Session Chart PNG showing How Levels Worked (Bounces / Rejections / Breakouts)
+  const autoChartsOn = cloudCfg?.notif?.autoChartBriefings !== false && cloudCfg?.notif?.telegramEnabled !== false;
+  const isPreMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 540 && mins <= 554;
+  const isPostMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 935 && mins <= 955;
+
+  if (autoChartsOn && isPreMarketWindow) {
+    const preRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'PRE', dateKey, force: false });
+    preRes.filter((r) => r.ok).forEach((r) => report.actions.push(`PRE_CHART_PNG_SENT:${r.sym}`));
+  }
+  if (autoChartsOn && isPostMarketWindow) {
+    const postRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'POST', dateKey, force: false });
+    postRes.filter((r) => r.ok).forEach((r) => report.actions.push(`POST_CHART_PNG_SENT:${r.sym}`));
   }
 
   if (!isMarketOpen && !manualTrigger) {
@@ -1505,7 +2027,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.6.3',
+        version: '3.7.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -1641,6 +2163,18 @@ export default {
     if (u.pathname === '/api/cloud/run-now' && request.method === 'POST') {
       const report = await runCloudBackgroundEngine(env, { manualTrigger: true });
       return new Response(JSON.stringify({ ok: true, report }), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/cloud/send-levels-charts' && request.method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      const phase = String(body.phase || u.searchParams.get('phase') || 'PRE').toUpperCase() === 'POST' ? 'POST' : 'PRE';
+      const cloudCfg = await kvGet(env, 'cloud_auto_config', { tradingInstruments: ['NIFTY', 'SENSEX'], notif: { telegramEnabled: true } });
+      if (body.chatId) cloudCfg.notif = { ...(cloudCfg.notif || {}), telegramChatId: body.chatId };
+      if (Array.isArray(body.symbols) && body.symbols.length) cloudCfg.tradingInstruments = body.symbols;
+      const dateKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+      const results = await sendCloudTradeListCharts(env, cloudCfg, { phase, dateKey, force: true });
+      const okCount = results.filter((r) => r.ok).length;
+      return new Response(JSON.stringify({ ok: okCount > 0, phase, sent: okCount, total: results.length, results }), { status: okCount > 0 ? 200 : 502, headers: cors });
     }
 
     // Upstox Free API (1-Year Analytics Token / Access Token): Save Token, Status, Quotes V3, Candles V3, Option Chain V2
