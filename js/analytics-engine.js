@@ -338,37 +338,199 @@ export function renderDailyPnLCanvas(canvas, dailySeries = []) {
   });
 }
 
-export function buildTradesCSV(trades = []) {
-  const headers = [
-    'Date (IST)', 'Trade ID', 'Instrument', 'Strategy', 'Direction',
-    'Entry', 'Exit', 'Quantity', 'Gross P&L', 'Charges', 'Net P&L', 'Exit Reason', 'Mode'
-  ];
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const fmtIST = (ts) => {
-    if (!ts) return '';
-    const d = new Date(ts + 19800000);
-    const dd = String(d.getUTCDate()).padStart(2, '0');
-    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-    const yyyy = d.getUTCFullYear();
-    const hh = String(d.getUTCHours()).padStart(2, '0');
-    const mi = String(d.getUTCMinutes()).padStart(2, '0');
-    return `${dd}-${mm}-${yyyy} ${hh}:${mi}`;
-  };
-  const rows = trades.map((t) => [
-    fmtIST(t.timestamps?.closedAt || t.timestamps?.openedAt),
-    t.tradeId,
-    t.instrument,
-    t.strategyId,
-    t.direction,
-    t.originalEntry,
-    t.exitPrice ?? '',
-    t.executedQuantity,
-    getGross(t),
-    getCharges(t),
-    getNet(t),
-    t.exitReason || t.status,
-    t.executionMode || 'PAPER'
-  ].map(esc).join(','));
+const _csvEsc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
 
-  return '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
+function _fmtCsvIST(ts, includeSec = true) {
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts + 19800000);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = d.getUTCFullYear();
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mi = String(d.getUTCMinutes()).padStart(2, '0');
+  const ss = String(d.getUTCSeconds()).padStart(2, '0');
+  return includeSec ? `${dd}-${mm}-${yyyy} ${hh}:${mi}:${ss}` : `${dd}-${mm}-${yyyy} ${hh}:${mi}`;
+}
+
+function _fmtCsvISTDate(ts) {
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts + 19800000);
+  return `${String(d.getUTCDate()).padStart(2, '0')}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${d.getUTCFullYear()}`;
+}
+
+function _fmtCsvISTTime(ts) {
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts + 19800000);
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
+}
+
+export function buildTradesCSV(trades = [], liveMarkFn = null) {
+  const headers = [
+    'Opened (IST)', 'Closed (IST)', 'Trade ID', 'Mode', 'Structure',
+    'Underlying', 'Instrument', 'Strategy', 'Direction',
+    'Entry', 'Exit / LTP', 'Qty (Exec)', 'Qty (Rem)',
+    'Spot Entry', 'Spot SL', 'Spread Legs',
+    'Gross / Live P&L', 'Charges', 'Net P&L', 'Status / Exit Reason'
+  ];
+  const rows = trades.map((t) => {
+    const isClosed = t.status === 'CLOSED';
+    const markPx = !isClosed && typeof liveMarkFn === 'function' ? liveMarkFn(t) : (t.exitPrice ?? t.lastMarkedPrice ?? '');
+    const grossVal = isClosed ? getGross(t) : (t.liveUnrealizedPnL ?? 0);
+    const chargesVal = getCharges(t);
+    const netVal = isClosed ? getNet(t) : Number((grossVal - chargesVal).toFixed(2));
+    const legsStr = Array.isArray(t.legs) && t.legs.length
+      ? t.legs.map((l) => `${l.side} ${l.strike}${l.optionType} @${l.entryPrice}->${l.exitPrice ?? l.lastLtp ?? ''}`).join(' | ')
+      : '';
+    return [
+      _fmtCsvIST(t.timestamps?.openedAt),
+      isClosed ? _fmtCsvIST(t.timestamps?.closedAt) : 'OPEN',
+      t.tradeId,
+      t.executionMode || 'PAPER',
+      t.structureType || 'SINGLE_OPT',
+      t.underlying || t.instrument,
+      t.instrument,
+      t.strategyId,
+      t.direction,
+      t.originalEntry,
+      markPx,
+      t.executedQuantity,
+      t.remainingQuantity ?? 0,
+      t.spotTracking?.spotEntry ?? t.underlyingEntryRef ?? '',
+      t.spotTracking?.currentSpotSL ?? t.currentSL ?? '',
+      legsStr,
+      grossVal,
+      chargesVal,
+      netVal,
+      t.exitReason || t.status
+    ].map(_csvEsc).join(',');
+  });
+  return '\uFEFF' + [headers.map(_csvEsc).join(','), ...rows].join('\r\n');
+}
+
+export function buildSignalsCSV(signals = [], enrichFn = null) {
+  const headers = [
+    'Signal Date (IST)', 'Candle Close (IST)', 'Entry Time (IST)',
+    'Instrument', 'Strategy', 'Setup', 'Direction', 'Tier', 'Quality',
+    'Spot Entry', 'Spot SL', 'Spot T1', 'Spot T2', 'Spot T3', 'Spot R:R',
+    'Option Contract', 'Option Live LTP', 'Option Entry (Greeks)', 'Option SL',
+    'Option T1', 'Option T2', 'Option T3', 'Est Risk/Lot (INR)',
+    'Delta', 'Gamma', 'Theta', 'IV%', 'Vol Ratio', 'OI Confirm', 'Scenario', 'Status'
+  ];
+  const rows = signals.map((s) => {
+    const closeMs = s.signalCloseTime || (s.timestamp + 300000);
+    const entryMs = s.entryTime || (closeMs + 1000);
+    const extra = typeof enrichFn === 'function' ? (enrichFn(s) || {}) : {};
+    const gk = extra.gk || null;
+    return [
+      _fmtCsvISTDate(entryMs),
+      _fmtCsvISTTime(closeMs),
+      _fmtCsvISTTime(entryMs),
+      s.instrument,
+      s.strategyId || 'SUPERTREND_PRO_V2',
+      s.setup || '',
+      s.direction,
+      s.tier || '',
+      s.quality?.label || '',
+      s.entry,
+      s.sl,
+      s.t1,
+      s.t2,
+      s.t3,
+      s.riskReward || '',
+      gk ? `${gk.leg.strike} ${gk.leg.optionType}` : `${s.refStrike || ''} ${s.optionBias || ''}`.trim(),
+      gk ? gk.ltp : '',
+      gk ? gk.optEntry : '',
+      gk ? gk.optSL : '',
+      gk ? gk.optT1 : '',
+      gk ? gk.optT2 : '',
+      gk ? gk.optT3 : '',
+      gk ? gk.estRiskPerLot : '',
+      gk ? gk.delta : '',
+      gk ? gk.gamma : '',
+      gk ? gk.theta : '',
+      gk ? gk.iv : '',
+      s.quality?.volRatio ?? '',
+      gk?.oiConfirm?.label || '',
+      extra.scenario || '',
+      extra.status || (s.confirmed ? 'CONFIRMED' : 'EARLY')
+    ].map(_csvEsc).join(',');
+  });
+  return '\uFEFF' + [headers.map(_csvEsc).join(','), ...rows].join('\r\n');
+}
+
+export function buildScorecardCSV(rows = [], periodInfo = {}) {
+  const headers = [
+    'Entry Date & Time (IST)', 'Instrument', 'Strategy', 'Setup', 'Direction', 'Tier',
+    'Spot Entry', 'Spot SL', 'Spot T1', 'Spot T2', 'Spot T3',
+    'Spot Outcome', 'Spot Exit', 'Actual Spot Pts', 'Actual R', 'Spot MFE', 'Spot MAE',
+    'Option Contract', 'DTE (d)', 'Delta', 'Theta/day',
+    'Option Entry (INR)', 'Option Exit (INR)', 'Option Gross Pts',
+    'Theta Decay (INR)', 'Charges+STT (INR)', 'Net Option P&L (INR)', 'Option ROI%',
+    'Theta Trap', 'Duration (min)'
+  ];
+  const lines = rows.map((r) => [
+    _fmtCsvIST(r.entryTime || r.timestamp),
+    r.instrument,
+    r.strategyId || 'SUPERTREND_PRO_V2',
+    r.setup,
+    r.direction,
+    r.tier,
+    r.predictedEntry,
+    r.predictedSL,
+    r.predictedT1,
+    r.predictedT2,
+    r.predictedT3,
+    r.outcome,
+    r.actualExitPrice,
+    r.actualPts,
+    r.actualR,
+    r.mfePts,
+    r.maePts,
+    r.optContract,
+    r.dteEntry,
+    r.optDelta,
+    r.optThetaDay,
+    r.optEntryPx,
+    r.optExitPx,
+    r.optGrossPts,
+    r.thetaBurnINR,
+    r.optCostsINR,
+    r.optNetINR,
+    r.optRoiPct,
+    r.isThetaTrap ? 'YES' : 'NO',
+    r.durationMin
+  ].map(_csvEsc).join(','));
+  return '\uFEFF' + [headers.map(_csvEsc).join(','), ...lines].join('\r\n');
+}
+
+export function buildExecutionLogsCSV(logs = []) {
+  const headers = ['Date & Time (IST)', 'Mode', 'Level', 'Action', 'Message'];
+  const rows = logs.map((l) => [
+    _fmtCsvIST(l.timestamp),
+    l.mode || '',
+    l.level || 'INFO',
+    l.action || '',
+    l.message || ''
+  ].map(_csvEsc).join(','));
+  return '\uFEFF' + [headers.map(_csvEsc).join(','), ...rows].join('\r\n');
+}
+
+export function buildOptionChainCSV(chain = null) {
+  if (!chain || !Array.isArray(chain.rows)) return '';
+  const headers = [
+    'Symbol', 'Expiry', 'Spot',
+    'CE OI', 'CE OI Chg', 'CE Vol', 'CE IV', 'CE Delta', 'CE Gamma', 'CE Theta', 'CE Bid', 'CE Ask', 'CE LTP',
+    'STRIKE',
+    'PE LTP', 'PE Bid', 'PE Ask', 'PE Theta', 'PE Gamma', 'PE Delta', 'PE IV', 'PE Vol', 'PE OI Chg', 'PE OI'
+  ];
+  const rows = chain.rows.map((r) => {
+    const ce = r.ce || {}, pe = r.pe || {};
+    return [
+      chain.symbol, chain.expiry, chain.spot,
+      ce.oi ?? '', ce.oiChg ?? '', ce.volume ?? '', ce.iv ?? '', ce.delta ?? '', ce.gamma ?? '', ce.theta ?? '', ce.bid ?? '', ce.ask ?? '', ce.ltp ?? '',
+      r.strike,
+      pe.ltp ?? '', pe.bid ?? '', pe.ask ?? '', pe.theta ?? '', pe.gamma ?? '', pe.delta ?? '', pe.iv ?? '', pe.volume ?? '', pe.oiChg ?? '', pe.oi ?? ''
+    ].map(_csvEsc).join(',');
+  });
+  return '\uFEFF' + [headers.map(_csvEsc).join(','), ...rows].join('\r\n');
 }

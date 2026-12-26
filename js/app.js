@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.6.0)
+// js/app.js — Institutional Workstation Controller (v3.6.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -64,7 +64,7 @@ import {
   resampleToDaily
 } from './market-data.js';
 import { WorkstationChart } from './chart-engine.js';
-import { computeAnalytics, renderEquityCanvas, renderDailyPnLCanvas, buildTradesCSV } from './analytics-engine.js';
+import { computeAnalytics, renderEquityCanvas, renderDailyPnLCanvas, buildTradesCSV, buildSignalsCSV, buildScorecardCSV, buildExecutionLogsCSV, buildOptionChainCSV } from './analytics-engine.js';
 import { DemoTradingEngine, DEMO_SCENARIOS } from './demo-engine.js';
 
 const PREFS_KEY = 'st_pro_ui_prefs_v2';
@@ -182,6 +182,8 @@ const state = {
   backtestSelectedModel: 'ATR_BASELINE',
   backtestBars: null,
   backtestCsvBars: null,
+  lastFilteredSignals: [],
+  lastScorecardResult: null,
   optionChainSymbol: 'NIFTY',
   optionChainExpiry: '',
   optionChainsBySymbol: new Map(),
@@ -339,10 +341,33 @@ function fmtISTDateTime(ts) {
   return `${dd}-${mm}-${yy} ${hh}:${mi}:${ss}`;
 }
 
+const _IST_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function fmtISTDate(ts) {
+  if (!Number.isFinite(ts)) return '--';
+  const d = new Date(ts + 19800000);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mon = _IST_MONTHS[d.getUTCMonth()];
+  const yy = String(d.getUTCFullYear()).slice(-2);
+  return `${dd} ${mon} ${yy}`;
+}
+
 function fmtISTTime(ts) {
   if (!Number.isFinite(ts)) return '--';
   const d = new Date(ts + 19800000);
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
+}
+
+function downloadFileBlob(content, filename, mimeType = 'text/csv;charset=utf-8;') {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function fmtRelativeAge(ts, refNow = Date.now()) {
@@ -1303,7 +1328,7 @@ function markAndTrailOpenTrades(symbol, ltp) {
 }
 
 async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false } = {}) {
-  if (!state.engines.supertrend || !stRes?.signals?.length || isDemoActive()) return;
+  if ((!state.engines.supertrend && !state.engines.orb930 && !state.engines.vwapPA) || !stRes?.signals?.length || isDemoActive()) return;
   const latestSig = stRes.signals[stRes.signals.length - 1];
   if (!latestSig || !latestSig.confirmed) return;
 
@@ -2386,16 +2411,17 @@ function renderDashboard() {
       </div>
     </div>`).join('');
 
-  const sigs = state.engines.supertrend ? (stRes?.signals || []).slice(-5).reverse() : [];
+  const sigs = (stRes?.signals || []).slice(-5).reverse();
   const dSigBody = document.getElementById('dash-latest-signals');
   if (!sigs.length) {
     dSigBody.innerHTML = '<tr><td colspan="6" class="muted">No confirmed signals in current dataset.</td></tr>';
   } else {
     dSigBody.innerHTML = sigs.map((s) => {
       const sc = evaluateSignalScenario(s);
+      const entMs = s.entryTime || (s.timestamp + 301000);
       return `
         <tr>
-          <td class="num">${fmtISTTime(s.timestamp)}</td>
+          <td class="num"><strong>${fmtISTDate(entMs)}</strong><div class="muted" style="font-size:10px;">${fmtISTTime(entMs)}</div></td>
           <td><strong>${s.instrument}</strong></td>
           <td><span class="badge ${s.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${s.tier} ${s.optionBias}</span></td>
           <td><span class="badge ${sc.cls}" title="${escapeHtml(sc.detail)}">${sc.label}</span></td>
@@ -2418,7 +2444,7 @@ function renderDashboard() {
       return `
         <tr>
           <td><strong>${t.instrument}</strong></td>
-          <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
+          <td><span class="badge ${t.structureType === 'SPREAD' ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear')}">${t.direction}</span></td>
           <td class="num">${t.originalEntry} / <span data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</span></td>
           <td class="num">${t.remainingQuantity}</td>
           <td class="num ${upnl >= 0 ? 'bull' : 'bear'}" data-live-upnl="${t.tradeId}" style="font-weight:700;">${fmtINR(upnl, true)}</td>
@@ -3978,6 +4004,7 @@ function renderSignals() {
   document.getElementById('btn-sig-view-table')?.classList.toggle('on', state.signalView === 'table');
   document.getElementById('btn-sig-view-cards')?.classList.toggle('on', state.signalView === 'cards');
 
+  state.lastFilteredSignals = sigs;
   const tbody = document.getElementById('signals-tbody');
   if (!sigs.length) {
     tbody.innerHTML = '<tr><td colspan="10" class="muted">No confirmed signals match the active filters.</td></tr>';
@@ -4013,8 +4040,8 @@ function renderSignals() {
       return `
         <tr>
           <td>
-            <div class="num" style="font-weight:700;">Close ${fmtISTTime(closeTimeMs).slice(0, 5)} → <span style="color:var(--accent);">Entry ${fmtISTTime(entryTimeMs)}</span></div>
-            <div class="muted" style="font-size:10px;">${fmtISTDateTime(s.timestamp).slice(0, 6)} · ${fmtRelativeAge(closeTimeMs, refNow)}</div>
+            <div class="num" style="font-weight:800;">${fmtISTDate(entryTimeMs)} <span class="muted" style="font-weight:500;font-size:10px;">(${fmtRelativeAge(closeTimeMs, refNow)})</span></div>
+            <div class="num" style="font-size:11px;margin-top:2px;">Close ${fmtISTTime(closeTimeMs).slice(0, 5)} → <strong style="color:var(--accent);">Entry ${fmtISTTime(entryTimeMs)}</strong></div>
           </td>
           <td>
             <span class="badge ${stratBadgeCls}">${stratLbl}</span> <strong>${s.instrument}</strong>
@@ -4058,7 +4085,7 @@ function renderSignals() {
             <span class="badge ${sc.cls}">${sc.label}</span>
           </div>
           <div class="muted" style="font-size:11px;margin-bottom:5px;">
-            Close <strong class="num">${fmtISTTime(closeTimeMs).slice(0, 5)}</strong> → Entry <strong class="num" style="color:var(--accent);">${fmtISTTime(entryTimeMs)} IST</strong> · ${escapeHtml(s.setup)}
+            <strong class="num" style="color:var(--text-primary);">${fmtISTDate(entryTimeMs)}</strong> · Close <strong class="num">${fmtISTTime(closeTimeMs).slice(0, 5)}</strong> → Entry <strong class="num" style="color:var(--accent);">${fmtISTTime(entryTimeMs)} IST</strong> · ${escapeHtml(s.setup)}
           </div>
           <div class="num" style="font-size:11.5px;margin-bottom:5px;">
             Spot Open <strong>${s.entry}</strong> · SL <strong class="bear">${s.sl}</strong> · T1/T2/T3 <strong class="bull">${s.t1}/${s.t2}/${s.t3}</strong>
@@ -4121,7 +4148,7 @@ function renderSignals() {
               <strong>Scenario:</strong> <span class="badge ${sc.cls}">${sc.label}</span> — ${escapeHtml(sc.detail)}
             </div>
             <div class="grid-2" style="font-size:12px;">
-              <div><span class="muted">Signal Close → Entry:</span> <strong class="num">${fmtISTTime(closeMs).slice(0, 5)} → ${fmtISTTime(entMs)} IST</strong></div>
+              <div><span class="muted">Date &amp; Close → Entry:</span> <strong class="num">${fmtISTDate(entMs)} · ${fmtISTTime(closeMs).slice(0, 5)} → ${fmtISTTime(entMs)} IST</strong></div>
               <div><span class="muted">Strategy / Setup:</span> <strong>${s.strategyId} · ${s.setup}</strong></div>
               <div><span class="muted">Spot Open Entry / SL:</span> <strong class="num">${s.entry} / ${s.sl}</strong></div>
               <div><span class="muted">Spot Targets (T1/T2/T3):</span> <strong class="num bull">${s.t1} / ${s.t2} / ${s.t3}</strong></div>
@@ -4196,6 +4223,7 @@ function renderSignals() {
       sttAndTaxesPct: activeExec().riskCfg?.sttAndTaxesPct ?? 0.0015
     });
 
+    state.lastScorecardResult = scRes;
     const pi = scRes.periodInfo;
     const sm = scRes.summary;
     const vd = scRes.verdict;
@@ -4447,7 +4475,7 @@ function renderOpenTrades() {
         <tr>
           <td><strong>${t.instrument}</strong><div class="muted" style="font-size:10px;">${t.executionMode || state.workspaceMode} · ${t.structureType === 'SPREAD' ? (t.spreadMeta?.isCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD') : 'SINGLE OPT'} · ${t.quantityMode || 'FIXED'}</div>${t.structureType === 'SPREAD' && t.legs?.length ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType}</span>`).join('')}</div>` : ''}</td>
           <td>${t.strategyId}</td>
-          <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
+          <td><span class="badge ${t.structureType === 'SPREAD' ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear')}">${t.direction}</span></td>
           <td class="num">${t.originalEntry} / ${t.averagePrice ?? t.originalEntry}</td>
           <td class="num" data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</td>
           <td class="num">${t.remainingQuantity} / ${t.executedQuantity}</td>
@@ -4491,7 +4519,7 @@ function renderOpenTrades() {
               <div>
                 <div class="flex" style="gap:5px;">
                   <strong style="font-size:13.5px;">${t.instrument}</strong>
-                  <span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span>
+                  <span class="badge ${t.structureType === 'SPREAD' ? 'b-spread' : (t.direction === 'LONG' ? 'b-bull' : 'b-bear')}">${t.direction}</span>
                   <span class="badge ${t.status === 'REVERSAL_PENDING' ? 'b-warn' : 'b-neutral'}">${t.status}</span>
                 </div>
                 <div class="muted" style="font-size:10.5px;margin-top:2px;">
@@ -4531,7 +4559,7 @@ function renderOpenTrades() {
   lBody.innerHTML = ex.executionLogs.length
     ? ex.executionLogs.slice(0, 60).map((l) => `
         <tr>
-          <td class="num muted">${fmtISTTime(l.timestamp)}</td>
+          <td class="num muted">${fmtISTDateTime(l.timestamp)}</td>
           <td><span class="badge ${l.mode === 'LIVE' ? 'b-live' : l.mode === 'DEMO' ? 'b-demo' : 'b-accent'}">${l.mode}</span></td>
           <td><span class="badge ${l.level === 'ERROR' ? 'b-bear' : l.level === 'WARN' ? 'b-warn' : 'b-neutral'}">${l.level}</span></td>
           <td><strong>${l.action}</strong></td>
@@ -4586,7 +4614,8 @@ function getFilteredHistoryTrades() {
   const mode = document.getElementById('hist-mode')?.value || 'ACTIVE';
 
   return getTradesByModeFilter(mode).filter((t) => {
-    if (strat !== 'ALL' && t.strategyId !== strat) return false;
+    if (strat === 'SPREAD_AUTO' && t.structureType !== 'SPREAD') return false;
+    else if (strat !== 'ALL' && strat !== 'SPREAD_AUTO' && t.strategyId !== strat) return false;
     const dKey = new Date((t.timestamps?.closedAt || t.timestamps?.openedAt || 0) + 19800000).toISOString().slice(0, 10);
     if (from && dKey < from) return false;
     if (to && dKey > to) return false;
@@ -4643,16 +4672,130 @@ function renderHistory() {
   });
 }
 
+const _todayStamp = () => new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+
 document.getElementById('btn-export-csv')?.addEventListener('click', () => {
   const list = getFilteredHistoryTrades();
+  if (!list.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Closed Trades', body: 'No closed trades match current filters to export.' }); return; }
   const csv = buildTradesCSV(list);
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `supertrend-pro-trades-${new Date().toISOString().slice(0, 10)}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadFileBlob(csv, `supertrend-pro-trades-${state.workspaceMode.toLowerCase()}-${_todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Trades CSV Downloaded', body: `Exported ${list.length} trade(s) with full IST dates, Greeks & charges.` });
+});
+
+document.getElementById('btn-export-trades-json')?.addEventListener('click', () => {
+  const list = getFilteredHistoryTrades();
+  const openList = activeTM().getOpenTrades();
+  const payload = {
+    exportedAtIST: fmtISTDateTime(Date.now()),
+    version: '3.6.1',
+    mode: state.workspaceMode,
+    openTrades: openList,
+    closedTrades: list
+  };
+  downloadFileBlob(JSON.stringify(payload, null, 2), `supertrend-pro-trades-${state.workspaceMode.toLowerCase()}-${_todayStamp()}.json`, 'application/json;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Trades JSON Downloaded', body: `Exported ${openList.length} open + ${list.length} closed trade(s).` });
+});
+
+document.getElementById('btn-export-full-bundle')?.addEventListener('click', () => {
+  const tm = activeTM();
+  const ex = activeExec();
+  const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
+  const payload = {
+    exportedAtIST: fmtISTDateTime(Date.now()),
+    version: '3.6.1',
+    workspaceMode: state.workspaceMode,
+    activeSymbol: state.activeSymbol,
+    openTrades: tm.getOpenTrades(),
+    closedTrades: tm.getClosedTrades(),
+    signals: stRes?.signals || [],
+    scorecard: state.lastScorecardResult || null,
+    executionLogs: ex.executionLogs || [],
+    riskConfig: ex.riskCfg,
+    strategyConfig: getActiveStrategyConfig()
+  };
+  downloadFileBlob(JSON.stringify(payload, null, 2), `supertrend-pro-full-backup-${state.workspaceMode.toLowerCase()}-${_todayStamp()}.json`, 'application/json;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Full Backup Downloaded', body: 'Saved Trades + Signals + Scorecard + Audit Logs (.json).' });
+});
+
+document.getElementById('btn-open-trades-csv')?.addEventListener('click', () => {
+  const tm = activeTM();
+  const open = tm.getOpenTrades().map((t) => {
+    const mk = getTradeMarkPrice(t);
+    return { ...t, liveUnrealizedPnL: tm.calcUnrealizedPnL(t, mk) };
+  });
+  if (!open.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Active Trades', body: 'No open positions to export right now.' }); return; }
+  const csv = buildTradesCSV(open, (t) => getTradeMarkPrice(t));
+  downloadFileBlob(csv, `supertrend-pro-open-trades-${state.workspaceMode.toLowerCase()}-${_todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Open Trades CSV Downloaded', body: `Exported ${open.length} active position(s).` });
+});
+
+document.getElementById('btn-exec-logs-csv')?.addEventListener('click', () => {
+  const logs = activeExec().executionLogs || [];
+  if (!logs.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Audit Logs', body: 'No execution events recorded yet.' }); return; }
+  const csv = buildExecutionLogsCSV(logs);
+  downloadFileBlob(csv, `supertrend-pro-audit-logs-${state.workspaceMode.toLowerCase()}-${_todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Audit Logs CSV Downloaded', body: `Exported ${logs.length} execution log entries.` });
+});
+
+document.getElementById('btn-sig-export-csv')?.addEventListener('click', () => {
+  const sigs = state.lastFilteredSignals?.length ? state.lastFilteredSignals : ((isDemoActive() ? demoEngine.lastResult?.signals : state.lastResult?.signals) || []);
+  if (!sigs.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Signals', body: 'Load 5m data first to export confirmed signals.' }); return; }
+  const tm = activeTM();
+  const csv = buildSignalsCSV(sigs, (s) => {
+    const gk = buildSignalRealOptionGreeksPreview(s);
+    const sc = evaluateSignalScenario(s);
+    const matched = tm.trades.find((t) => t.latestSignalId === s.id);
+    const status = state.rejectedSignalIds.has(s.id) ? 'REJECTED' : matched ? matched.status : (s.confirmed ? 'CONFIRMED' : 'EARLY');
+    return { gk, scenario: sc?.label || '', status };
+  });
+  downloadFileBlob(csv, `supertrend-pro-signals-${state.activeSymbol.toLowerCase()}-${_todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Signals CSV Downloaded', body: `Exported ${sigs.length} signal(s) with IST Date, Spot & Greeks Option levels.` });
+});
+
+document.getElementById('btn-sig-export-json')?.addEventListener('click', () => {
+  const sigs = state.lastFilteredSignals?.length ? state.lastFilteredSignals : ((isDemoActive() ? demoEngine.lastResult?.signals : state.lastResult?.signals) || []);
+  if (!sigs.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Signals', body: 'No signals to export.' }); return; }
+  const enriched = sigs.map((s) => {
+    const gk = buildSignalRealOptionGreeksPreview(s);
+    const closeMs = s.signalCloseTime || (s.timestamp + 300000);
+    const entryMs = s.entryTime || (closeMs + 1000);
+    return {
+      ...s,
+      signalDateIST: fmtISTDate(entryMs),
+      signalCloseIST: fmtISTDateTime(closeMs),
+      entryTimeIST: fmtISTDateTime(entryMs),
+      optionProjection: gk ? {
+        contract: `${gk.leg.strike} ${gk.leg.optionType}`,
+        source: gk.sourceTag,
+        liveLtp: gk.ltp,
+        optionEntry: gk.optEntry,
+        optionSL: gk.optSL,
+        optionT1: gk.optT1,
+        optionT2: gk.optT2,
+        optionT3: gk.optT3,
+        delta: gk.delta, gamma: gk.gamma, theta: gk.theta, iv: gk.iv,
+        oiConfirm: gk.oiConfirm?.label || ''
+      } : null
+    };
+  });
+  downloadFileBlob(JSON.stringify({ exportedAtIST: fmtISTDateTime(Date.now()), symbol: state.activeSymbol, count: enriched.length, signals: enriched }, null, 2), `supertrend-pro-signals-${state.activeSymbol.toLowerCase()}-${_todayStamp()}.json`, 'application/json;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Signals JSON Downloaded', body: `Exported ${enriched.length} signal(s) with Greeks projections.` });
+});
+
+document.getElementById('btn-sc-export-csv')?.addEventListener('click', () => {
+  const sc = state.lastScorecardResult;
+  if (!sc || !sc.rows?.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Scorecard Data', body: 'Open Prediction vs Actual with loaded 5m data first.' }); return; }
+  const csv = buildScorecardCSV(sc.rows, sc.periodInfo);
+  downloadFileBlob(csv, `supertrend-pro-scorecard-${(sc.periodInfo?.symbol || state.activeSymbol).toLowerCase()}-${sc.periodInfo?.periodFilter || 'all'}-${_todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Scorecard CSV Downloaded', body: `Exported ${sc.rows.length} Spot + Greeks Option audit rows.` });
+});
+
+document.getElementById('btn-oc-export-csv')?.addEventListener('click', () => {
+  const chain = state.optionChainsBySymbol.get(state.optionChainSymbol);
+  if (!chain || !chain.rows?.length) { showToast({ type: 'NEW_SIGNAL', title: 'No Option Chain', body: 'Load Option Chain first to export.' }); return; }
+  const csv = buildOptionChainCSV(chain);
+  downloadFileBlob(csv, `supertrend-pro-option-chain-${chain.symbol.toLowerCase()}-${chain.expiry || _todayStamp()}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Option Chain CSV Downloaded', body: `Exported ${chain.rows.length} strikes for ${chain.symbol} (${chain.expiry}).` });
 });
 
 // ---------- PAGE 6: ANALYTICS ----------
@@ -4973,7 +5116,7 @@ function renderBacktestPage() {
     } else {
       tBody.innerHTML = [...selModel.trades].reverse().map((t) => `
         <tr>
-          <td class="num">${fmtISTDateTime(t.entryTime).slice(0, 14)}</td>
+          <td class="num">${fmtISTDate(t.entryTime)} ${fmtISTTime(t.entryTime).slice(0, 5)}</td>
           <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span> <span class="muted" style="font-size:10px;">${t.setup}</span></td>
           <td class="num">${t.entry}</td>
           <td class="num bear">${t.initialSL}</td>
@@ -5250,8 +5393,8 @@ function renderPaperPage() {
   const open = tradeManager.getOpenTrades().filter((t) => (t.executionMode || 'PAPER') === 'PAPER');
   const closed = tradeManager.getClosedTrades().filter((t) => (t.executionMode || 'PAPER') === 'PAPER');
   const realPnL = closed.reduce((s, t) => s + (t.netPnL ?? t.realizedPnL ?? 0), 0);
-  const unreal = open.reduce((s, t) => s + tradeManager.calcUnrealizedPnL(t, state.marketQuotes.get(t.instrument)?.ltp ?? t.originalEntry), 0);
-  const usedMargin = open.reduce((s, t) => s + (t.originalEntry * t.remainingQuantity), 0);
+  const unreal = open.reduce((s, t) => s + tradeManager.calcUnrealizedPnL(t, getTradeMarkPrice(t)), 0);
+  const usedMargin = open.reduce((s, t) => s + (t.structureType === 'SPREAD' ? (Number(t.spreadMeta?.estHedgedMargin) || (t.originalEntry * t.remainingQuantity)) : (t.originalEntry * t.remainingQuantity)), 0);
   const bal = execEngine.riskCfg.availableCapital + realPnL;
 
   document.getElementById('paper-kpi-strip').innerHTML = [
@@ -5274,7 +5417,7 @@ function renderPaperPage() {
   const orders = Array.from(execEngine.paperAdapter.orders.values()).sort((a, b) => b.timestamp - a.timestamp);
   document.getElementById('paper-orders-tbody').innerHTML = orders.length ? orders.slice(0, 25).map((o) => `
     <tr>
-      <td class="num">${fmtISTTime(o.timestamp)}</td>
+      <td class="num">${fmtISTDateTime(o.timestamp)}</td>
       <td class="num">${o.orderId.slice(-10)}</td>
       <td><strong>${o.symbol}</strong></td>
       <td><span class="badge ${o.side === 'BUY' ? 'b-bull' : 'b-bear'}">${o.side}</span></td>
@@ -5471,7 +5614,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.6.0)',
+    'Complete Operations & User Manual (v3.6.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5481,7 +5624,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { evaluateSupertrendStrategy, computeChartIndicators } from '../js/strategy-supertrend.js';
 import { CentralTradeManager } from '../js/trade-manager.js';
 import { UnifiedExecutionEngine } from '../js/execution-engine.js';
-import { computeAnalytics, buildTradesCSV } from '../js/analytics-engine.js';
+import { computeAnalytics, buildTradesCSV, buildSignalsCSV, buildScorecardCSV, buildExecutionLogsCSV, buildOptionChainCSV } from '../js/analytics-engine.js';
 import { DemoTradingEngine, generateScenarioBars } from '../js/demo-engine.js';
 import { getInstrumentBySymbol, resampleToHTF, parseTradingViewCSV } from '../js/market-data.js';
 import { SoundEngine, SOUND_PACKS } from '../js/sound-engine.js';
@@ -355,7 +355,18 @@ assert.ok(projLive.sl < projLive.optionEntry && projLive.t1 > projLive.optionEnt
 const projShifted = projectOptionLevelsFromSpot({ spotEntry: 25760, spotSL: 25700, spotT1: 25820, spotT2: 25880, spotT3: 25940, currentSpot: 25800, optionLeg: sampleCeLeg, lotSize: 65, side: 'BUY' });
 assert.ok(projShifted.optionEntry < 160, 'When given Spot Entry is 40pts below live Spot, Greeks-projected CE Option Entry must adjust lower from live LTP');
 
-console.log('ALL v3.6.0 REDESIGN TESTS PASSED');
+// 23. Verify v3.6.1 Signals/Scorecard/Trades/Logs/OptionChain CSV Exporters with Full IST Dates
+const sigCsv = buildSignalsCSV(stDemo.signals.slice(0, 3));
+assert.ok(sigCsv.includes('Signal Date (IST)') && sigCsv.includes('Option Entry (Greeks)'), 'Signals CSV must include full IST Date & Greeks columns');
+const scCsv = buildScorecardCSV(scGreeksSingle.rows.slice(0, 3), scGreeksSingle.periodInfo);
+assert.ok(scCsv.includes('Entry Date & Time (IST)') && scCsv.includes('Net Option P&L (INR)'), 'Scorecard CSV must include Date & Net Option P&L');
+const ocCsv = buildOptionChainCSV(estChain);
+assert.ok(ocCsv.includes('CE Delta') && ocCsv.includes('PE Delta'), 'Option Chain CSV must export full Call/Put Greeks');
+const logCsv = buildExecutionLogsCSV([{ timestamp: Date.now(), mode: 'PAPER', level: 'INFO', action: 'TEST', message: 'OK' }]);
+assert.ok(logCsv.includes('Date & Time (IST)'), 'Execution logs CSV must include Date & Time');
+
+console.log('ALL v3.6.1 REDESIGN TESTS PASSED');
+
 
 
 

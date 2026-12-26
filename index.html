@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.6.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.6.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.6.1" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.6.1" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.6.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.6.1) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.6.0</div>
+        <div class="splash-sub">AUTO TRADER · v3.6.1</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.6.0</span>
+          <span class="num">v3.6.1</span>
         </div>
       </div>
     </aside>
@@ -531,6 +531,7 @@
             <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper</button>
             <button id="btn-oc-strategy" class="oc-chip-btn">◈ Spread Builder (<span id="oc-basket-count">0</span>)</button>
             <button id="btn-oc-spread-toggle" class="oc-chip-btn active" title="Toggle Auto-Spread Engine ON/OFF">Auto-Spread: ON</button>
+            <button id="btn-oc-export-csv" class="oc-chip-btn" title="Download current Option Chain &amp; Greeks as CSV">↓ Chain CSV</button>
             <span id="oc-updated-meta" class="num muted" style="font-size:10.5px;margin-left:auto;white-space:nowrap;">--</span>
           </div>
         </div>
@@ -621,6 +622,8 @@
             </button>
             <button class="chip-toggle on" id="btn-sig-view-table">Table</button>
             <button class="chip-toggle" id="btn-sig-view-cards">Cards</button>
+            <button class="btn btn-sm btn-ghost" id="btn-sig-export-csv" title="Download Confirmed Signals with Date, Spot &amp; Greeks Option Levels (.csv)">↓ Signals CSV</button>
+            <button class="btn btn-sm btn-ghost" id="btn-sig-export-json" title="Download Confirmed Signals (.json)">↓ JSON</button>
           </div>
         </div>
 
@@ -644,7 +647,7 @@
               <table>
                 <thead>
                   <tr>
-                    <th>Close → Entry (IST)</th><th>Strategy / Setup</th><th>Dir / Tier</th>
+                    <th>Date &amp; Close → Entry (IST)</th><th>Strategy / Setup</th><th>Dir / Tier</th>
                     <th>Scenario</th><th>Real Option &amp; Greeks</th>
                     <th>Spot Open / LTP</th><th>Spot SL &amp; T1–T3</th><th>Option Entry / SL / T1–T3 (Greeks)</th>
                     <th>Status</th><th>Actions</th>
@@ -700,6 +703,7 @@
                   <option value="3">3 Lots</option>
                   <option value="5">5 Lots</option>
                 </select>
+                <button id="btn-sc-export-csv" class="btn btn-sm btn-ghost" title="Download Prediction vs Actual Scorecard (.csv)">↓ Scorecard CSV</button>
                 <span id="sc-autoload-status" class="badge b-neutral hidden" style="font-size:10.5px;">Loading…</span>
               </div>
             </div>
@@ -768,7 +772,7 @@
         <div class="panel" style="margin-bottom:10px;">
           <div class="panel-hdr">
             <span class="panel-title">Active Positions</span>
-            <span id="open-trades-count" class="muted" style="font-size:11.5px;">0 open</span>
+            <div class="flex" style="gap:6px;"><span id="open-trades-count" class="muted" style="font-size:11.5px;">0 open</span><button id="btn-open-trades-csv" class="btn btn-sm btn-ghost" title="Download Active Open Trades (.csv)">↓ Open Trades CSV</button></div>
           </div>
           <div id="open-trades-table-wrap" class="table-wrap">
             <table>
@@ -788,11 +792,11 @@
         <div class="panel">
           <div class="panel-hdr">
             <span class="panel-title">Execution, Reversal State Machine &amp; Audit Logs</span>
-            <span class="muted" style="font-size:11px;">Real-time chronological audit trail</span>
+            <div class="flex" style="gap:6px;"><span class="muted" style="font-size:11px;">Real-time chronological audit trail</span><button id="btn-exec-logs-csv" class="btn btn-sm btn-ghost" title="Download Execution &amp; Audit Logs (.csv)">↓ Logs CSV</button></div>
           </div>
           <div class="table-wrap" style="max-height:260px;overflow-y:auto;">
             <table>
-              <thead><tr><th>Time (IST)</th><th>Mode</th><th>Level</th><th>Action</th><th>Details</th></tr></thead>
+              <thead><tr><th>Date &amp; Time (IST)</th><th>Mode</th><th>Level</th><th>Action</th><th>Details</th></tr></thead>
               <tbody id="exec-logs-tbody"></tbody>
             </table>
           </div>
@@ -808,7 +812,9 @@
           </div>
           <div class="flex">
             <button id="btn-hist-clear-mode" class="btn btn-sm btn-bear">Clear Selected Mode</button>
-            <button id="btn-export-csv" class="btn btn-sm">Export CSV (UTF-8)</button>
+            <button id="btn-export-csv" class="btn btn-sm">↓ Trades CSV</button>
+            <button id="btn-export-trades-json" class="btn btn-sm btn-ghost">↓ Trades JSON</button>
+            <button id="btn-export-full-bundle" class="btn btn-sm btn-ghost" title="Download All Trades + Signals + Execution Logs (.json)">↓ Full Backup</button>
           </div>
         </div>
 
@@ -820,6 +826,10 @@
             <select id="hist-strategy" class="sel sel-sm">
               <option value="ALL">All Strategies</option>
               <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+              <option value="ORB_930_935">09:30–09:35 ORB</option>
+              <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+              <option value="OPTION_CHAIN_GREEKS">Option Chain Greeks</option>
+              <option value="SPREAD_AUTO">Option Spreads (All)</option>
               <option value="CLEAN_LEVELS_INTRADAY">Clean Levels Intraday</option>
               <option value="CLEAN_LEVELS_SWING">Clean Levels Swing</option>
             </select>
@@ -1795,6 +1805,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.6.0"></script>
+  <script type="module" src="./js/app.js?v=3.6.1"></script>
 </body>
 </html>
