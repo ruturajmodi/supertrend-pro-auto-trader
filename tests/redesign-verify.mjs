@@ -386,7 +386,7 @@ const preCap = buildChartTelegramCaption({ phase: 'PRE', symbol: 'NIFTY', name: 
 const postCap = buildChartTelegramCaption({ phase: 'POST', symbol: 'NIFTY', name: 'NIFTY 50', spot: 25390, prevClose: 25312, levels: demoCL.levels, analysis: reactOut });
 assert.ok(preCap.includes('PRE-MARKET CHART') && postCap.includes('POST-MARKET LEVELS REVIEW'), 'Chart captions must format PRE & POST market Telegram briefings');
 
-// 26. Verify v3.8.0 Anchored Black-Scholes Option S/R from Spot Clean Levels (CE & PE Inversion + Theta Shift + OI Confluence)
+// 26. Verify v3.8.1 Anchored Black-Scholes Option S/R from Spot Clean Levels (CE & PE Inversion + Theta Shift + OI Confluence)
 const atmRowV38 = estChain.rows.find((r) => r.strike === estChain.atmStrike) || estChain.rows[Math.floor(estChain.rows.length / 2)];
 const ceSR = computeOptionSRFromSpotLevels({ spotLevels: demoCL.levels, optionLeg: atmRowV38.ce, spot: estChain.spot, dteDays: estChain.dteDays, thetaShiftMins: 0 });
 const peSR = computeOptionSRFromSpotLevels({ spotLevels: demoCL.levels, optionLeg: atmRowV38.pe, spot: estChain.spot, dteDays: estChain.dteDays, thetaShiftMins: 0 });
@@ -402,7 +402,7 @@ assert.ok(srStrikeMap instanceof Map && srStrikeMap.size > 0, 'Spot S/R must map
 const srCsv = buildOptionSRCSV(ceSR, peSR, 'NIFTY', estChain.expiry);
 assert.ok(srCsv.includes('Option Role') && srCsv.includes('Mapped Spot Level'), 'Option S/R CSV must export complete CE & PE mapped levels');
 
-console.log('ALL v3.8.0 REDESIGN TESTS PASSED');
+console.log('ALL v3.8.1 REDESIGN TESTS PASSED');
 
 
 

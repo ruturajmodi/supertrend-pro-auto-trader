@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.8.0)
+// js/app.js — Institutional Workstation Controller (v3.8.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -3558,32 +3558,12 @@ function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false }
   }
   if (updEl) updEl.textContent = `${fmtISTTime(chain.fetchedAt)} IST`;
 
-  
-document.getElementById('btn-oc-sr-toggle')?.addEventListener('click', () => {
-  state.ocShowSR = !state.ocShowSR;
-  renderOptionChainSRPanel(state.optionChainSymbol || 'NIFTY', state.optionChainsBySymbol.get(state.optionChainSymbol || 'NIFTY'));
-});
-document.querySelectorAll('[data-oc-sr-theta]').forEach((b) => {
-  b.addEventListener('click', () => {
-    state.ocSrThetaMins = Number(b.dataset.ocSrTheta) || 0;
-    renderOptionChainSRPanel(state.optionChainSymbol || 'NIFTY', state.optionChainsBySymbol.get(state.optionChainSymbol || 'NIFTY'));
-  });
-});
-document.getElementById('btn-oc-sr-csv')?.addEventListener('click', () => {
-  const { ce, pe } = state.ocSrLastPair || {};
-  if (!ce && !pe) { showToast({ type: 'NEW_SIGNAL', title: 'No Option S/R', body: 'Load Option Chain & Spot S/R first.' }); return; }
-  const sym = state.optionChainSymbol || 'NIFTY';
-  const ch = state.optionChainsBySymbol.get(sym);
-  const csv = buildOptionSRCSV(ce, pe, sym, ch?.expiry || '');
-  downloadFileBlob(csv, `${sym.toLowerCase()}-option-sr-levels-${new Date(Date.now() + 19800000).toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8;');
-  showToast({ type: 'ENTRY', title: 'Option S/R CSV Saved', body: `Exported anchored Option S/R levels for ${sym} CE & PE.` });
-});
-
-document.querySelectorAll('[data-oc-idx]').forEach((b) => b.classList.toggle('active', b.dataset.ocIdx === sym));
+  document.querySelectorAll('[data-oc-idx]').forEach((b) => b.classList.toggle('active', b.dataset.ocIdx === sym));
   const rngSel = document.getElementById('oc-strike-range');
   if (rngSel) rngSel.value = String(state.ocStrikesEachSide || 10);
 
   const an = chain.analytics || {};
+  const refSpot = Number.isFinite(liveSpot) ? liveSpot : chain.spot;
   const spotCLPack = getSpotCleanLevelsForSymbol(sym);
   if (!spotCLPack) ensureSpotCleanLevelsForSymbol(sym);
   const spotSrByStrike = spotCLPack?.levels?.length
@@ -3626,7 +3606,6 @@ document.querySelectorAll('[data-oc-idx]').forEach((b) => b.classList.toggle('ac
   const colsPut = cust.columns.map(getOcColDef);
   const colsCall = [...colsPut].reverse(); // Mirrored: LTP sits closest to center Strike!
   const maxRowOI = Math.max(1, an.maxRowOI || 1);
-  const refSpot = Number.isFinite(liveSpot) ? liveSpot : chain.spot;
 
   // Render Permanently Fixed Pinned Headers ABOVE #oc-vscroll (never scrolls off-screen!)
   const hdrCallInner = document.getElementById('oc-hdr-call-inner');
@@ -5950,7 +5929,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.8.0)',
+    'Complete Operations & User Manual (v3.8.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5960,7 +5939,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.8.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.8.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6541,6 +6520,26 @@ document.querySelectorAll('[data-oc-preset]').forEach((b) => {
     saveUIPrefs();
     renderOptionChainPage({ centerOnSpot: false, preserveVScroll: true });
   });
+});
+
+document.getElementById('btn-oc-sr-toggle')?.addEventListener('click', () => {
+  state.ocShowSR = !state.ocShowSR;
+  renderOptionChainSRPanel(state.optionChainSymbol || 'NIFTY', state.optionChainsBySymbol.get(state.optionChainSymbol || 'NIFTY'));
+});
+document.querySelectorAll('[data-oc-sr-theta]').forEach((b) => {
+  b.addEventListener('click', () => {
+    state.ocSrThetaMins = Number(b.dataset.ocSrTheta) || 0;
+    renderOptionChainSRPanel(state.optionChainSymbol || 'NIFTY', state.optionChainsBySymbol.get(state.optionChainSymbol || 'NIFTY'));
+  });
+});
+document.getElementById('btn-oc-sr-csv')?.addEventListener('click', () => {
+  const { ce, pe } = state.ocSrLastPair || {};
+  if (!ce && !pe) { showToast({ type: 'NEW_SIGNAL', title: 'No Option S/R', body: 'Load Option Chain & Spot S/R first.' }); return; }
+  const sym = state.optionChainSymbol || 'NIFTY';
+  const ch = state.optionChainsBySymbol.get(sym);
+  const csv = buildOptionSRCSV(ce, pe, sym, ch?.expiry || '');
+  downloadFileBlob(csv, `${sym.toLowerCase()}-option-sr-levels-${new Date(Date.now() + 19800000).toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8;');
+  showToast({ type: 'ENTRY', title: 'Option S/R CSV Saved', body: `Exported anchored Option S/R levels for ${sym} CE & PE.` });
 });
 
 document.getElementById('oc-symbol')?.addEventListener('change', (e) => {
@@ -7173,7 +7172,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.8.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.8.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
