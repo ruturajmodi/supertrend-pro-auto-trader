@@ -798,3 +798,207 @@ export function projectOptionLevelsFromSpot({
     }
   };
 }
+
+/**
+ * Accurate Non-Linear Option Support & Resistance (S/R) Calculator Mapped from Spot S/R (`Clean Levels L6–L1`).
+ * Uses Anchored Full Black-Scholes Repricing against real live Upstox LTP + Live IV + DTE:
+ *   OptPrice(L_k) = LiveLTP + [ BS(L_k, K, T_adj, IV_live) - BS(Spot_live, K, T, IV_live) ]
+ * - Exact 0-offset match to live market LTP at current Spot
+ * - Preserves full Delta + Gamma curvature across 100–400pt moves (never drifts linearly or goes negative)
+ * - Automatically inverts CE vs PE (Spot Resistance -> CE Resistance / PE Support; Spot Support -> CE Support / PE Resistance)
+ * - Supports optional intraday Theta time-shift (`thetaShiftMins`: 0, 30, 60 mins)
+ */
+export function computeOptionSRFromSpotLevels({
+  spotLevels = [],
+  optionLeg = null,
+  spot = null,
+  dteDays = 3,
+  thetaShiftMins = 0,
+  fallbackIvPct = 14.5
+}) {
+  if (!optionLeg || !Array.isArray(spotLevels) || !spotLevels.length) return null;
+  const S = Number(spot);
+  const K = Number(optionLeg.strike);
+  const liveLtp = Number(optionLeg.ltp);
+  const optType = String(optionLeg.optionType || 'CE').toUpperCase() === 'PE' ? 'PE' : 'CE';
+
+  if (!Number.isFinite(S) || S <= 0 || !Number.isFinite(K) || K <= 0 || !Number.isFinite(liveLtp) || liveLtp <= 0) {
+    return null;
+  }
+
+  const dteNow = Math.max(0.08, Number(dteDays) || 2);
+  const shiftDayFrac = Math.max(0, Number(thetaShiftMins) || 0) / 375;
+  const dteTarget = Math.max(0.03, dteNow - Math.min(dteNow * 0.75, shiftDayFrac));
+
+  // Anchor to live Upstox IV if present and sensible; otherwise solve exact IV directly from live LTP!
+  let ivLive = Number(optionLeg.iv);
+  if (!Number.isFinite(ivLive) || ivLive < 4 || ivLive > 160) {
+    ivLive = solveImpliedVolatility({ marketPrice: liveLtp, spot: S, strike: K, dteDays: dteNow, optionType: optType });
+    if (!Number.isFinite(ivLive) || ivLive < 4) ivLive = Math.max(7, Number(fallbackIvPct) || 14.5);
+  }
+
+  const bsAtSpot = calcBlackScholesGreeks({ spot: S, strike: K, dteDays: dteNow, ivPct: ivLive, optionType: optType });
+  const intrinsicAt = (spotPx) => (optType === 'CE' ? Math.max(0, spotPx - K) : Math.max(0, K - spotPx));
+
+  const priceAtSpot = (targetSpot) => {
+    const tS = Number(targetSpot);
+    if (!Number.isFinite(tS) || tS <= 0) return liveLtp;
+    const bsTarget = calcBlackScholesGreeks({ spot: tS, strike: K, dteDays: dteTarget, ivPct: ivLive, optionType: optType });
+    const anchored = liveLtp + (bsTarget.price - bsAtSpot.price);
+    const floorPx = Math.max(0.5, intrinsicAt(tS));
+    return Number(Math.max(floorPx, anchored).toFixed(2));
+  };
+
+  const mapped = spotLevels.map((lv) => {
+    const pMid = priceAtSpot(lv.price);
+    const pA = priceAtSpot(lv.low ?? lv.price);
+    const pB = priceAtSpot(lv.high ?? lv.price);
+    const optLow = Number(Math.min(pA, pB, pMid).toFixed(2));
+    const optHigh = Number(Math.max(pA, pB, pMid).toFixed(2));
+    const diffRs = Number((pMid - liveLtp).toFixed(2));
+    const diffPct = liveLtp > 0 ? Number(((diffRs / liveLtp) * 100).toFixed(1)) : 0;
+    const spotDistPts = Number((Number(lv.price) - S).toFixed(1));
+    return {
+      spotId: lv.id,
+      spotPrice: Number(lv.price),
+      spotLow: Number(lv.low ?? lv.price),
+      spotHigh: Number(lv.high ?? lv.price),
+      spotDistPts,
+      optPrice: pMid,
+      optLow,
+      optHigh,
+      diffRs,
+      diffPct,
+      isResistance: pMid >= liveLtp
+    };
+  });
+
+  // Sort strictly High Option Price -> Low Option Price (Resistance on top, Support below!)
+  mapped.sort((a, b) => b.optPrice - a.optPrice);
+
+  const resistances = mapped.filter((x) => x.optPrice >= liveLtp); // High -> Low
+  const supports = mapped.filter((x) => x.optPrice < liveLtp);     // High -> Low
+
+  // Assign intuitive OPT R1 (nearest above), R2, R3 and OPT S1 (nearest below), S2, S3
+  const resCount = resistances.length;
+  resistances.forEach((x, idx) => { x.optRole = `OPT R${resCount - idx}`; });
+  supports.forEach((x, idx) => { x.optRole = `OPT S${idx + 1}`; });
+
+  const nearestResistance = resistances.length ? resistances[resistances.length - 1] : null;
+  const secondResistance = resistances.length >= 2 ? resistances[resistances.length - 2] : null;
+  const thirdResistance = resistances.length >= 3 ? resistances[resistances.length - 3] : null;
+  const nearestSupport = supports.length ? supports[0] : null;
+  const secondSupport = supports.length >= 2 ? supports[1] : null;
+
+  return {
+    tradingSymbol: optionLeg.tradingSymbol || `${K}${optType}`,
+    strike: K,
+    optionType: optType,
+    spot: S,
+    liveLtp,
+    delta: Number.isFinite(Number(optionLeg.delta)) ? Number(optionLeg.delta) : bsAtSpot.delta,
+    gamma: Number.isFinite(Number(optionLeg.gamma)) ? Number(optionLeg.gamma) : bsAtSpot.gamma,
+    theta: Number.isFinite(Number(optionLeg.theta)) ? Number(optionLeg.theta) : bsAtSpot.theta,
+    iv: Number(ivLive.toFixed(1)),
+    dteDays: dteNow,
+    thetaShiftMins: Number(thetaShiftMins) || 0,
+    levels: mapped,
+    resistances,
+    supports,
+    nearestResistance,
+    secondResistance,
+    thirdResistance,
+    nearestSupport,
+    secondSupport
+  };
+}
+
+/**
+ * Fast O(1) mapping of Spot Clean Levels (L6–L1) onto matching Option Chain strikes + OI Wall Confluence detection.
+ * Returns Map<strikeNumber, { levelIds, isRes, isSup, isConfluence, badgeText, badgeCls, tooltip }>
+ */
+export function mapSpotSRToOptionChainStrikes(spotLevels = [], chainRows = [], spot = null, strikeStep = 50, analytics = {}) {
+  const out = new Map();
+  if (!Array.isArray(spotLevels) || !spotLevels.length || !Array.isArray(chainRows) || !chainRows.length) return out;
+
+  const refSpot = Number(spot);
+  const step = Math.max(10, Number(strikeStep) || 50);
+  const maxDist = step * 0.55;
+  const maxCallWall = Number(analytics?.maxCallWall);
+  const maxPutWall = Number(analytics?.maxPutWall);
+
+  for (const lv of spotLevels) {
+    const p = Number(lv.price);
+    if (!Number.isFinite(p)) continue;
+    // Find nearest strike row in the visible chain
+    let bestRow = null, bestDiff = Infinity;
+    for (const r of chainRows) {
+      const d = Math.abs(r.strike - p);
+      if (d < bestDiff) { bestDiff = d; bestRow = r; }
+    }
+    if (!bestRow || bestDiff > maxDist) continue;
+
+    const isRes = Number.isFinite(refSpot) ? p >= refSpot : ['L4', 'L5', 'L6'].includes(lv.id);
+    const existing = out.get(bestRow.strike);
+    if (existing) {
+      if (!existing.levelIds.includes(lv.id)) existing.levelIds.push(lv.id);
+      existing.spotPrices.push(p);
+    } else {
+      out.set(bestRow.strike, {
+        strike: bestRow.strike,
+        levelIds: [lv.id],
+        spotPrices: [p],
+        isRes,
+        isSup: !isRes
+      });
+    }
+  }
+
+  // Finalize badge labels & detect Spot S/R + OI Wall Institutional Confluence!
+  for (const [strike, item] of out.entries()) {
+    const lbl = item.levelIds.join('/');
+    const hasCallWall = Number.isFinite(maxCallWall) && strike === maxCallWall;
+    const hasPutWall = Number.isFinite(maxPutWall) && strike === maxPutWall;
+
+    if (item.isRes && hasCallWall) {
+      item.isConfluence = true;
+      item.badgeText = `★ ${lbl}+OI RES`;
+      item.badgeCls = 'oc-tag-conf-res';
+      item.tooltip = `High-Confluence Resistance: Spot ${lbl} (${item.spotPrices.join(', ')}) aligns with Max Call OI Wall at ${strike}`;
+    } else if (item.isSup && hasPutWall) {
+      item.isConfluence = true;
+      item.badgeText = `★ ${lbl}+OI SUP`;
+      item.badgeCls = 'oc-tag-conf-sup';
+      item.tooltip = `High-Confluence Support: Spot ${lbl} (${item.spotPrices.join(', ')}) aligns with Max Put OI Wall at ${strike}`;
+    } else {
+      item.isConfluence = false;
+      item.badgeText = `${lbl} ${item.isRes ? 'RES' : 'SUP'}`;
+      item.badgeCls = item.isRes ? 'oc-tag-spot-res' : 'oc-tag-spot-sup';
+      item.tooltip = `Spot Clean Level ${lbl} @ ${item.spotPrices.join(', ')}`;
+    }
+  }
+  return out;
+}
+
+export function buildOptionSRCSV(ceSR = null, peSR = null, symbol = 'NIFTY', expiry = '') {
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const headers = [
+    'Underlying', 'Expiry', 'Spot', 'Option Contract', 'Type', 'Strike',
+    'Live Option LTP', 'Delta', 'IV%', 'Theta Shift (min)',
+    'Option Role', 'Option Level (INR)', 'Option Zone Low', 'Option Zone High',
+    'Move vs LTP (INR)', 'Move vs LTP (%)', 'Mapped Spot Level', 'Spot Price'
+  ];
+  const rows = [];
+  for (const sr of [ceSR, peSR]) {
+    if (!sr || !Array.isArray(sr.levels)) continue;
+    for (const lv of sr.levels) {
+      rows.push([
+        symbol, expiry, sr.spot, sr.tradingSymbol, sr.optionType, sr.strike,
+        sr.liveLtp, sr.delta, sr.iv, sr.thetaShiftMins,
+        lv.optRole, lv.optPrice, lv.optLow, lv.optHigh,
+        lv.diffRs, lv.diffPct, lv.spotId, lv.spotPrice
+      ].map(esc).join(','));
+    }
+  }
+  return '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
+}

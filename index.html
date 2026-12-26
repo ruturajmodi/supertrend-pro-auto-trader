@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.7</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.8</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.7.1" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.7.1" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.8.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.8.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.7.1) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.8.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.7.1</div>
+        <div class="splash-sub">AUTO TRADER · v3.8.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.7.1</span>
+          <span class="num">v3.8.0</span>
         </div>
       </div>
     </aside>
@@ -535,6 +535,7 @@
               <button class="oc-pill-tab" data-oc-preset="DEPTH_BUILDUP">Depth &amp; Buildup</button>
             </div>
             <button id="btn-oc-analytics-toggle" class="oc-chip-btn active">Analytics</button>
+            <button id="btn-oc-sr-toggle" class="oc-chip-btn active" title="Toggle Accurate Option S/R Ladder mapped from Spot Clean Levels (L6–L1)">⌖ Option S/R</button>
             <button id="btn-oc-scalper" class="oc-chip-btn">⚡ Scalper</button>
             <button id="btn-oc-strategy" class="oc-chip-btn">◈ Spread Builder (<span id="oc-basket-count">0</span>)</button>
             <button id="btn-oc-spread-toggle" class="oc-chip-btn active" title="Toggle Auto-Spread Engine ON/OFF">Auto-Spread: ON</button>
@@ -546,6 +547,24 @@
         <div id="oc-analytics-wrap" style="margin-bottom:8px;">
           <div class="oc-summary-ribbon" id="oc-kpi-strip"></div>
           <div id="oc-greeks-reco" class="panel row" style="padding:6px 10px;font-size:11.5px;"></div>
+        </div>
+
+        <!-- OPTION CHAIN S/R LADDER (MAPPED FROM SPOT CLEAN LEVELS VIA ANCHORED FULL BLACK-SCHOLES) -->
+        <div id="oc-sr-panel" class="oc-sr-panel">
+          <div class="oc-sr-hdr">
+            <div class="flex" style="gap:6px;flex-wrap:wrap;">
+              <strong style="font-size:12.5px;">⌖ Option S/R Levels (from Spot Clean Levels)</strong>
+              <span id="oc-sr-meta" class="badge b-neutral" style="font-size:10px;">Awaiting Spot S/R</span>
+            </div>
+            <div class="flex" style="gap:5px;flex-wrap:wrap;">
+              <span class="muted" style="font-size:10.5px;font-weight:700;">Theta Shift:</span>
+              <button class="oc-pill-tab active" data-oc-sr-theta="0">Now (0m)</button>
+              <button class="oc-pill-tab" data-oc-sr-theta="30">+30m</button>
+              <button class="oc-pill-tab" data-oc-sr-theta="60">+60m</button>
+              <button id="btn-oc-sr-csv" class="btn btn-sm btn-ghost" title="Export Option S/R Levels CSV">↓ S/R CSV</button>
+            </div>
+          </div>
+          <div id="oc-sr-grid" class="oc-sr-grid"></div>
         </div>
 
         <!-- DESKTOP (PC) UNIFIED FULL-WIDTH OPTION CHAIN TABLE -->
@@ -1836,6 +1855,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.7.1"></script>
+  <script type="module" src="./js/app.js?v=3.8.0"></script>
 </body>
 </html>

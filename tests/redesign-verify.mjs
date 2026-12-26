@@ -386,7 +386,24 @@ const preCap = buildChartTelegramCaption({ phase: 'PRE', symbol: 'NIFTY', name: 
 const postCap = buildChartTelegramCaption({ phase: 'POST', symbol: 'NIFTY', name: 'NIFTY 50', spot: 25390, prevClose: 25312, levels: demoCL.levels, analysis: reactOut });
 assert.ok(preCap.includes('PRE-MARKET CHART') && postCap.includes('POST-MARKET LEVELS REVIEW'), 'Chart captions must format PRE & POST market Telegram briefings');
 
-console.log('ALL v3.7.1 REDESIGN TESTS PASSED');
+// 26. Verify v3.8.0 Anchored Black-Scholes Option S/R from Spot Clean Levels (CE & PE Inversion + Theta Shift + OI Confluence)
+const atmRowV38 = estChain.rows.find((r) => r.strike === estChain.atmStrike) || estChain.rows[Math.floor(estChain.rows.length / 2)];
+const ceSR = computeOptionSRFromSpotLevels({ spotLevels: demoCL.levels, optionLeg: atmRowV38.ce, spot: estChain.spot, dteDays: estChain.dteDays, thetaShiftMins: 0 });
+const peSR = computeOptionSRFromSpotLevels({ spotLevels: demoCL.levels, optionLeg: atmRowV38.pe, spot: estChain.spot, dteDays: estChain.dteDays, thetaShiftMins: 0 });
+assert.ok(ceSR && ceSR.levels.length === 6 && ceSR.levels[0].optPrice > ceSR.levels[5].optPrice, 'CE Option S/R must map all 6 Spot levels sorted High -> Low');
+assert.ok(peSR && peSR.levels.length === 6 && peSR.levels[0].optPrice > peSR.levels[5].optPrice, 'PE Option S/R must invert cleanly (low Spot = high PE price)');
+assert.ok(ceSR.levels[0].spotPrice > ceSR.levels[5].spotPrice && peSR.levels[0].spotPrice < peSR.levels[5].spotPrice, 'CE Resistance maps to higher Spot while PE Resistance maps to lower Spot');
+
+const ceSR60 = computeOptionSRFromSpotLevels({ spotLevels: demoCL.levels, optionLeg: atmRowV38.ce, spot: estChain.spot, dteDays: estChain.dteDays, thetaShiftMins: 60 });
+assert.ok(ceSR60.levels[0].optPrice <= ceSR.levels[0].optPrice, '+60m Theta shift must reduce projected option price realistically');
+
+const srStrikeMap = mapSpotSRToOptionChainStrikes(demoCL.levels, estChain.rows, estChain.spot, 50, estChain.analytics);
+assert.ok(srStrikeMap instanceof Map && srStrikeMap.size > 0, 'Spot S/R must map onto Option Chain strikes');
+const srCsv = buildOptionSRCSV(ceSR, peSR, 'NIFTY', estChain.expiry);
+assert.ok(srCsv.includes('Option Role') && srCsv.includes('Mapped Spot Level'), 'Option S/R CSV must export complete CE & PE mapped levels');
+
+console.log('ALL v3.8.0 REDESIGN TESTS PASSED');
+
 
 
 
