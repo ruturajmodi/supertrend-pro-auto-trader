@@ -159,7 +159,7 @@ export class NotificationManager {
     }
   }
 
-  async notify({ eventId, type, title, body, data = {}, localOnly = false }) {
+  async notify({ eventId, type, title, body, telegramHtml = '', data = {}, localOnly = false, forceTelegram = false, chatIdOverride = '' }) {
     if (!NOTIFICATION_EVENTS.includes(type)) return { ok: false, reason: `Unknown event type: ${type}` };
     if (this.prefs.enabledEvents[type] === false) return { ok: false, skipped: true, reason: 'Event disabled by user.' };
 
@@ -194,7 +194,9 @@ export class NotificationManager {
     }
 
     // 4. Backend Worker Dispatch (Telegram & Email — strictly skipped for Demo localOnly events)
-    if (!localOnly && this.workerUrl && (this.prefs.telegramEnabled || this.prefs.emailEnabled || this.prefs.ntfyTopic)) {
+    const shouldTg = Boolean(forceTelegram || this.prefs.telegramEnabled);
+    const effectiveChatId = String(chatIdOverride || this.prefs.telegramChatId || '').trim();
+    if (!localOnly && this.workerUrl && (shouldTg || this.prefs.emailEnabled || this.prefs.ntfyTopic)) {
       try {
         const headers = { 'Content-Type': 'application/json' };
         if (this.apiSecret) headers['X-API-Key'] = this.apiSecret;
@@ -207,19 +209,26 @@ export class NotificationManager {
             title,
             body,
             telegramHtml: telegramHtml || '',
-            telegram: this.prefs.telegramEnabled ? { chatId: this.prefs.telegramChatId } : null,
+            telegram: shouldTg ? { chatId: effectiveChatId } : null,
             email: this.prefs.emailEnabled ? { to: this.prefs.emailTo } : null,
             ntfyTopic: this.prefs.ntfyTopic || ''
           })
         });
+        const out = await res.json().catch(() => ({}));
+        record.workerStatus = res.status;
+        record.workerResponse = out;
         if (res.ok) {
-          const out = await res.json();
           if (out.telegram?.ok) record.channels.push('TELEGRAM');
+          else if (shouldTg && out.telegram) record.telegramError = out.telegram.error || out.telegram.reason || `Telegram HTTP ${out.telegram.status || res.status}`;
           if (out.email?.ok) record.channels.push('EMAIL');
           if (out.ntfy?.ok) record.channels.push('NTFY');
           if (out.webPush?.ok) record.channels.push('WEBPUSH');
+        } else {
+          record.telegramError = out.error || `Worker HTTP ${res.status}`;
         }
-      } catch (_) {}
+      } catch (err) {
+        record.telegramError = err.message || 'Network error reaching Worker';
+      }
     }
 
     this.history.unshift(record);
@@ -228,13 +237,14 @@ export class NotificationManager {
     return { ok: true, record };
   }
 
-  async sendTelegramPhoto(pngBlob, { caption = '', filename = 'levels.png' } = {}) {
+  async sendTelegramPhoto(pngBlob, { caption = '', filename = 'levels.png', chatId = '' } = {}) {
     if (!this.workerUrl) throw new Error('Cloudflare Worker URL not configured.');
     if (!pngBlob) throw new Error('PNG image data missing.');
     const form = new FormData();
     form.append('photo', pngBlob, filename);
     form.append('caption', caption || '');
-    if (this.prefs.telegramChatId) form.append('chatId', this.prefs.telegramChatId);
+    const cid = String(chatId || this.prefs.telegramChatId || '').trim();
+    if (cid) form.append('chatId', cid);
     const headers = {};
     if (this.apiSecret) headers['X-API-Key'] = this.apiSecret;
     const res = await fetch(`${this.workerUrl}/api/telegram/send-photo`, {

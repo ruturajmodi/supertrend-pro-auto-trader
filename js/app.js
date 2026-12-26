@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.6.2)
+// js/app.js — Institutional Workstation Controller (v3.6.3)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -5699,7 +5699,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.6.2)',
+    'Complete Operations & User Manual (v3.6.3)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5709,7 +5709,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.2.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.6.3.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6618,11 +6618,11 @@ async function buildLevelsDataForSymbol(symbol) {
   const inst = getInstrumentBySymbol(symbol);
   if (!inst) return null;
   let barsPack = state.barsBySymbol.get(symbol);
-  let snap = state.analysisBySymbol.get(symbol);
+  let snap = state.scannerRows.get(symbol);
   if (!snap?.cleanLevels?.levels?.length || !barsPack?.bars1d?.length) {
     try { await fetchInstrumentData(symbol, true, false); } catch (_) {}
     barsPack = state.barsBySymbol.get(symbol);
-    snap = state.analysisBySymbol.get(symbol);
+    snap = state.scannerRows.get(symbol);
   }
   const cl = snap?.cleanLevels || (symbol === state.activeSymbol ? state.cleanLevels : null);
   const pb = snap?.playbook || (symbol === state.activeSymbol ? state.playbook : null);
@@ -6681,6 +6681,8 @@ document.getElementById('btn-cl-download-png')?.addEventListener('click', async 
 
 async function sendTradeListLevelsPNGsToTelegram(triggerBtn = null) {
   if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+  const liveChatId = document.getElementById('notif-tg-chat')?.value.trim() || notifMgr.prefs.telegramChatId || '';
   const syms = uiPrefs.tradingInstruments.length ? [...uiPrefs.tradingInstruments] : [state.activeSymbol];
   const origTxt = triggerBtn?.textContent || '';
   if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = `Sending 0/${syms.length}…`; }
@@ -6695,7 +6697,7 @@ async function sendTradeListLevelsPNGsToTelegram(triggerBtn = null) {
       const blob = await renderLevelsPosterPNGBlob(params);
       const caption = buildLevelsTelegramCaption(params);
       const stamp = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
-      await notifMgr.sendTelegramPhoto(blob, { caption, filename: `${sym.toLowerCase()}-levels-${stamp}.png` });
+      await notifMgr.sendTelegramPhoto(blob, { caption, filename: `${sym.toLowerCase()}-levels-${stamp}.png`, chatId: liveChatId });
       sentCount++;
       if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 1100));
     }
@@ -6714,40 +6716,63 @@ async function sendTradeListLevelsPNGsToTelegram(triggerBtn = null) {
 document.getElementById('btn-cl-send-tg')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
 document.getElementById('btn-send-tradelist-pngs-set')?.addEventListener('click', (e) => sendTradeListLevelsPNGsToTelegram(e.currentTarget));
 
-document.getElementById('btn-test-signal-tg')?.addEventListener('click', async () => {
-  const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
-  const latest = stRes?.signals?.[stRes.signals.length - 1] || {
-    id: `TEST_${Date.now()}`, strategyId: 'ORB_930_935', strategyTag: 'ORB',
-    instrument: state.activeSymbol || 'NIFTY', direction: 'LONG', optionBias: 'CE',
-    tier: 'STRONG', setup: 'ORB_BREAKOUT', timestamp: Date.now() - 300000,
-    signalCloseTime: Date.now(), entryTime: Date.now() + 1000,
-    entry: state.ltp || 25340, sl: (state.ltp || 25340) - 45,
-    t1: (state.ltp || 25340) + 45, t2: (state.ltp || 25340) + 90, t3: (state.ltp || 25340) + 135,
-    riskReward: '1:1 / 1:2 / 1:3', refStrike: Math.round((state.ltp || 25340) / 50) * 50,
-    quality: { label: '6/6', volRatio: 1.6, volState: 'SURGE' }
-  };
-  const gk = buildSignalRealOptionGreeksPreview(latest);
-  const sc = evaluateSignalScenario(latest);
-  const msg = buildSignalNotificationMessages({ signal: latest, gk, scenario: sc, mode: state.workspaceMode });
-  await notifMgr.notify({
-    eventId: `TEST_SIG_${Date.now()}`,
-    type: 'STRONG_SIGNAL',
-    title: msg.title,
-    body: msg.body,
-    telegramHtml: msg.telegramHtml,
-    force: true
-  });
-  showToast({ type: 'STRONG_SIGNAL', title: 'Test Signal Card Sent', body: 'Check your Telegram for the formatted Signal Notification card.' });
+document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (e) => {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const btn = e.currentTarget;
+  const origTxt = btn?.textContent || '✈ Test Signal Msg';
+  if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+  try {
+    notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+    const liveChatId = document.getElementById('notif-tg-chat')?.value.trim() || notifMgr.prefs.telegramChatId || '';
+    const stRes = isDemoActive() ? demoEngine.lastResult : state.lastResult;
+    const latest = stRes?.signals?.[stRes.signals.length - 1] || {
+      id: `TEST_${Date.now()}`, strategyId: 'ORB_930_935', strategyTag: 'ORB',
+      instrument: state.activeSymbol || 'NIFTY', direction: 'LONG', optionBias: 'CE',
+      tier: 'STRONG', setup: 'ORB_BREAKOUT', timestamp: Date.now() - 300000,
+      signalCloseTime: Date.now(), entryTime: Date.now() + 1000,
+      entry: state.ltp || 25340, sl: (state.ltp || 25340) - 45,
+      t1: (state.ltp || 25340) + 45, t2: (state.ltp || 25340) + 90, t3: (state.ltp || 25340) + 135,
+      riskReward: '1:1 / 1:2 / 1:3', refStrike: Math.round((state.ltp || 25340) / 50) * 50,
+      quality: { label: '6/6', volRatio: 1.6, volState: 'SURGE' }
+    };
+    const gk = buildSignalRealOptionGreeksPreview(latest);
+    const sc = evaluateSignalScenario(latest);
+    const msg = buildSignalNotificationMessages({ signal: latest, gk, scenario: sc, mode: state.workspaceMode });
+    const out = await notifMgr.notify({
+      eventId: `TEST_SIG_${Date.now()}`,
+      type: 'STRONG_SIGNAL',
+      title: msg.title,
+      body: msg.body,
+      telegramHtml: msg.telegramHtml,
+      forceTelegram: true,
+      chatIdOverride: liveChatId
+    });
+    if (out?.record?.channels?.includes('TELEGRAM')) {
+      showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
+    } else {
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.6.3 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      alert(`Test Signal Telegram Failed: ${errDetail}`);
+    }
+  } catch (err) {
+    alert(`Test Signal Error: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origTxt; }
+  }
 });
 
 document.getElementById('btn-test-notif')?.addEventListener('click', async () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
-  await notifMgr.notify({
+  const liveChatId = document.getElementById('notif-tg-chat')?.value.trim() || notifMgr.prefs.telegramChatId || '';
+  const out = await notifMgr.notify({
     eventId: `TEST_${Date.now()}`,
     type: 'NEW_SIGNAL',
     title: 'Supertrend Pro Test Alert',
-    body: `Channels verified for ${state.activeSymbol} (${state.workspaceMode} mode).`
+    body: `Channels verified for ${state.activeSymbol} (${state.workspaceMode} mode).`,
+    chatIdOverride: liveChatId
   });
+  if (notifMgr.prefs.telegramEnabled && !out?.record?.channels?.includes('TELEGRAM')) {
+    alert(`Telegram Alert Failed: ${out?.record?.telegramError || 'Check Worker URL, TELEGRAM_BOT_TOKEN secret & Chat ID.'}`);
+  }
 });
 
 document.getElementById('inp-inst-search')?.addEventListener('input', (e) => renderInstrumentSearch(e.target.value));

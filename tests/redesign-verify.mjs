@@ -365,7 +365,7 @@ assert.ok(ocCsv.includes('CE Delta') && ocCsv.includes('PE Delta'), 'Option Chai
 const logCsv = buildExecutionLogsCSV([{ timestamp: Date.now(), mode: 'PAPER', level: 'INFO', action: 'TEST', message: 'OK' }]);
 assert.ok(logCsv.includes('Date & Time (IST)'), 'Execution logs CSV must include Date & Time');
 
-// 24. Verify v3.6.2 What-If Book at T1/SL Exit Matrix, Historical Strike Estimator & Telegram Notification Formatter
+// 24. Verify v3.6.3 What-If Book at T1/SL Exit Matrix, Historical Strike Estimator & Telegram Notification Formatter
 const wiMatrix = evaluateWhatIfExitComparison(stDemo.signals, gen.bars, { periodFilter: 'ALL', executionLens: 'SINGLE_OPT', symbol: 'NIFTY', lotSize: 65, strikeStep: 50, ivPct: 14.0 });
 assert.ok(Array.isArray(wiMatrix) && wiMatrix.length >= 1 && wiMatrix[0].id === 'ALL', 'What-If Exit Comparison must include ALL COMBINED row');
 assert.ok(Number.isFinite(wiMatrix[0].t1Book.optionNetWinPct) && Number.isFinite(wiMatrix[0].fullTrail.optionNetWinPct), 'What-If matrix must compare Book 100% at T1 vs Full Trail');
@@ -379,7 +379,7 @@ if (stDemo.signals.length) {
 const cap = buildLevelsTelegramCaption({ symbol: 'NIFTY', name: 'NIFTY 50', spot: 25326, dailyATR: 172, playbook: { setups: [] }, mode: 'PAPER' });
 assert.ok(cap.includes('NIFTY 50') && !cap.includes('Camarilla') && !cap.includes('PDH'), 'Levels Telegram caption must not include Camarilla/PDH jargon');
 
-console.log('ALL v3.6.2 REDESIGN TESTS PASSED');
+console.log('ALL v3.6.3 REDESIGN TESTS PASSED');
 
 
 

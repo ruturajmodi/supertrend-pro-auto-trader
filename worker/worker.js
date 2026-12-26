@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.6.2):
+// Cloudflare Worker (Production v3.6.3):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -218,14 +218,15 @@ async function sendNtfyPush(topic, title, body, priority = 'high') {
 
 async function sendTelegram(env, chatId, text) {
   const token = env?.TELEGRAM_BOT_TOKEN;
-  const targetChat = chatId || env?.TELEGRAM_CHAT_ID;
-  if (!token || !targetChat) return { ok: false, reason: 'Telegram secret/chatId not configured' };
+  const targetChat = String(chatId || env?.TELEGRAM_CHAT_ID || '').trim();
+  if (!token || !targetChat) return { ok: false, reason: 'Telegram TELEGRAM_BOT_TOKEN secret or Chat ID not configured.' };
   const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: targetChat, text, parse_mode: 'HTML', disable_web_page_preview: true })
   });
-  return { ok: res.ok, status: res.status };
+  const d = await res.json().catch(() => ({}));
+  return { ok: Boolean(res.ok && d.ok), status: res.status, error: d.description || null, messageId: d.result?.message_id || null };
 }
 
 async function sendTelegramPhoto(env, chatId, photoBlob, caption = '', filename = 'levels.png') {
@@ -1504,7 +1505,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.6.2',
+        version: '3.6.3',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
