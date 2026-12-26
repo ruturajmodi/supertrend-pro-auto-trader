@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.8.1)
+// js/app.js — Institutional Workstation Controller (v3.8.2)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -27,6 +27,7 @@ import {
   fetchUpstoxOptionChain,
   fetchNseOptionChain,
   repriceChainInPlace,
+  applyLiveOptionQuotesToChain,
   buildEstimatedOptionChain,
   selectStrikeByGreeks,
   projectOptionLevelsFromSpot,
@@ -206,6 +207,8 @@ const state = {
   ocBasketLegs: [],
   ocScrollOffset: 0,
   ocLastLivePollAt: 0,
+  ocLastLtpBatchAt: 0,
+  ocLtpBatchInFlight: false,
   ocRefreshInFlight: false,
   cloudStatus: null,
   showAllMobileKpis: false,
@@ -2845,35 +2848,79 @@ function jumpOcToSpotAndLtp(smooth = true) {
   }
 }
 
-function patchOptionChainLiveTicks(symbol, newSpot) {
-  const chain = state.optionChainsBySymbol.get(symbol);
-  if (!chain || !Number.isFinite(newSpot)) return;
+function patchOptionChainCellsFromUpdates(symbol, chain, updates = []) {
+  if (!updates.length) return;
   const inst = getInstrumentBySymbol(symbol) || getInstrumentBySymbol('NIFTY');
   const cust = uiPrefs.ocCustomise;
-  const updates = repriceChainInPlace(chain, newSpot);
-  if (!updates.length) return;
-
-  const liveColIds = ['ltp', 'ltpChg', 'ltpChgPct', 'bid', 'ask', 'intrinsic', 'timeValue', 'breakeven', 'breakevenPct'];
+  const liveColIds = ['ltp', 'ltpChg', 'ltpChgPct', 'bid', 'ask', 'volume', 'intrinsic', 'timeValue', 'breakeven', 'breakevenPct'];
   const activeLiveCols = cust.columns.filter((c) => liveColIds.includes(c));
 
   for (const u of updates) {
     for (const colId of activeLiveCols) {
       const cells = document.querySelectorAll(`[data-oc-cell="${u.optType}_${u.strike}_${colId}"]`);
       for (const cell of cells) {
-      const f = formatOcCell(colId, u.leg, inst.lotSize, cust);
-      const mainEl = cell.querySelector('.oc-cell-main');
-      const subEl = cell.querySelector('.oc-cell-sub');
-      if (mainEl) { mainEl.textContent = f.main; mainEl.className = `oc-cell-main ${f.mainCls}`; }
-      if (subEl && f.sub) { subEl.textContent = f.sub; subEl.className = `oc-cell-sub ${f.subCls}`; }
-      if (colId === 'ltp') {
-        const cls = u.tickDir === 'up' ? 'oc-tick-up' : 'oc-tick-dn';
-        cell.classList.remove('oc-tick-up', 'oc-tick-dn');
-        requestAnimationFrame(() => cell.classList.add(cls));
-      }
+        const f = formatOcCell(colId, u.leg, inst.lotSize, cust);
+        const mainEl = cell.querySelector('.oc-cell-main');
+        const subEl = cell.querySelector('.oc-cell-sub');
+        if (mainEl) { mainEl.textContent = f.main; mainEl.className = `oc-cell-main ${f.mainCls}`; }
+        if (subEl && f.sub) { subEl.textContent = f.sub; subEl.className = `oc-cell-sub ${f.subCls}`; }
+        if (colId === 'ltp' && u.tickDir) {
+          const cls = u.tickDir === 'up' ? 'oc-tick-up' : 'oc-tick-dn';
+          cell.classList.remove('oc-tick-up', 'oc-tick-dn');
+          requestAnimationFrame(() => cell.classList.add(cls));
+        }
       }
     }
   }
   if (state.ocShowSR) renderOptionChainSRPanel(symbol, chain);
+}
+
+async function pollLiveOptionChainLtpBatch(symbol) {
+  const chain = state.optionChainsBySymbol.get(symbol);
+  if (!chain || chain.feedTier !== 'UPSTOX_LIVE' || !state.workerUrl || state.ocLtpBatchInFlight) return;
+  const keys = [];
+  for (const r of chain.rows || []) {
+    if (r.ce?.symbolToken) keys.push(r.ce.symbolToken);
+    if (r.pe?.symbolToken) keys.push(r.pe.symbolToken);
+  }
+  if (!keys.length) return;
+
+  state.ocLtpBatchInFlight = true;
+  state.ocLastLtpBatchAt = Date.now();
+  try {
+    const cleanUrl = state.workerUrl.replace(/\/+$/, '');
+    const res = await fetch(`${cleanUrl}/api/upstox/quotes?keys=${encodeURIComponent(keys.slice(0, 96).join(','))}`);
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (data.ok && data.quotes) {
+      const liveSpot = state.marketQuotes.get(symbol)?.ltp ?? chain.spot;
+      const updates = applyLiveOptionQuotesToChain(chain, data.quotes, liveSpot);
+      if (updates.length) patchOptionChainCellsFromUpdates(symbol, chain, updates);
+    }
+  } catch (_) {}
+  finally { state.ocLtpBatchInFlight = false; }
+}
+
+function patchOptionChainLiveTicks(symbol, newSpot) {
+  const chain = state.optionChainsBySymbol.get(symbol);
+  if (!chain || !Number.isFinite(newSpot)) return;
+
+  // For real broker Option Chains (LIVE UPSTOX / LIVE NSE), NEVER overwrite real option LTPs synthetically!
+  // Instead, keep Spot updated and poll real Upstox V3 Batch LTPs during active market hours.
+  if (chain.isLiveBrokerData) {
+    if (Math.abs((Number(chain.spot) || 0) - newSpot) >= 0.25) {
+      chain.spot = newSpot;
+      if (state.ocShowSR) renderOptionChainSRPanel(symbol, chain);
+    }
+    if (chain.feedTier === 'UPSTOX_LIVE' && getIndianMarketStatus().isOpen && (Date.now() - (state.ocLastLtpBatchAt || 0)) >= 2500) {
+      pollLiveOptionChainLtpBatch(symbol);
+    }
+    return;
+  }
+
+  // Demo Mode / MODEL EST fallback only: smooth synthetic Delta-Gamma repricing
+  const updates = repriceChainInPlace(chain, newSpot);
+  if (updates.length) patchOptionChainCellsFromUpdates(symbol, chain, updates);
 }
 
 function populateOptionExpirySelect(symbol) {
@@ -3553,7 +3600,8 @@ function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false }
   }
 
   if (badge) {
-    badge.textContent = chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE CHAIN' : (chain.isLiveBrokerData ? 'LIVE UPSTOX' : (isDemoActive() ? 'DEMO CHAIN' : 'MODEL EST'));
+    const expTag = chain.expiry ? ` · ${chain.expiry.slice(0, 5)}` : '';
+    badge.textContent = chain.feedTier === 'NSE_LIVE' ? `LIVE NSE${expTag}` : (chain.isLiveBrokerData ? `LIVE UPSTOX${expTag}` : (isDemoActive() ? 'DEMO CHAIN' : `MODEL EST${expTag}`));
     badge.className = `badge ${chain.isLiveBrokerData ? 'b-bull' : 'b-warn'}`;
   }
   if (updEl) updEl.textContent = `${fmtISTTime(chain.fetchedAt)} IST`;
@@ -5929,7 +5977,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.8.1)',
+    'Complete Operations & User Manual (v3.8.2)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5939,7 +5987,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.8.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.8.2.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -7172,7 +7220,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.8.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.8.2 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

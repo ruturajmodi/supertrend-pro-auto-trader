@@ -402,7 +402,21 @@ assert.ok(srStrikeMap instanceof Map && srStrikeMap.size > 0, 'Spot S/R must map
 const srCsv = buildOptionSRCSV(ceSR, peSR, 'NIFTY', estChain.expiry);
 assert.ok(srCsv.includes('Option Role') && srCsv.includes('Mapped Spot Level'), 'Option S/R CSV must export complete CE & PE mapped levels');
 
-console.log('ALL v3.8.1 REDESIGN TESTS PASSED');
+// 27. Verify v3.8.2 Real Broker LTP Integrity: repriceChainInPlace MUST NEVER mutate LIVE UPSTOX LTPs!
+const fakeLiveChain = {
+  isLiveBrokerData: true, feedTier: 'UPSTOX_LIVE', spot: 25326.5,
+  rows: [{ strike: 25350, ce: { symbolToken: 'NSE_FO|101', ltp: 112.4, prevClose: 100, delta: 0.52, gamma: 0.001 }, pe: { symbolToken: 'NSE_FO|102', ltp: 134.6, prevClose: 140, delta: -0.48, gamma: 0.001 } }]
+};
+const blockedUpdates = repriceChainInPlace(fakeLiveChain, 25300.0);
+assert.equal(blockedUpdates.length, 0, 'repriceChainInPlace must NEVER synthetically overwrite real broker option LTPs');
+assert.equal(fakeLiveChain.rows[0].pe.ltp, 134.6, 'Real broker PE LTP must remain untouched at 134.60');
+
+const realUpdates = applyLiveOptionQuotesToChain(fakeLiveChain, { 'NSE_FO|102': { ltp: 135.25, prevClose: 140, volume: 120000 } }, 25325.0);
+assert.equal(realUpdates.length, 1, 'applyLiveOptionQuotesToChain must apply exact real exchange quote updates');
+assert.equal(fakeLiveChain.rows[0].pe.ltp, 135.25, 'Exact exchange LTP 135.25 must be applied cleanly');
+
+console.log('ALL v3.8.2 REDESIGN TESTS PASSED');
+
 
 
 

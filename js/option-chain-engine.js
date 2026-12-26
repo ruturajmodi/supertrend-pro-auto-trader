@@ -452,6 +452,12 @@ export async function fetchNseOptionChain({ workerUrl, apiSecret = '', symbol, e
  */
 export function repriceChainInPlace(chain, newSpot) {
   if (!chain || !Array.isArray(chain.rows) || !Number.isFinite(newSpot) || newSpot <= 0) return [];
+  // NEVER synthetically mutate real broker option LTPs (LIVE UPSTOX / LIVE NSE)!
+  // Only Demo Mode or Black-Scholes MODEL EST fallback may reprice synthetically from Spot ticks.
+  if (chain.isLiveBrokerData) {
+    chain.spot = newSpot;
+    return [];
+  }
   const prevSpot = Number(chain.spot);
   if (!Number.isFinite(prevSpot) || Math.abs(newSpot - prevSpot) < 0.05) return [];
   const dS = newSpot - prevSpot;
@@ -1001,4 +1007,55 @@ export function buildOptionSRCSV(ceSR = null, peSR = null, symbol = 'NIFTY', exp
     }
   }
   return '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
+}
+
+/**
+ * Apply REAL exchange option LTPs (from Upstox V3 `/v3/market-quote/ltp` batch poll) directly onto
+ * an existing Option Chain in place — zero synthetic Delta-Gamma drift, 100% broker-matching LTPs!
+ */
+export function applyLiveOptionQuotesToChain(chain, quotesByKey = {}, newSpot = null) {
+  if (!chain || !Array.isArray(chain.rows) || !quotesByKey) return [];
+  if (Number.isFinite(Number(newSpot)) && Number(newSpot) > 0) {
+    chain.spot = Number(newSpot);
+  }
+  const refSpot = Number(chain.spot) || 0;
+  const updates = [];
+
+  for (const r of chain.rows) {
+    for (const key of ['ce', 'pe']) {
+      const leg = r[key];
+      if (!leg?.symbolToken) continue;
+      const q = quotesByKey[leg.symbolToken];
+      if (!q || !Number.isFinite(Number(q.ltp)) || Number(q.ltp) <= 0) continue;
+
+      const oldLtp = Number(leg.ltp) || 0;
+      const nextLtp = Number(Number(q.ltp).toFixed(2));
+      const changed = Math.abs(nextLtp - oldLtp) >= 0.01;
+      const tickDir = nextLtp > oldLtp ? 'up' : nextLtp < oldLtp ? 'dn' : null;
+
+      leg.ltp = nextLtp;
+      if (tickDir) leg.tickDir = tickDir;
+      if (Number.isFinite(Number(q.prevClose)) && Number(q.prevClose) > 0) {
+        leg.prevClose = Number(Number(q.prevClose).toFixed(2));
+      }
+      if (Number.isFinite(leg.prevClose) && leg.prevClose > 0) {
+        leg.ltpChg = Number((nextLtp - leg.prevClose).toFixed(2));
+        leg.ltpChgPct = Number(((leg.ltpChg / leg.prevClose) * 100).toFixed(1));
+      }
+      if (Number.isFinite(Number(q.volume)) && Number(q.volume) > 0) {
+        leg.volume = Number(q.volume);
+      }
+      if (refSpot > 0) {
+        const intr = key === 'ce' ? Math.max(0, refSpot - r.strike) : Math.max(0, r.strike - refSpot);
+        leg.intrinsic = Number(intr.toFixed(2));
+        leg.timeValue = Number(Math.max(0, nextLtp - intr).toFixed(2));
+        leg.breakeven = Number((key === 'ce' ? (r.strike + nextLtp) : (r.strike - nextLtp)).toFixed(2));
+        leg.breakevenPct = Number((((leg.breakeven - refSpot) / refSpot) * 100).toFixed(2));
+      }
+      if (changed) {
+        updates.push({ strike: r.strike, optType: key.toUpperCase(), leg, tickDir });
+      }
+    }
+  }
+  return updates;
 }

@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.8.1):
+// Cloudflare Worker (Production v3.8.2):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -1887,7 +1887,55 @@ async function buildUpstoxOptionChain(env, { symbol, expiry, expiryDateIso = '',
     .map((r) => { const st = Number(r.strike_price); return { strike: st, ce: mapLeg(r.call_options, st, 'CE'), pe: mapLeg(r.put_options, st, 'PE') }; });
 
   if (!rows.length) return { ok: false, status: 404, error: `No Upstox option strikes near Spot ${spot} for ${sym} (${isoExp}).` };
-  return { ok: true, status: 200, source: 'LIVE (Upstox Free API + Greeks)', symbol: sym, expiry: usedExpiryCode, isoExpiry: isoExp, spot, atmStrike, rows, timestamp: Date.now() };
+
+  // Overlay exact real-time Upstox V3 Batch LTP (`last_price` & `cp`) onto every visible CE/PE contract + Spot
+  // in ONE single API call so option prices match your broker terminal to the exact paisa!
+  let syncedSpot = spot;
+  let ltpSyncedViaV3 = false;
+  try {
+    const batchKeys = [instKey];
+    for (const r of rows) {
+      if (r.ce?.symbolToken) batchKeys.push(r.ce.symbolToken);
+      if (r.pe?.symbolToken) batchKeys.push(r.pe.symbolToken);
+    }
+    const v3Quotes = await fetchUpstoxBatchLtp(env, batchKeys);
+    if (v3Quotes && Object.keys(v3Quotes).length) {
+      ltpSyncedViaV3 = true;
+      if (Number.isFinite(v3Quotes[instKey]?.ltp) && v3Quotes[instKey].ltp > 0) {
+        syncedSpot = v3Quotes[instKey].ltp;
+      }
+      for (const r of rows) {
+        for (const k of ['ce', 'pe']) {
+          const leg = r[k];
+          if (!leg?.symbolToken) continue;
+          const q = v3Quotes[leg.symbolToken];
+          if (q && Number.isFinite(q.ltp) && q.ltp > 0) {
+            leg.ltp = Number(q.ltp.toFixed(2));
+            if (Number.isFinite(q.prevClose) && q.prevClose > 0) leg.prevClose = Number(q.prevClose.toFixed(2));
+            if (Number.isFinite(leg.prevClose) && leg.prevClose > 0) {
+              leg.ltpChg = Number((leg.ltp - leg.prevClose).toFixed(2));
+              leg.ltpChgPct = Number(((leg.ltpChg / leg.prevClose) * 100).toFixed(1));
+            }
+            if (Number.isFinite(q.volume) && q.volume > 0) leg.volume = q.volume;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return {
+    ok: true,
+    status: 200,
+    source: ltpSyncedViaV3 ? 'LIVE (Upstox V3 LTP + Greeks)' : 'LIVE (Upstox Free API + Greeks)',
+    ltpSyncedViaV3,
+    symbol: sym,
+    expiry: usedExpiryCode,
+    isoExpiry: isoExp,
+    spot: syncedSpot,
+    atmStrike: Math.round(syncedSpot / strikeStep) * strikeStep,
+    rows,
+    timestamp: Date.now()
+  };
 }
 
 /* ---------- Real Live NSE India Option Chain Fallback (Cookie Handshake + 8s Cache) ---------- */
@@ -2040,7 +2088,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.8.1',
+        version: '3.8.2',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -2060,7 +2108,7 @@ export default {
     // Zero-Preflight Ultra-Fast Read-Only Upstox V3 Batch LTP (350ms edge cache, no custom headers needed!)
     if (u.pathname === '/api/upstox/quotes' && request.method === 'GET') {
       const tStart = Date.now();
-      const keys = (u.searchParams.get('keys') || 'NSE_INDEX|Nifty 50,BSE_INDEX|SENSEX').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 25);
+      const keys = (u.searchParams.get('keys') || 'NSE_INDEX|Nifty 50,BSE_INDEX|SENSEX').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 100);
       const cacheKey = keys.join(',');
       const force = u.searchParams.get('force') === '1';
       if (!force) {
