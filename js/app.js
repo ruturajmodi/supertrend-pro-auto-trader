@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.8.2)
+// js/app.js — Institutional Workstation Controller (v3.9.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -74,6 +74,7 @@ import { DemoTradingEngine, DEMO_SCENARIOS } from './demo-engine.js';
 
 const PREFS_KEY = 'st_pro_ui_prefs_v2';
 const STRAT_CFG_KEY = 'st_pro_strategy_cfg_v2';
+const SIG_SNAP_KEY = 'st_pro_signal_snapshots_v1';
 
 function loadJSON(key, fallback) {
   try {
@@ -194,6 +195,10 @@ const state = {
   optionChainsBySymbol: new Map(),
   liveExpiriesBySymbol: new Map(),
   spotLevelsCacheBySymbol: new Map(),
+  liveOptionLtpByToken: new Map(), // symbolToken -> { ltp, prevClose, updatedAt }
+  openOptLtpLastPollAt: 0,
+  openOptLtpInFlight: false,
+  lockedSignalSnapshots: loadJSON(SIG_SNAP_KEY, {}),
   ocStrikesEachSide: 10,
   ocShowSR: true,
   ocSrThetaMins: 0,
@@ -399,6 +404,13 @@ function getTradeMarkPrice(t) {
   if (t.structureType === 'SPREAD') {
     const spot = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking?.lastSpot ?? t.underlyingEntryRef;
     const ch = state.optionChainsBySymbol.get(t.underlying);
+    // Inject any freshly polled real Upstox V3 leg LTPs before marking Spread
+    if (Array.isArray(t.legs)) {
+      t.legs.forEach((l) => {
+        const liveLeg = l.symbolToken ? state.liveOptionLtpByToken.get(l.symbolToken) : null;
+        if (liveLeg && Number.isFinite(liveLeg.ltp) && liveLeg.ltp > 0) l.lastLtp = liveLeg.ltp;
+      });
+    }
     const m = markSpreadTrade(t, ch, spot);
     if (m) {
       t.lastMarkedPrice = Number(Math.abs(m.currentNetValue).toFixed(2));
@@ -412,8 +424,26 @@ function getTradeMarkPrice(t) {
     if (t.instrument === demoEngine.symbol) return demoEngine.getCurrentLTP() ?? t.originalEntry;
     return t.originalEntry;
   }
+  // 1. Live Upstox V3 exact exchange option LTP for this contract token
+  if (t.symbolToken) {
+    const liveOpt = state.liveOptionLtpByToken.get(t.symbolToken);
+    if (liveOpt && Number.isFinite(liveOpt.ltp) && liveOpt.ltp > 0) {
+      t.lastMarkedPrice = liveOpt.ltp;
+      return liveOpt.ltp;
+    }
+  }
+  // 2. Direct equity/index quote if trading spot directly
   const q = state.marketQuotes.get(t.instrument)?.ltp;
   if (Number.isFinite(q)) return q;
+  // 3. Dynamic option mark from live underlying Spot + Greeks (prevents ₹0.00 freeze!)
+  if (t.underlying && t.spotTracking) {
+    const uSpot = state.marketQuotes.get(t.underlying)?.ltp;
+    if (Number.isFinite(uSpot)) {
+      const mPx = lookupOptionMarkPrice(t, uSpot);
+      t.lastMarkedPrice = mPx;
+      return mPx;
+    }
+  }
   if (Number.isFinite(t.lastMarkedPrice)) return t.lastMarkedPrice;
   return t.originalEntry;
 }
@@ -1133,7 +1163,7 @@ function switchWorkspaceMode(targetMode) {
 }
 
 // ---------- Market Data Evaluation & Real-Market Auto-Execution ----------
-function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabel = state.dataSource) {
+function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabel = state.dataSource, bars1m = null) {
   const cmp = ltp ?? ltfBars[ltfBars.length - 1]?.close ?? null;
   let cleanLevels = null, playbook = null, swings = [], dailyATR = null, ohlcDate = null;
 
@@ -1149,7 +1179,7 @@ function runUnifiedEvaluation(inst, ltfBars, htfBars, dailyBars, ltp, sourceLabe
 
   const activeCfg = getActiveStrategyConfig();
   const stRes = evaluateSupertrendStrategy(inst, ltfBars, htfBars, activeCfg);
-  const orbRes = evaluateORB930Strategy(inst, ltfBars, activeCfg);
+  const orbRes = evaluateORB930Strategy(inst, ltfBars, activeCfg, bars1m);
   const vwapRes = evaluateVwapPriceActionStrategy(inst, ltfBars, activeCfg);
 
   const combinedSignals = [
@@ -1267,20 +1297,77 @@ async function getOrFetchOptionChain(symbol, { forceRefresh = false, expiryOverr
   return estChain;
 }
 
+async function pollOpenTradeOptionLtps(force = false) {
+  if (isDemoActive() || !state.workerUrl || state.conn.upstox.state !== 'connected' || state.openOptLtpInFlight) return;
+  const now = Date.now();
+  if (!force && (now - (state.openOptLtpLastPollAt || 0)) < 1800) return;
+
+  const openTrades = activeTM().getOpenTrades();
+  if (!openTrades.length) return;
+
+  const keys = [];
+  for (const t of openTrades) {
+    if (t.symbolToken) keys.push(t.symbolToken);
+    else if (t.underlying && Number.isFinite(t.strike) && t.optionType) {
+      // Backfill symbolToken from cached Option Chain if missing on an older trade
+      const ch = state.optionChainsBySymbol.get(t.underlying);
+      const r = ch?.rows?.find((x) => x.strike === t.strike);
+      const leg = t.optionType === 'PE' ? r?.pe : r?.ce;
+      if (leg?.symbolToken) { t.symbolToken = leg.symbolToken; keys.push(leg.symbolToken); }
+    }
+    if (Array.isArray(t.legs)) {
+      t.legs.forEach((l) => { if (l.symbolToken) keys.push(l.symbolToken); });
+    }
+  }
+  const uniqueKeys = Array.from(new Set(keys)).slice(0, 60);
+  if (!uniqueKeys.length) return;
+
+  state.openOptLtpInFlight = true;
+  state.openOptLtpLastPollAt = now;
+  try {
+    const cleanUrl = state.workerUrl.replace(/\/+$/, '');
+    const res = await fetch(`${cleanUrl}/api/upstox/quotes?keys=${encodeURIComponent(uniqueKeys.join(','))}`);
+    if (!res.ok) return;
+    const d = await res.json().catch(() => ({}));
+    if (d.ok && d.quotes) {
+      for (const [k, q] of Object.entries(d.quotes)) {
+        if (Number.isFinite(Number(q?.ltp)) && Number(q.ltp) > 0) {
+          state.liveOptionLtpByToken.set(k, { ltp: Number(q.ltp), prevClose: Number(q.prevClose) || null, updatedAt: Date.now() });
+        }
+      }
+      // Immediately patch Open Positions & KPIs with real exchange Option LTPs!
+      patchLivePositionsAndKPIsDOM();
+    }
+  } catch (_) {}
+  finally { state.openOptLtpInFlight = false; }
+}
+
 function lookupOptionMarkPrice(trade, spotLtp) {
+  // Tier 1: Exact real-time Upstox V3 exchange LTP for this open contract (< 30s fresh!)
+  if (trade.symbolToken) {
+    const liveTok = state.liveOptionLtpByToken.get(trade.symbolToken);
+    if (liveTok && Number.isFinite(liveTok.ltp) && liveTok.ltp > 0 && (Date.now() - liveTok.updatedAt) <= 30000) {
+      return liveTok.ltp;
+    }
+  }
+  // Tier 2: Live Option Chain LTP ONLY if chain was refreshed within last 15s (never stale frozen entry price!)
   const chain = state.optionChainsBySymbol.get(trade.underlying);
-  if (chain && Number.isFinite(trade.strike) && trade.optionType) {
+  if (chain && chain.isLiveBrokerData && (Date.now() - (chain.fetchedAt || 0)) <= 15000 && Number.isFinite(trade.strike) && trade.optionType) {
     const row = chain.rows.find((r) => r.strike === trade.strike);
     const leg = trade.optionType === 'PE' ? row?.pe : row?.ce;
-    if (leg && Number.isFinite(leg.ltp) && leg.ltp > 0 && chain.isLiveBrokerData) {
+    if (leg && Number.isFinite(leg.ltp) && leg.ltp > 0) {
       return leg.ltp;
     }
   }
+  // Tier 3: Instant Delta-Gamma mark from live underlying Spot (prevents ₹0.00 freeze between V3 option ticks!)
   const refSpot = trade.spotTracking?.spotEntry ?? trade.underlyingEntryRef ?? spotLtp;
   const dS = spotLtp - refSpot;
+  const inferredIsLongSpot = trade.underlyingDirection
+    ? trade.underlyingDirection === 'LONG'
+    : (trade.optionType === 'PE' ? false : true);
   const signedDelta = Number.isFinite(trade.greeks?.delta)
     ? trade.greeks.delta
-    : (trade.underlyingDirection === 'LONG' ? 0.55 : -0.55);
+    : (inferredIsLongSpot ? 0.55 : -0.55);
   const gamma = Number.isFinite(trade.greeks?.gamma) ? trade.greeks.gamma : 0;
   const dOpt = (signedDelta * dS) + (0.5 * gamma * dS * dS);
   return Math.max(0.5, Number((trade.originalEntry + dOpt).toFixed(2)));
@@ -1314,8 +1401,20 @@ function markAndTrailOpenTrades(symbol, ltp) {
   if (!Number.isFinite(ltp) || isDemoActive()) return false;
   const tm = activeTM();
   const ex = activeExec();
+  const istNow = new Date(Date.now() + 19800000);
+  const istMins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+  const isEodWindow = getIndianMarketStatus().isOpen && istMins >= (15 * 60 + 15);
 
   for (const t of tm.getOpenTrades()) {
+    // Intraday 15:15 IST Auto Square-Off directly in browser (mirrors 24x7 Cloud Worker!)
+    if (isEodWindow && (t.underlying === symbol || t.instrument === symbol)) {
+      const eodMark = t.structureType === 'SPREAD' ? null : (t.spotTracking ? lookupOptionMarkPrice(t, ltp) : ltp);
+      ex.exitPosition(t.tradeId, eodMark ?? getTradeMarkPrice(t), 'EOD_1515_SQUAREOFF')
+        .then((r) => { if (r?.ok) renderAll(); })
+        .catch(() => {});
+      changed = true;
+      continue;
+    }
     if (t.structureType === 'SPREAD' && t.underlying === symbol) {
       const chain = state.optionChainsBySymbol.get(symbol);
       const spMark = markSpreadTrade(t, chain, ltp);
@@ -1342,35 +1441,49 @@ function markAndTrailOpenTrades(symbol, ltp) {
 
 async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false } = {}) {
   if ((!state.engines.supertrend && !state.engines.orb930 && !state.engines.vwapPA) || !stRes?.signals?.length || isDemoActive()) return;
-  const latestSig = stRes.signals[stRes.signals.length - 1];
-  if (!latestSig || !latestSig.confirmed) return;
 
   const ex = activeExec();
   const tm = activeTM();
   const nowMs = Date.now();
-  const candleCloseMs = latestSig.timestamp + 5 * 60 * 1000;
   const maxAgeMs = Math.max(2 * 60 * 1000, (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000);
+  const telegramMaxDelayMs = Math.min(maxAgeMs, 10 * 60 * 1000); // Never send 24-min stale delayed alerts to Telegram!
   ex.signalMaxAgeMs = maxAgeMs;
-  const isFresh = (nowMs - candleCloseMs) <= maxAgeMs;
 
-  if (!state.seenAlertSignalIds.has(latestSig.id)) {
-    state.seenAlertSignalIds.add(latestSig.id);
-    if (isFresh) {
-      if (inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && !state.optionChainsBySymbol.has(inst.symbol)) {
-        await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => {});
+  // Check up to the last 4 confirmed signals so simultaneous 1m ORB + 5m ST/VWAP signals are NEVER missed!
+  const recentSigs = stRes.signals.slice(-4).filter((s) => s && s.confirmed);
+  let latestSig = null;
+
+  for (const sig of recentSigs) {
+    const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
+    const ageMs = nowMs - closeMs;
+    const isFresh = ageMs <= maxAgeMs;
+    const isTimelyForTelegram = ageMs <= telegramMaxDelayMs;
+
+    if (!state.seenAlertSignalIds.has(sig.id)) {
+      state.seenAlertSignalIds.add(sig.id);
+      if (isFresh && isTimelyForTelegram) {
+        if (inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && !state.optionChainsBySymbol.has(inst.symbol)) {
+          await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => {});
+        }
+        // Locks the exact Option Contract & Entry/SL/T1-T3 snapshot permanently for this signal ID!
+        const gkPreview = buildSignalRealOptionGreeksPreview(sig, { allowLock: true });
+        const scPreview = evaluateSignalScenario(sig);
+        const formatted = buildSignalNotificationMessages({ signal: sig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
+        await notifMgr.notify({
+          eventId: `SIG_${sig.id}`,
+          type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+          title: formatted.title,
+          body: formatted.body,
+          telegramHtml: formatted.telegramHtml
+        });
       }
-      const gkPreview = buildSignalRealOptionGreeksPreview(latestSig);
-      const scPreview = evaluateSignalScenario(latestSig);
-      const formatted = buildSignalNotificationMessages({ signal: latestSig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
-      await notifMgr.notify({
-        eventId: `SIG_${latestSig.id}`,
-        type: latestSig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-        title: formatted.title,
-        body: formatted.body,
-        telegramHtml: formatted.telegramHtml
-      });
     }
+    if (isFresh) latestSig = sig;
   }
+
+  if (!latestSig) return;
+  const latestCloseMs = latestSig.signalCloseTime || (latestSig.timestamp + (latestSig.entryTimeframe === '1m' ? 60000 : 300000));
+  const isFresh = (nowMs - latestCloseMs) <= maxAgeMs;
 
   if (!allowAutoExec || ex.automationPaused || !isFresh) return;
   if (state.rejectedSignalIds.has(latestSig.id)) return;
@@ -1460,14 +1573,27 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   let fetched60mAt = existingCache?.fetched60mAt || 0;
   let fetched1dAt = existingCache?.fetched1dAt || 0;
 
+  const want1mOrb = Boolean(state.engines.orb930 !== false && inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX');
+  let bars1m = existingCache?.bars1m || null;
+
   if (useUpstoxNow) {
+    const fetchU5mWithRetry = async () => {
+      try {
+        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, fetchDays5m);
+      } catch (_) {
+        await new Promise((r) => setTimeout(r, 450));
+        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, Math.min(fetchDays5m, 5));
+      }
+    };
     try {
-      const [u5m, u60m, u1d] = await Promise.all([
-        fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, fetchDays5m),
+      const [u5m, u60m, u1d, u1m] = await Promise.all([
+        fetchU5mWithRetry(),
         canReuse60m ? Promise.resolve({ bars: existingCache.bars60m }) : fetchUpstoxOHLC(state.workerUrl, inst, '60m', state.workerApiKey, 180).catch(() => null),
-        canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchUpstoxOHLC(state.workerUrl, inst, '1d', state.workerApiKey, 500).catch(() => null)
+        canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchUpstoxOHLC(state.workerUrl, inst, '1d', state.workerApiKey, 500).catch(() => null),
+        want1mOrb ? fetchUpstoxOHLC(state.workerUrl, inst, '1m', state.workerApiKey, 3).catch(() => null) : Promise.resolve(null)
       ]);
       ltf = u5m;
+      if (u1m?.bars?.length >= 10) bars1m = u1m.bars;
       if (!canReuse60m && u60m?.bars?.length >= 60) fetched60mAt = nowTs;
       if (!canReuse1d && u1d?.bars?.length >= 20) fetched1dAt = nowTs;
       htf = (u60m?.bars?.length >= 60) ? u60m : { bars: resampleToHTF(ltf.bars, 60) };
@@ -1476,12 +1602,14 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   }
   if (!ltf) {
     if (!inst.yahoo) throw new Error(`No Yahoo symbol mapping for ${symbol}`);
-    const [y5m, y60m, y1d] = await Promise.all([
+    const [y5m, y60m, y1d, y1m] = await Promise.all([
       fetchWorkerOHLC(state.workerUrl, inst.yahoo, '5m', (fromAutoPoll && hasWarm5m) ? '5d' : '1mo'),
       canReuse60m ? Promise.resolve({ bars: existingCache.bars60m }) : fetchWorkerOHLC(state.workerUrl, inst.yahoo, '60m', '6mo'),
-      canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '2y')
+      canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1d', '2y'),
+      want1mOrb ? fetchWorkerOHLC(state.workerUrl, inst.yahoo, '1m', '5d').catch(() => null) : Promise.resolve(null)
     ]);
     ltf = y5m; htf = y60m; daily = y1d;
+    if (y1m?.bars?.length >= 10) bars1m = y1m.bars;
     if (!canReuse60m) fetched60mAt = nowTs;
     if (!canReuse1d) fetched1dAt = nowTs;
     if (state.conn.upstox.state === 'disconnected') {
@@ -1515,6 +1643,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   ltf.bars = final5m;
 
   state.barsBySymbol.set(symbol, {
+    bars1m: bars1m || existingCache?.bars1m || null,
     bars5m: final5m,
     bars15m: resampleToHTF(final5m, 15),
     bars60m: htf.bars,
@@ -1527,7 +1656,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     source: ltf.source
   });
 
-  const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source);
+  const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source, bars1m);
 
   // Auto-Monitor open trades (both direct stocks & index options via underlying delta estimate)
   if (uiPrefs.autoMonitorTrades && Number.isFinite(ltf.ltp)) {
@@ -4173,22 +4302,86 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
 }
 
 
-function buildSignalRealOptionGreeksPreview(sig) {
+function saveLockedSignalSnapshots() {
+  try {
+    const keys = Object.keys(state.lockedSignalSnapshots || {});
+    if (keys.length > 260) {
+      // Prune oldest snapshots by lockedAt timestamp
+      const sorted = keys.sort((a, b) => (state.lockedSignalSnapshots[a]?.lockedAt || 0) - (state.lockedSignalSnapshots[b]?.lockedAt || 0));
+      for (let k = 0; k < sorted.length - 220; k++) delete state.lockedSignalSnapshots[sorted[k]];
+    }
+    localStorage.setItem(SIG_SNAP_KEY, JSON.stringify(state.lockedSignalSnapshots));
+  } catch (_) {}
+}
+
+function buildSignalRealOptionGreeksPreview(sig, { allowLock = true } = {}) {
   const inst = getInstrumentBySymbol(sig.instrument);
   if (!inst || inst.category !== 'INDEX' || sig.instrument === 'INDIAVIX') return null;
 
   const chain = state.optionChainsBySymbol.get(sig.instrument);
+  const isLong = sig.direction === 'LONG';
+  const dS50 = isLong ? 50 : -50;
+
+  // 1. IMMUTABLE LOCKED SNAPSHOT: If this signal already locked its live contract & Option Entry/SL/T1-T3
+  //    when it fired, ALWAYS return those exact frozen values (matching Telegram 100%) + live `currentLtp`!
+  const locked = !isDemoActive() && state.lockedSignalSnapshots ? state.lockedSignalSnapshots[sig.id] : null;
+  if (locked && Number.isFinite(locked.optEntry) && locked.strike) {
+    let currentLtp = null;
+    if (locked.symbolToken && state.liveOptionLtpByToken.has(locked.symbolToken)) {
+      currentLtp = state.liveOptionLtpByToken.get(locked.symbolToken).ltp;
+    } else if (chain?.rows?.length) {
+      const r = chain.rows.find((x) => x.strike === locked.strike);
+      const l = locked.optionType === 'PE' ? r?.pe : r?.ce;
+      if (l && Number.isFinite(l.ltp) && l.ltp > 0) currentLtp = l.ltp;
+    }
+    const projAt = (dS, holdMin = 15) => {
+      const dOpt = (locked.delta * dS) + (0.5 * locked.gamma * dS * dS) + (locked.theta * (holdMin / 375));
+      const px = Math.max(0.5, Number((locked.optEntry + dOpt).toFixed(2)));
+      return { dOpt: Number((px - locked.optEntry).toFixed(2)), px };
+    };
+    return {
+      chain: chain || null,
+      leg: { strike: locked.strike, optionType: locked.optionType, ltp: locked.ltp, symbolToken: locked.symbolToken || null },
+      inst,
+      isLocked: true,
+      currentLtp,
+      ltp: locked.ltp,
+      optEntry: locked.optEntry,
+      optSL: locked.optSL,
+      optT1: locked.optT1,
+      optT2: locked.optT2,
+      optT3: locked.optT3,
+      riskPerUnit: locked.riskPerUnit,
+      estRiskPerLot: locked.estRiskPerLot,
+      delta: locked.delta,
+      gamma: locked.gamma,
+      theta: locked.theta,
+      iv: locked.iv,
+      refSpot: Number(sig.entry),
+      legVol: locked.legVol || 0,
+      oiConfirm: locked.oiConfirm || { label: 'LOCKED AT SIGNAL', cls: 'b-neutral', detail: '' },
+      sourceTag: locked.sourceTag || 'LOCKED LIVE',
+      isLive: Boolean(locked.isLive),
+      move50: projAt(dS50, 10),
+      moveT1: { px: locked.optT1, dOpt: Number((locked.optT1 - locked.optEntry).toFixed(2)) },
+      moveT2: { px: locked.optT2, dOpt: Number((locked.optT2 - locked.optEntry).toFixed(2)) },
+      moveT3: { px: locked.optT3, dOpt: Number((locked.optT3 - locked.optEntry).toFixed(2)) },
+      moveSL: { px: locked.optSL, dOpt: Number((locked.optSL - locked.optEntry).toFixed(2)) },
+      projAt
+    };
+  }
+
   const refNow = isDemoActive() ? (demoEngine.getVisibleBars().slice(-1)[0]?.time || Date.now()) : Date.now();
-  const closeMs = sig.signalCloseTime || (sig.timestamp + 300000);
+  const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
   const ageMin = (refNow - closeMs) / 60000;
-  const maxFreshMin = Math.max(25, Number(uiPrefs.signalFreshnessMin) || 25);
+  const maxFreshMin = Math.max(15, Math.min(25, Number(uiPrefs.signalFreshnessMin) || 20));
   const liveSpot = Number(chain?.spot || state.marketQuotes.get(sig.instrument)?.ltp || sig.entry);
   const spotDrift = Math.abs(liveSpot - Number(sig.entry));
   const strikeStep = inst.strikeStep || 50;
 
   const useLiveChainForSignal = Boolean(
     chain && Array.isArray(chain.rows) && chain.rows.length &&
-    ageMin <= maxFreshMin && spotDrift <= strikeStep * 2.2
+    ageMin <= maxFreshMin && spotDrift <= strikeStep * 1.8
   );
 
   if (useLiveChainForSignal) {
@@ -4202,12 +4395,10 @@ function buildSignalRealOptionGreeksPreview(sig) {
       if (proj) {
         const ltp = proj.liveLtp, optEntry = proj.optionEntry;
         const delta = proj.greeks.delta, gamma = proj.greeks.gamma, theta = proj.greeks.theta, iv = proj.greeks.iv;
-        const isLong = sig.direction === 'LONG';
         const projAt = (dS, holdMin = 15) => {
           const px = proj.projectAtSpot(Number(sig.entry) + dS, holdMin);
           return { dOpt: Number((px - optEntry).toFixed(2)), px };
         };
-        const dS50 = isLong ? 50 : -50;
         const pcr = Number(chain.analytics?.pcr);
         const legVol = Number(leg.volume) || 0;
         let oiConfirm = { label: 'OI NEUTRAL', cls: 'b-neutral', detail: '' };
@@ -4222,13 +4413,31 @@ function buildSignalRealOptionGreeksPreview(sig) {
             else oiConfirm = { label: `OI BALANCED (PCR ${pcr})`, cls: 'b-neutral', detail: `Vol ${(legVol / 1000).toFixed(0)}K` };
           }
         }
+        const sourceTag = chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL';
+
+        // Freeze this exact snapshot permanently so given signal values NEVER drift or change strikes later!
+        if (allowLock && !isDemoActive() && sig.id) {
+          state.lockedSignalSnapshots[sig.id] = {
+            strike: leg.strike,
+            optionType: leg.optionType,
+            symbolToken: leg.symbolToken || null,
+            ltp, optEntry, optSL: proj.sl, optT1: proj.t1, optT2: proj.t2, optT3: proj.t3,
+            riskPerUnit: proj.riskPerUnit, estRiskPerLot: proj.estRiskPerLot,
+            delta, gamma, theta, iv, legVol, oiConfirm, sourceTag,
+            isLive: Boolean(chain.isLiveBrokerData),
+            lockedAt: Date.now()
+          };
+          saveLockedSignalSnapshots();
+        }
+
         return {
           chain, leg, inst, proj,
+          isLocked: Boolean(allowLock && !isDemoActive()),
+          currentLtp: ltp,
           ltp, optEntry, optSL: proj.sl, optT1: proj.t1, optT2: proj.t2, optT3: proj.t3,
           optionRR: proj.optionRR, riskPerUnit: proj.riskPerUnit, estRiskPerLot: proj.estRiskPerLot,
           delta, gamma, theta, iv, refSpot: Number(sig.entry), legVol, oiConfirm,
-          sourceTag: chain.feedTier === 'UPSTOX_LIVE' ? 'LIVE UPSTOX' : chain.feedTier === 'NSE_LIVE' ? 'LIVE NSE' : 'BS MODEL',
-          isLive: Boolean(chain.isLiveBrokerData),
+          sourceTag, isLive: Boolean(chain.isLiveBrokerData),
           move50: projAt(dS50, 10),
           moveT1: { px: proj.t1, dOpt: Number((proj.t1 - optEntry).toFixed(2)) },
           moveT2: { px: proj.t2, dOpt: Number((proj.t2 - optEntry).toFixed(2)) },
@@ -4246,8 +4455,6 @@ function buildSignalRealOptionGreeksPreview(sig) {
     targetDelta: uiPrefs.greeksCfg?.targetDelta || 0.55, ivPct: atmIv
   });
   if (!hist) return null;
-  const isLong = sig.direction === 'LONG';
-  const dS50 = isLong ? 50 : -50;
   const projAt = (dS, holdMin = 15) => {
     const px = hist.projectAt(Number(sig.entry) + dS, holdMin);
     return { dOpt: Number((px - hist.optEntry).toFixed(2)), px };
@@ -4256,6 +4463,7 @@ function buildSignalRealOptionGreeksPreview(sig) {
     chain: chain || null,
     leg: { strike: hist.strike, optionType: hist.optionType, ltp: hist.optEntry },
     inst,
+    isLocked: false, currentLtp: null,
     ltp: hist.optEntry, optEntry: hist.optEntry,
     optSL: hist.optSL, optT1: hist.optT1, optT2: hist.optT2, optT3: hist.optT3,
     riskPerUnit: hist.riskPerUnit, estRiskPerLot: hist.estRiskPerLot,
@@ -4336,7 +4544,7 @@ function renderSignals() {
         ? `<span class="badge ${vr >= 1.25 ? 'b-bull' : vr < 0.75 ? 'b-warn' : 'b-neutral'}" style="font-size:9px;" title="Real ${s.quality.volSource === 'FUTURES' ? 'Near-Month Futures' : s.quality.volSource === 'ETF_PROXY' ? 'ETF Proxy' : 'Exchange'} Volume vs 20-SMA">Vol ${vr.toFixed(1)}×</span>`
         : '';
       const optColHtml = gk
-        ? `<div class="num"><strong>${gk.leg.strike} ${gk.leg.optionType}</strong> · ₹${gk.ltp.toFixed(1)} <span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}" style="font-size:9px;">${gk.sourceTag}</span></div>
+        ? `<div class="num"><strong>${gk.leg.strike} ${gk.leg.optionType}</strong> · ₹${gk.ltp.toFixed(1)}${gk.isLocked && Number.isFinite(gk.currentLtp) && Math.abs(gk.currentLtp - gk.ltp) >= 0.5 ? ` <span class="muted" style="font-size:9.5px;">(Now ₹${gk.currentLtp.toFixed(1)})</span>` : ''} <span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}" style="font-size:9px;">${gk.isLocked ? '🔒 ' : ''}${gk.sourceTag}</span></div>
            <div class="muted num" style="font-size:10px;">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>
            <div style="margin-top:2px;display:flex;gap:3px;flex-wrap:wrap;">${volBadgeHtml}<span class="badge ${gk.oiConfirm.cls}" style="font-size:9px;" title="${escapeHtml(gk.oiConfirm.detail)}">${gk.oiConfirm.label}</span></div>`
         : `<div class="num muted">${s.refStrike} ${s.optionBias} ${volBadgeHtml}</div><div class="muted" style="font-size:10px;">Loading chain…</div>`;
@@ -4401,7 +4609,7 @@ function renderSignals() {
             Spot Open <strong>${s.entry}</strong> · SL <strong class="bear">${s.sl}</strong> · T1/T2/T3 <strong class="bull">${s.t1}/${s.t2}/${s.t3}</strong>
           </div>
           ${gk ? `<div class="panel" style="background:var(--bg-subtle);padding:6px 8px;margin-bottom:7px;font-size:11px;">
-            <div class="row"><strong>${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.ltp.toFixed(1)}</strong><span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}">${gk.sourceTag}</span></div>
+            <div class="row"><strong>${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.ltp.toFixed(1)}</strong>${gk.isLocked && Number.isFinite(gk.currentLtp) && Math.abs(gk.currentLtp - gk.ltp) >= 0.5 ? ` <span class="muted num" style="font-size:10px;">(Now ₹${gk.currentLtp.toFixed(1)})</span>` : ''}<span class="badge ${gk.isLive ? 'b-bull' : 'b-neutral'}">${gk.sourceTag}</span></div>
             <div class="num muted">Δ${gk.delta.toFixed(2)} · Γ${gk.gamma.toFixed(4)} · Θ${gk.theta.toFixed(1)} · IV ${gk.iv.toFixed(1)}%</div>
             <div class="num" style="font-weight:700;">Opt Entry <strong>₹${gk.optEntry.toFixed(1)}</strong> · SL <span class="bear">₹${gk.optSL.toFixed(1)}</span> · <span class="bull">T1 ₹${gk.optT1.toFixed(1)} / T2 ₹${gk.optT2.toFixed(1)} / T3 ₹${gk.optT3.toFixed(1)}</span></div>
           </div>` : ''}
@@ -5977,7 +6185,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.8.2)',
+    'Complete Operations & User Manual (v3.9.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -5987,7 +6195,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.8.2.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.9.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6117,6 +6325,9 @@ async function runLiveQuoteTick(arg = false) {
         }
       }
 
+      if (activeTM().getOpenTrades().length && (mktOpen || isManual)) {
+        pollOpenTradeOptionLtps(isManual);
+      }
       if (updated.length) {
         patchLiveQuotesDOM(updated);
         if (tradeStateChanged) renderAll();
@@ -6138,6 +6349,20 @@ function scheduleNextQuoteTick() {
   }, intervalMs);
 }
 
+let lastBoundaryMinuteKey = '';
+let candlePollInFlight = false;
+
+async function runCandleBoundarySync() {
+  if (candlePollInFlight || isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
+  candlePollInFlight = true;
+  try {
+    const syms = Array.from(new Set([state.activeSymbol, ...(uiPrefs.tradingInstruments || [])])).filter(Boolean);
+    await Promise.allSettled(syms.map((s) => fetchInstrumentData(s, true, true)));
+    renderAll();
+  } catch (_) {}
+  finally { candlePollInFlight = false; }
+}
+
 function configurePolling() {
   if (quoteTimer) { clearTimeout(quoteTimer); quoteTimer = null; }
   if (candleTimer) { clearInterval(candleTimer); candleTimer = null; }
@@ -6146,20 +6371,29 @@ function configurePolling() {
 
   if (uiPrefs.autoPollEnabled && !isDemoActive() && !execEngine.automationPaused && isAutoPollPermittedNow()) {
     scheduleNextQuoteTick();
-    let wlRoundRobinIdx = 0;
-    candleTimer = setInterval(async () => {
+    // Precision Candle-Close Scheduler: checks every 2s and fires IMMEDIATELY at :03s past every 1m boundary
+    // (for 1m ORB & 5m Supertrend/VWAP) + fallback every 25s so signals arrive in <4s instead of 15–24 min late!
+    let lastFallbackAt = Date.now();
+    candleTimer = setInterval(() => {
       if (isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
-      try {
-        await fetchInstrumentData(state.activeSymbol, true, true);
-        const tradeSpots = uiPrefs.tradingInstruments.filter((s) => s !== state.activeSymbol);
-        if (tradeSpots.length) {
-          const nextSym = tradeSpots[wlRoundRobinIdx % tradeSpots.length];
-          wlRoundRobinIdx++;
-          await fetchInstrumentData(nextSym, true, true).catch(() => {});
-        }
-        renderAll();
-      } catch (_) {}
-    }, 15000);
+      const now = Date.now();
+      const ist = new Date(now + 19800000);
+      const sec = ist.getUTCSeconds();
+      const min = ist.getUTCMinutes();
+      const hr = ist.getUTCHours();
+      const minKey = `${hr}:${min}`;
+      const is5mBoundary = (min % 5 === 0) && sec >= 2 && sec <= 12;
+      const is1mOrbBoundary = (state.engines.orb930 !== false) && sec >= 2 && sec <= 12;
+
+      if ((is5mBoundary || is1mOrbBoundary) && lastBoundaryMinuteKey !== minKey) {
+        lastBoundaryMinuteKey = minKey;
+        lastFallbackAt = now;
+        runCandleBoundarySync();
+      } else if ((now - lastFallbackAt) >= 25000) {
+        lastFallbackAt = now;
+        runCandleBoundarySync();
+      }
+    }, 2000);
   }
 }
 
@@ -7220,7 +7454,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.8.2 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.9.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
@@ -7589,11 +7823,15 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   splashCtrl.setProgress(52, bootMkt.isHoliday ? `Holiday (${bootMkt.holidayName}) · Auto-Fetch Paused` : (bootMkt.isOpen ? 'NSE/BSE Live · Restoring Vaults…' : `Market Closed · Next Open ${bootMkt.nextOpen}`));
   syncSettingsInputs();
   renderAll();
-  if (state.workerUrl) { verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }); }
+  if (state.workerUrl) {
+    // Await Worker + Upstox connection state BEFORE first fetch so boot never falls back to Delayed Yahoo!
+    await Promise.race([
+      verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }),
+      new Promise((r) => setTimeout(r, 2500))
+    ]);
+  }
   refreshWakeLock();
-  splashCtrl.setProgress(80, bootMkt.isOpen ? 'Streaming Scoped Watchlist & Chart…' : 'Loading Last Session Snapshot…');
-  // Always load ONE fast last-session snapshot on boot so Chart, Indicators & Header aren't blank on holidays/after-hours;
-  // continuous auto-polling inside configurePolling() still stays strictly paused outside live market hours!
+  splashCtrl.setProgress(80, bootMkt.isOpen ? 'Streaming Live Upstox Watchlist & Chart…' : 'Loading Last Session Snapshot…');
   await runLiveQuoteTick({ manual: true });
   fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
   configurePolling();

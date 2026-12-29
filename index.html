@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.8</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v3.9</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.8.2" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.8.2" />
+  <link rel="stylesheet" href="./css/tokens.css?v=3.9.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=3.9.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.8.2) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.9.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.8.2</div>
+        <div class="splash-sub">AUTO TRADER · v3.9.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.8.2</span>
+          <span class="num">v3.9.0</span>
         </div>
       </div>
     </aside>
@@ -337,7 +337,7 @@
               <button class="chip-toggle" data-ov="bb">BB(20,2)</button>
               <button class="chip-toggle" data-ov="rsi">RSI(14)</button>
               <button class="chip-toggle on" data-ov="cleanLevels">R/S Levels</button>
-            <button class="chip-toggle on" data-ov="orb" title="09:30–09:35 ORB High / Mid / Low">ORB 9:30</button>
+            <button class="chip-toggle on" data-ov="orb" title="09:30–09:35 ORB (1m Entry) High / Mid / Low">ORB 9:30</button>
               <button class="chip-toggle on" data-ov="signals">Signals</button>
               <button class="chip-toggle on" data-ov="trades">Trades</button>
               <button class="chip-toggle on" data-ov="volume">Vol</button>
@@ -628,7 +628,7 @@
             <select id="sig-filter-strat" class="sel sel-sm">
               <option value="ALL">All Strategies</option>
               <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
-              <option value="ORB_930_935">09:30–09:35 ORB</option>
+              <option value="ORB_930_935">09:30–09:35 ORB (1m Entry)</option>
               <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
             </select>
             <select id="sig-filter-dir" class="sel sel-sm">
@@ -697,7 +697,7 @@
                 <select id="sc-strat-filter" class="sel sel-sm" title="Filter scorecard by Strategy">
                   <option value="ALL" selected>Strategy: All Active</option>
                   <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
-                  <option value="ORB_930_935">09:30–09:35 ORB</option>
+                  <option value="ORB_930_935">09:30–09:35 ORB (1m Entry)</option>
                   <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
                 </select>
                 <select id="sc-period-filter" class="sel sel-sm" title="Select evaluation time window (auto-fetches if needed)">
@@ -861,7 +861,7 @@
             <select id="hist-strategy" class="sel sel-sm">
               <option value="ALL">All Strategies</option>
               <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
-              <option value="ORB_930_935">09:30–09:35 ORB</option>
+              <option value="ORB_930_935">09:30–09:35 ORB (1m Entry)</option>
               <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
               <option value="OPTION_CHAIN_GREEKS">Option Chain Greeks</option>
               <option value="SPREAD_AUTO">Option Spreads (All)</option>
@@ -989,7 +989,7 @@
               <label class="field-lbl">Signal Strategy to Test</label>
               <select id="bt-strategy" class="sel" style="margin-bottom:6px;">
                 <option value="SUPERTREND_PRO_V2" selected>Supertrend Pro V2</option>
-                <option value="ORB_930_935">09:30–09:35 ORB (Breakout + Rejections)</option>
+                <option value="ORB_930_935">09:30–09:35 ORB (1m Entry) (Breakout + Rejections)</option>
                 <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
                 <option value="ALL">All 3 Strategies Combined</option>
               </select>
@@ -1855,6 +1855,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.8.2"></script>
+  <script type="module" src="./js/app.js?v=3.9.0"></script>
 </body>
 </html>

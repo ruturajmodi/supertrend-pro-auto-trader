@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.8.2):
+// Cloudflare Worker (Production v3.9.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -1075,7 +1075,12 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
     if (!Number.isFinite(ts)) continue;
     byTs.set(ts, { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, oi: Number(row[6]) || 0 });
   }
-  const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({ ...b, confirmed: idx < arr.length - 1 }));
+  const stepMs = unit === 'minutes' ? step * 60000 : unit === 'hours' ? step * 3600000 : 86400000;
+  const nowConfirmMs = Date.now() - 1500;
+  const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({
+    ...b,
+    confirmed: (idx < arr.length - 1) || ((b.time + stepMs) <= nowConfirmMs)
+  }));
   return { ok: true, status: 200, source: 'LIVE (Upstox Free API V3)', bars, chunksFetched: chunks.length, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
 }
 
@@ -1104,18 +1109,26 @@ async function searchUpstoxNearFutureForSymbol(env, sym) {
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
   const hdrs = upstoxHeaders(token);
 
-  // Query current_month first; if today is expiry or empty, automatically check next_month!
-  for (const expFilter of ['current_month', 'next_month']) {
+  // Per Official Upstox /v2/instruments/search API spec:
+  // `segments=FUT` filters Futures (NOT `instrument_types=FUT` which is only for CE/PE/Series!).
+  const attempts = [
+    { query: sym, exchanges: meta.exchange, segments: 'FUT', expiry: 'current_month', records: '20', tag: 'FUT_CUR_M' },
+    { query: sym, exchanges: meta.exchange, segments: 'FUT', expiry: 'next_month',    records: '20', tag: 'FUT_NXT_M' },
+    { query: `${sym} FUT`, exchanges: meta.exchange, segments: 'FUT',                 records: '30', tag: 'FUT_ALL' },
+    { query: `${sym} FUT`, exchanges: meta.exchange, segments: 'FO',                  records: '30', tag: 'FO_FALLBACK' }
+  ];
+
+  for (const att of attempts) {
     try {
       const qs = new URLSearchParams({
-        query: sym,
-        exchanges: meta.exchange,
-        segments: 'FO',
-        instrument_types: 'FUT',
-        expiry: expFilter,
+        query: att.query,
+        exchanges: att.exchanges,
+        segments: att.segments,
         page_number: '1',
-        records: '20'
+        records: att.records
       });
+      if (att.expiry) qs.set('expiry', att.expiry);
+
       const r = await fetch(`${UPSTOX_BASE}/v2/instruments/search?${qs.toString()}`, { headers: hdrs });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d?.status !== 'success' || !Array.isArray(d?.data) || !d.data.length) continue;
@@ -1125,8 +1138,11 @@ async function searchUpstoxNearFutureForSymbol(env, sym) {
           const itype = String(item.instrument_type || '').toUpperCase();
           const und = String(item.underlying_symbol || '').toUpperCase();
           const seg = String(item.segment || '').toUpperCase();
+          const tsym = String(item.trading_symbol || '').toUpperCase();
           const expIso = String(item.expiry || '').slice(0, 10);
-          return itype === 'FUT' && und === meta.underlying && seg === meta.segment && (!expIso || expIso >= todayIso);
+          const isFut = itype === 'FUT' || tsym.includes(' FUT');
+          const matchesUnd = und === meta.underlying || tsym.startsWith(`${meta.underlying} `);
+          return isFut && matchesUnd && seg === meta.segment && (!expIso || expIso >= todayIso);
         })
         .sort((a, b) => String(a.expiry || '').localeCompare(String(b.expiry || '')));
 
@@ -1139,7 +1155,7 @@ async function searchUpstoxNearFutureForSymbol(env, sym) {
           segment: best.segment,
           expiryDate: String(best.expiry || '').slice(0, 10),
           lotSize: Number(best.lot_size) || null,
-          discoveredVia: `UPSTOX_SEARCH_${expFilter.toUpperCase()}`
+          discoveredVia: `UPSTOX_SEARCH_${att.tag}`
         };
       }
     } catch (_) {}
@@ -1153,7 +1169,7 @@ async function resolveUpstoxNearFuturesMap(env, forceRefresh = false, singleSymb
     if (!singleSymbol || runtimeFuturesMap.contracts[singleSymbol]) return runtimeFuturesMap;
   }
   if (!forceRefresh) {
-    const saved = await kvGet(env, 'upstox_futures_keys', null);
+    const saved = await kvGet(env, 'upstox_futures_keys_v2', null);
     if (saved?.contracts && saved.expiresAt > now && Object.keys(saved.contracts).length) {
       runtimeFuturesMap = saved;
       if (!singleSymbol || saved.contracts[singleSymbol]) return saved;
@@ -1179,7 +1195,7 @@ async function resolveUpstoxNearFuturesMap(env, forceRefresh = false, singleSymb
   };
   if (Object.keys(existingContracts).length) {
     runtimeFuturesMap = entry;
-    await kvSet(env, 'upstox_futures_keys', entry);
+    await kvSet(env, 'upstox_futures_keys_v2', entry);
   }
   return entry;
 }
@@ -2088,7 +2104,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.8.2',
+        version: '3.9.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

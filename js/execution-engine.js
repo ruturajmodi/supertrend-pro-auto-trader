@@ -5,6 +5,7 @@
 import {
   DEFAULT_RISK_CONFIG,
   calculateTradeQuantity,
+  calculateSpreadLots,
   checkRiskControls,
   applySpreadAndSlippage,
   estimateTransactionCosts
@@ -387,6 +388,12 @@ export class UnifiedExecutionEngine {
       this.dailyStats.realizedPnL = Number((this.dailyStats.realizedPnL + t.netPnL).toFixed(2));
       this.dailyStats.totalCharges = Number((this.dailyStats.totalCharges + charges).toFixed(2));
       if (t.netPnL >= 0) this.dailyStats.wins++; else this.dailyStats.losses++;
+      if (this.executionMode !== 'LIVE' && this.paperAdapter?.positions) {
+        const curQty = this.paperAdapter.positions.get(t.instrument) || 0;
+        const remQty = Math.max(0, curQty - (t.executedQuantity || 0));
+        if (remQty <= 0) this.paperAdapter.positions.delete(t.instrument);
+        else this.paperAdapter.positions.set(t.instrument, remQty);
+      }
       this.tradeManager.persist();
       this.saveConfig();
 

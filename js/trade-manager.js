@@ -151,7 +151,11 @@ export class CentralTradeManager {
     if (!Number.isFinite(slNum) || slNum <= 0) return { ok: false, reason: 'Stop-loss must be a valid positive number.' };
 
     if (isSpotSL && trade.spotTracking) {
-      const isSpotLong = (trade.underlyingDirection || trade.direction) === 'LONG';
+      const inferredSpotDir = trade.underlyingDirection
+      || (trade.spotTracking && Number.isFinite(trade.spotTracking.spotTargets?.t1) && Number.isFinite(trade.spotTracking.spotEntry)
+          ? (trade.spotTracking.spotTargets.t1 >= trade.spotTracking.spotEntry ? 'LONG' : 'SHORT')
+          : (trade.optionType === 'PE' ? 'SHORT' : trade.direction));
+    const isSpotLong = inferredSpotDir === 'LONG';
       const refSpot = Number.isFinite(currentMarketPrice) ? currentMarketPrice : trade.spotTracking.spotEntry;
       if (isSpotLong && slNum >= refSpot) return { ok: false, reason: `Spot LONG SL (${slNum}) must be below Spot (${refSpot}).` };
       if (!isSpotLong && slNum <= refSpot) return { ok: false, reason: `Spot SHORT SL (${slNum}) must be above Spot (${refSpot}).` };

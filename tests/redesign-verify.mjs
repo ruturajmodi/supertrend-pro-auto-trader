@@ -415,7 +415,24 @@ const realUpdates = applyLiveOptionQuotesToChain(fakeLiveChain, { 'NSE_FO|102': 
 assert.equal(realUpdates.length, 1, 'applyLiveOptionQuotesToChain must apply exact real exchange quote updates');
 assert.equal(fakeLiveChain.rows[0].pe.ltp, 135.25, 'Exact exchange LTP 135.25 must be applied cleanly');
 
-console.log('ALL v3.8.2 REDESIGN TESTS PASSED');
+// 28. Verify v3.9.0 1-Minute ORB Entry Engine + calculateSpreadLots Import Integrity
+const synth1m = [];
+const baseDay = Date.UTC(2026, 11, 28, 3, 45, 0); // 09:15 IST
+for (let m = 0; m < 45; m++) {
+  const ts = baseDay + m * 60000;
+  // 09:30-09:34 (m = 15..19): tight ORB range 25200..25220; at 09:36 (m = 21): strong 1m breakout to 25245!
+  let o = 25208, h = 25216, l = 25202, c = 25212;
+  if (m === 21) { o = 25218; h = 25248; l = 25216; c = 25245; }
+  else if (m > 21) { o = 25245; h = 25258; l = 25240; c = 25252; }
+  synth1m.push({ time: ts, open: o, high: h, low: l, close: c, volume: 12000, confirmed: true });
+}
+const orb1mOut = evaluateORB930Strategy(niftyInst, gen.bars, { orbUse1mEntry: true }, synth1m);
+assert.ok(orb1mOut.uses1mEntry === true, 'ORB engine must activate 1m entry stream when bars1m provided');
+const has1mBreak = orb1mOut.signals.some((s) => s.entryTimeframe === '1m' && s.setup === 'ORB_BREAKOUT');
+assert.ok(has1mBreak, '1m ORB engine must emit fast 1m breakout entry signal right after 09:35');
+
+console.log('ALL v3.9.0 REDESIGN TESTS PASSED');
+
 
 
 
