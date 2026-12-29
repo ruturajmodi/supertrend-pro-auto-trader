@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.9.0)
+// js/app.js — Institutional Workstation Controller (v3.9.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -1974,6 +1974,8 @@ async function syncCloudAutomationConfig(silent = true) {
         telegramEnabled: Boolean(notifMgr.prefs.telegramEnabled),
         telegramChatId: notifMgr.prefs.telegramChatId || '',
         autoChartBriefings: notifMgr.prefs.autoChartBriefings !== false,
+        preMarketChartEnabled: notifMgr.prefs.preMarketChartEnabled !== false,
+        postMarketChartEnabled: notifMgr.prefs.postMarketChartEnabled !== false,
         preMarketChartTime: notifMgr.prefs.preMarketChartTime || '09:05',
         postMarketChartTime: notifMgr.prefs.postMarketChartTime || '15:35',
         emailEnabled: Boolean(notifMgr.prefs.emailEnabled),
@@ -6058,8 +6060,11 @@ function syncSettingsInputs() {
   if (volLbl) volLbl.textContent = `${volPct}%`;
   setChk('notif-tg', notifMgr.prefs.telegramEnabled);
   setChk('notif-auto-chart-briefings', notifMgr.prefs.autoChartBriefings !== false);
+  setChk('notif-pre-chart-on', notifMgr.prefs.preMarketChartEnabled !== false);
+  setChk('notif-post-chart-on', notifMgr.prefs.postMarketChartEnabled !== false);
   setVal('notif-pre-chart-time', notifMgr.prefs.preMarketChartTime || '09:05');
   setVal('notif-post-chart-time', notifMgr.prefs.postMarketChartTime || '15:35');
+  updateChartScheduleBadge();
   setVal('notif-tg-chat', notifMgr.prefs.telegramChatId || '');
   setVal('notif-ntfy-topic', notifMgr.prefs.ntfyTopic || '');
   renderCloudStatusText();
@@ -6185,7 +6190,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.9.0)',
+    'Complete Operations & User Manual (v3.9.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6195,7 +6200,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.9.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.9.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -7123,6 +7128,54 @@ document.getElementById('btn-enable-push')?.addEventListener('click', async () =
     alert(`Push not enabled: ${res.reason || res.permission}`);
   }
 });
+
+function updateChartScheduleBadge() {
+  const b = document.getElementById('notif-chart-sched-badge');
+  if (!b) return;
+  const masterOn = notifMgr.prefs.autoChartBriefings !== false;
+  const preOn = masterOn && notifMgr.prefs.preMarketChartEnabled !== false;
+  const postOn = masterOn && notifMgr.prefs.postMarketChartEnabled !== false;
+  const preT = notifMgr.prefs.preMarketChartTime || '09:05';
+  const postT = notifMgr.prefs.postMarketChartTime || '15:35';
+
+  const preInp = document.getElementById('notif-pre-chart-time');
+  const postInp = document.getElementById('notif-post-chart-time');
+  const preChk = document.getElementById('notif-pre-chart-on');
+  const postChk = document.getElementById('notif-post-chart-on');
+  if (preChk) preChk.disabled = !masterOn;
+  if (postChk) postChk.disabled = !masterOn;
+  if (preInp) preInp.disabled = !preOn;
+  if (postInp) postInp.disabled = !postOn;
+
+  if (!masterOn || (!preOn && !postOn)) {
+    b.textContent = 'AUTO-SEND OFF';
+    b.className = 'badge b-neutral';
+  } else {
+    b.textContent = `Pre ${preOn ? preT + ' ON' : 'OFF'} · Post ${postOn ? postT + ' ON' : 'OFF'}`;
+    b.className = 'badge b-bull';
+  }
+}
+
+['notif-auto-chart-briefings', 'notif-pre-chart-on', 'notif-post-chart-on', 'notif-pre-chart-time', 'notif-post-chart-time'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', async () => {
+    notifMgr.savePrefs({
+      autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
+      preMarketChartEnabled: Boolean(document.getElementById('notif-pre-chart-on')?.checked),
+      postMarketChartEnabled: Boolean(document.getElementById('notif-post-chart-on')?.checked),
+      preMarketChartTime: document.getElementById('notif-pre-chart-time')?.value || '09:05',
+      postMarketChartTime: document.getElementById('notif-post-chart-time')?.value || '15:35'
+    });
+    updateChartScheduleBadge();
+    const synced = await syncCloudAutomationConfig(true);
+    const bTxt = document.getElementById('notif-chart-sched-badge')?.textContent || 'Updated';
+    showToast({
+      type: 'NEW_SIGNAL',
+      title: synced ? 'Telegram Chart Schedule Synced' : 'Telegram Chart Schedule Saved',
+      body: bTxt
+    });
+  });
+});
+
 document.getElementById('btn-save-notif')?.addEventListener('click', () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
   const soundOn = document.getElementById('notif-sound')?.checked ?? true;
@@ -7138,6 +7191,8 @@ document.getElementById('btn-save-notif')?.addEventListener('click', () => {
     soundEnabled: soundOn,
     telegramEnabled: document.getElementById('notif-tg').checked,
     autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
+    preMarketChartEnabled: Boolean(document.getElementById('notif-pre-chart-on')?.checked),
+    postMarketChartEnabled: Boolean(document.getElementById('notif-post-chart-on')?.checked),
     preMarketChartTime: document.getElementById('notif-pre-chart-time')?.value || '09:05',
     postMarketChartTime: document.getElementById('notif-post-chart-time')?.value || '15:35',
     telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
@@ -7454,7 +7509,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.9.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.9.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

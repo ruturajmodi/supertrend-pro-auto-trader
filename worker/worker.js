@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.9.0):
+// Cloudflare Worker (Production v3.9.1):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -67,6 +67,7 @@ const SCRIP_CACHE_TTL_MS = 10 * 60 * 1000;
 const OI_BASE_CACHE = new Map();
 const NSE_OC_CACHE = new Map();
 const UPSTOX_EXPIRY_CACHE = new Map();
+const RUNTIME_CHART_SENT = new Set();
 let runtimeFuturesMap = null; // key -> { ts, payload }
 const NSE_OC_CACHE_TTL_MS = 8000;
 let runtimeUpstoxToken = null;
@@ -683,13 +684,37 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
   const results = [];
   const upstoxTok = await getUpstoxToken(env);
 
+  const kvLogKey = `chart_sent_log_${dateKey}`;
+  const kvSentMap = (!force && env?.DB) ? (await kvGet(env, kvLogKey, {}) || {}) : {};
+
   for (let idx = 0; idx < syms.length; idx++) {
     const sym = syms[idx];
     const meta = INDEX_META[sym];
     const evId = `${isPost ? 'POST' : 'PRE'}_CHART_${dateKey}_${sym}`;
-    if (!force && env?.DB) {
-      const already = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(evId).first();
-      if (already) continue;
+    let claimedInDb = false;
+
+    if (!force) {
+      // Layer 1 & 2: In-memory + app_kv backup check
+      if (RUNTIME_CHART_SENT.has(evId) || kvSentMap[evId]) continue;
+
+      // Layer 3: Atomic D1 claim-before-send using exact schema columns (event_id, event_type, channel_summary, sent_at)
+      if (env?.DB) {
+        try {
+          const claimRes = await env.DB.prepare(
+            'INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)'
+          ).bind(evId, isPost ? 'POST_CHART' : 'PRE_CHART', 'TELEGRAM_PHOTO', Date.now()).run();
+          if ((claimRes?.meta?.changes ?? 0) === 0) {
+            RUNTIME_CHART_SENT.add(evId);
+            continue;
+          }
+          claimedInDb = true;
+        } catch (dbErr) {
+          // Fallback: if notifications_sent check fails for any reason, still lock via app_kv before sending!
+          kvSentMap[evId] = Date.now();
+          await kvSet(env, kvLogKey, kvSentMap);
+        }
+      }
+      RUNTIME_CHART_SENT.add(evId);
     }
 
     try {
@@ -787,12 +812,25 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
       }
 
       const tgOut = await sendTelegramPhoto(env, chatId, pngBlob, caption, `${sym.toLowerCase()}-${isPost ? 'post-review' : 'pre-levels'}-${chartDateLabel}.png`);
-      if (tgOut.ok && env?.DB && !force) {
-        await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, channel, sent_at) VALUES (?, ?, ?)').bind(evId, 'TELEGRAM_PHOTO', Date.now()).run();
+      if (tgOut.ok && !force) {
+        kvSentMap[evId] = Date.now();
+        if (env?.DB) await kvSet(env, kvLogKey, kvSentMap);
+      } else if (!tgOut.ok && !force) {
+        // Release claim only if Telegram send actually failed so next cron tick can retry once
+        RUNTIME_CHART_SENT.delete(evId);
+        if (claimedInDb && env?.DB) {
+          await env.DB.prepare('DELETE FROM notifications_sent WHERE event_id = ?').bind(evId).run().catch(() => {});
+        }
       }
       results.push({ sym, phase: isPost ? 'POST' : 'PRE', ok: tgOut.ok, error: tgOut.error || null });
       if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 1100));
     } catch (err) {
+      if (!force) {
+        RUNTIME_CHART_SENT.delete(evId);
+        if (claimedInDb && env?.DB) {
+          await env.DB.prepare('DELETE FROM notifications_sent WHERE event_id = ?').bind(evId).run().catch(() => {});
+        }
+      }
       results.push({ sym, phase: isPost ? 'POST' : 'PRE', ok: false, error: err.message });
     }
   }
@@ -1485,15 +1523,17 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   };
   const preStartMins = parseHHMM(cloudCfg?.notif?.preMarketChartTime, 545);   // Default 09:05 IST
   const postStartMins = parseHHMM(cloudCfg?.notif?.postMarketChartTime, 935); // Default 15:35 IST
-  const autoChartsOn = cloudCfg?.notif?.autoChartBriefings !== false && cloudCfg?.notif?.telegramEnabled !== false;
-  const isPreMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= preStartMins && mins <= (preStartMins + 14);
-  const isPostMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= postStartMins && mins <= (postStartMins + 14);
+  const masterChartsOn = cloudCfg?.notif?.autoChartBriefings !== false && cloudCfg?.notif?.telegramEnabled !== false;
+  const preChartEnabled = masterChartsOn && cloudCfg?.notif?.preMarketChartEnabled !== false;
+  const postChartEnabled = masterChartsOn && cloudCfg?.notif?.postMarketChartEnabled !== false;
+  const isPreMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= preStartMins && mins <= (preStartMins + 9);
+  const isPostMarketWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= postStartMins && mins <= (postStartMins + 9);
 
-  if (autoChartsOn && isPreMarketWindow) {
+  if (preChartEnabled && isPreMarketWindow) {
     const preRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'PRE', dateKey, force: false });
     preRes.filter((r) => r.ok).forEach((r) => report.actions.push(`PRE_CHART_PNG_SENT:${r.sym}`));
   }
-  if (autoChartsOn && isPostMarketWindow) {
+  if (postChartEnabled && isPostMarketWindow) {
     const postRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'POST', dateKey, force: false });
     postRes.filter((r) => r.ok).forEach((r) => report.actions.push(`POST_CHART_PNG_SENT:${r.sym}`));
   }
@@ -2104,7 +2144,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.9.0',
+        version: '3.9.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

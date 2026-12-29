@@ -415,7 +415,7 @@ const realUpdates = applyLiveOptionQuotesToChain(fakeLiveChain, { 'NSE_FO|102': 
 assert.equal(realUpdates.length, 1, 'applyLiveOptionQuotesToChain must apply exact real exchange quote updates');
 assert.equal(fakeLiveChain.rows[0].pe.ltp, 135.25, 'Exact exchange LTP 135.25 must be applied cleanly');
 
-// 28. Verify v3.9.0 1-Minute ORB Entry Engine + calculateSpreadLots Import Integrity
+// 28. Verify v3.9.1 1-Minute ORB Entry Engine + calculateSpreadLots Import Integrity
 const synth1m = [];
 const baseDay = Date.UTC(2026, 11, 28, 3, 45, 0); // 09:15 IST
 for (let m = 0; m < 45; m++) {
@@ -431,7 +431,7 @@ assert.ok(orb1mOut.uses1mEntry === true, 'ORB engine must activate 1m entry stre
 const has1mBreak = orb1mOut.signals.some((s) => s.entryTimeframe === '1m' && s.setup === 'ORB_BREAKOUT');
 assert.ok(has1mBreak, '1m ORB engine must emit fast 1m breakout entry signal right after 09:35');
 
-console.log('ALL v3.9.0 REDESIGN TESTS PASSED');
+console.log('ALL v3.9.1 REDESIGN TESTS PASSED');
 
 
 
