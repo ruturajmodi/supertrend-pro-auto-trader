@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.1.1)
+// js/app.js — Institutional Workstation Controller (v4.2.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -442,6 +442,21 @@ const upstoxWS = new UpstoxV3WebSocketClient({
     }
 
     if (tradeStateChanged) { renderAll(); return; }
+
+    // Instant Real-Time Candle-Close Rollover Trigger:
+    // As soon as WebSocket ticks cross a new 1m/5m minute boundary during market hours,
+    // trigger candle sync + instant Telegram/Execution 1.8s past the close (zero 2s-15s polling delay!)
+    if (mktOpen && _wsPendingSpotSyms.size && uiPrefs.autoPollEnabled && !execEngine.automationPaused) {
+      const istW = new Date(now + 19800000);
+      const wMin = istW.getUTCMinutes();
+      const wKey = `${istW.getUTCHours()}:${wMin}`;
+      const is5mRoll = (wMin % 5 === 0);
+      const want1mRoll = (state.engines.orb930 !== false) || Boolean(uiPrefs.heroZeroEnabled);
+      if ((is5mRoll || want1mRoll) && lastBoundaryMinuteKey !== wKey) {
+        lastBoundaryMinuteKey = wKey;
+        setTimeout(() => runCandleBoundarySync(), 1800);
+      }
+    }
 
     if (!_wsPatchRaf && (_wsPendingSpotSyms.size || hasOptUpdates)) {
       _wsPatchRaf = requestAnimationFrame(() => {
@@ -2299,6 +2314,22 @@ async function syncCloudAutomationConfig(silent = true) {
       autoReversalEnabled: Boolean(execEngine.autoReversalEnabled),
       executionMode: isLiveActive() ? 'LIVE' : 'PAPER',
       exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL',
+      engines: {
+        supertrend: state.engines.supertrend !== false,
+        orb930: state.engines.orb930 !== false,
+        vwapPA: state.engines.vwapPA !== false
+      },
+      greeksCfg: uiPrefs.greeksCfg,
+      expiry: {
+        thetaShield: uiPrefs.expiryThetaShield !== false,
+        timeStopMins: Number(uiPrefs.expiryTimeStopMins) || 0
+      },
+      heroZero: {
+        enabled: Boolean(uiPrefs.heroZeroEnabled),
+        maxRiskINR: Number(uiPrefs.heroZeroMaxRiskINR) || 2500,
+        maxAttempts: Number(uiPrefs.heroZeroMaxAttempts) || 2,
+        minVol: Number(uiPrefs.heroZeroMinVol) || 1.5
+      },
       strategyCfg: getActiveStrategyConfig(),
       spreadCfg: uiPrefs.spreadCfg,
       riskCfg: execEngine.riskCfg,
@@ -6233,6 +6264,7 @@ function renderStrategyCentre() {
       if (!confirm(`Confirm ${state.engines[k] ? 'disabling' : 'enabling'} strategy engine "${k}"?`)) return;
       state.engines[k] = !state.engines[k]; if (k === 'spreadEngine') { uiPrefs.spreadCfg.spreadEnabled = state.engines[k]; saveUIPrefs(); syncCloudAutomationConfig(true); }
       localStorage.setItem('st_engines', JSON.stringify(state.engines));
+  syncCloudAutomationConfig(true);
       syncSettingsInputs();
       renderAll();
     };
@@ -6605,7 +6637,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.1.1)',
+    'Complete Operations & User Manual (v4.2.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6615,7 +6647,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.1.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.2.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -7461,6 +7493,7 @@ document.getElementById('btn-save-market')?.addEventListener('click', () => {
   document.getElementById(`eng-${k}`)?.addEventListener('change', (e) => {
     state.engines[k] = e.target.checked;
     localStorage.setItem('st_engines', JSON.stringify(state.engines));
+  syncCloudAutomationConfig(true);
     reEvaluateAllCachedSymbols();
     renderAll();
   });
@@ -7986,7 +8019,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.1.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.2.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

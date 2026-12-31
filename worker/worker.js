@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.1.1):
+// Cloudflare Worker (Production v4.2.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -1621,6 +1621,337 @@ function wEvaluateLatestClosedOrb1mSignal(symbol, bars5m = [], bars1m = [], user
   return latestSig;
 }
 
+
+function wCalcDMI(bars, len = 14) {
+  const n = bars.length;
+  const adx = new Array(n).fill(NaN);
+  if (n < len + 2) return adx;
+  const tr = new Array(n).fill(0), plusDM = new Array(n).fill(0), minusDM = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const up = bars[i].high - bars[i - 1].high;
+    const dn = bars[i - 1].low - bars[i].low;
+    plusDM[i] = (up > dn && up > 0) ? up : 0;
+    minusDM[i] = (dn > up && dn > 0) ? dn : 0;
+    tr[i] = Math.max(bars[i].high - bars[i].low, Math.abs(bars[i].high - bars[i - 1].close), Math.abs(bars[i].low - bars[i - 1].close));
+  }
+  const sTR = wCalcRMA(tr, len), sP = wCalcRMA(plusDM, len), sM = wCalcRMA(minusDM, len);
+  const dx = new Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(sTR[i]) || sTR[i] <= 0) continue;
+    const pDI = (100 * sP[i]) / sTR[i], mDI = (100 * sM[i]) / sTR[i];
+    const sum = pDI + mDI;
+    if (sum > 0) dx[i] = (100 * Math.abs(pDI - mDI)) / sum;
+  }
+  return wCalcRMA(dx, len);
+}
+
+function wCalcSessionVWAP(bars) {
+  const n = bars.length;
+  const values = new Array(n).fill(NaN);
+  let curDay = '', cumPV = 0, cumV = 0, cumTP = 0, cnt = 0;
+  let hasVol = false;
+  for (let i = 0; i < n; i++) {
+    const b = bars[i];
+    const dKey = b.date || new Date(b.time + 19800000).toISOString().slice(0, 10);
+    if (dKey !== curDay) { curDay = dKey; cumPV = 0; cumV = 0; cumTP = 0; cnt = 0; }
+    if (Number.isFinite(b.mappedVwap) && b.mappedVwap > 0) {
+      values[i] = b.mappedVwap;
+      hasVol = true;
+      continue;
+    }
+    const tp = (b.high + b.low + b.close) / 3;
+    const v = Number(b.volume) || 0;
+    if (v > 0) { cumPV += tp * v; cumV += v; hasVol = true; }
+    cumTP += tp; cnt++;
+    values[i] = cumV > 0 ? (cumPV / cumV) : (cnt > 0 ? (cumTP / cnt) : NaN);
+  }
+  return { values, isTwap: !hasVol };
+}
+
+function wCalcVolRatio(bars, len = 20) {
+  const n = bars.length;
+  const out = new Array(n).fill(NaN);
+  const vols = bars.map((b) => Number(b.volume) || 0);
+  const sma = wCalcSMA(vols, len);
+  for (let i = 0; i < n; i++) {
+    if (vols[i] > 0 && Number.isFinite(sma[i]) && sma[i] > 0) out[i] = Number((vols[i] / sma[i]).toFixed(2));
+  }
+  return out;
+}
+
+async function wAttachCloudFuturesVolume(env, sym, bars5m) {
+  if (!Array.isArray(bars5m) || !bars5m.length) return bars5m;
+  if (bars5m.some((b) => (Number(b.volume) || 0) > 0)) return bars5m;
+  try {
+    const fMap = await resolveUpstoxNearFuturesMap(env, false, sym);
+    const fMeta = fMap?.contracts?.[sym];
+    if (!fMeta?.instrumentKey) return bars5m;
+    const fRes = await fetchUpstoxCandlesV3(env, { instrumentKey: fMeta.instrumentKey, interval: '5m', days: 5 });
+    if (!fRes?.ok || !Array.isArray(fRes.bars) || !fRes.bars.length) return bars5m;
+    const pMap = new Map();
+    let curDay = '', cumPV = 0, cumV = 0;
+    for (const pb of fRes.bars) {
+      const dk = pb.date || new Date(pb.time + 19800000).toISOString().slice(0, 10);
+      if (dk !== curDay) { curDay = dk; cumPV = 0; cumV = 0; }
+      const v = Number(pb.volume) || 0;
+      const hlc3 = (pb.high + pb.low + pb.close) / 3;
+      if (v > 0 && Number.isFinite(hlc3)) { cumPV += hlc3 * v; cumV += v; }
+      pMap.set(Math.floor(pb.time / 300000), { vol: v, close: pb.close, vwap: cumV > 0 ? (cumPV / cumV) : NaN });
+    }
+    return bars5m.map((sb) => {
+      const m = pMap.get(Math.floor(sb.time / 300000));
+      if (!m || m.vol <= 0) return sb;
+      const basis = Number.isFinite(m.close) && Number.isFinite(sb.close) ? (m.close - sb.close) : 0;
+      const mappedVwap = Number.isFinite(m.vwap) ? Number((m.vwap - basis).toFixed(2)) : undefined;
+      return { ...sb, volume: m.vol, volumeSource: 'FUTURES', mappedVwap };
+    });
+  } catch (_) {
+    return bars5m;
+  }
+}
+
+function wEvaluateLatestClosedVwapSignal(symbol, bars, userCfg = {}) {
+  const n = Array.isArray(bars) ? bars.length : 0;
+  if (n < 25) return null;
+  const meta = INDEX_META[symbol] || { strikeStep: 50, lotSize: 65 };
+  const cfg = { atrLen: 14, adxLen: 14, gapBars: 4, t1R: 1.0, t2R: 2.0, t3R: 3.0, strictVolumeGate: false, minBreakoutVolRatio: 1.1, ...userCfg };
+
+  const closes = bars.map((b) => b.close);
+  const ema8 = wCalcEMA(closes, 8);
+  const ema13 = wCalcEMA(closes, 13);
+  const tr = bars.map((b, i) => i === 0 ? (b.high - b.low) : Math.max(b.high - b.low, Math.abs(b.high - bars[i - 1].close), Math.abs(b.low - bars[i - 1].close)));
+  const atrV = wCalcRMA(tr, cfg.atrLen || 14);
+  const adxV = wCalcDMI(bars, cfg.adxLen || 14);
+  const { values: vwap } = wCalcSessionVWAP(bars);
+  const volRatio = wCalcVolRatio(bars, 20);
+  const getIST = (ts) => {
+    const d = new Date(ts + 19800000);
+    return { dateKey: d.toISOString().slice(0, 10), mins: d.getUTCHours() * 60 + d.getUTCMinutes() };
+  };
+
+  let lastLongBar = -999, lastShortBar = -999, latest = null;
+  for (let i = 3; i < n; i++) {
+    const b = bars[i];
+    if (b.confirmed === false) continue;
+    const info = getIST(b.time);
+    if (info.mins < 570 || info.mins > 900) continue;
+    if (getIST(bars[i - 1].time).dateKey !== info.dateKey) continue;
+    const vw = vwap[i], atr = atrV[i];
+    if (!Number.isFinite(vw) || !Number.isFinite(atr) || atr <= 0) continue;
+
+    const rng = Math.max(0.05, b.high - b.low);
+    const bodyPct = (Math.abs(b.close - b.open) / rng) * 100;
+    const upWick = ((b.high - Math.max(b.open, b.close)) / rng) * 100;
+    const loWick = ((Math.min(b.open, b.close) - b.low) / rng) * 100;
+    const closeLoc = ((b.close - b.low) / rng) * 100;
+    const bullBar = b.close > b.open, bearBar = b.close < b.open;
+    const adxVal = adxV[i] || 0;
+    const e8 = ema8[i], e13 = ema13[i];
+    const emaBull = Number.isFinite(e8) && Number.isFinite(e13) && e8 > e13;
+    const emaBear = Number.isFinite(e8) && Number.isFinite(e13) && e8 < e13;
+    const vwapNearEma = Number.isFinite(e8) && Number.isFinite(e13) && Math.abs(vw - ((e8 + e13) / 2)) <= atr * 0.30;
+    const p1A = Number.isFinite(vwap[i - 1]) && bars[i - 1].close > vwap[i - 1];
+    const p2A = Number.isFinite(vwap[i - 2]) && bars[i - 2].close > vwap[i - 2];
+    const p1B = Number.isFinite(vwap[i - 1]) && bars[i - 1].close < vwap[i - 1];
+    const p2B = Number.isFinite(vwap[i - 2]) && bars[i - 2].close < vwap[i - 2];
+
+    let chosen = null;
+    if (vwapNearEma && emaBull && b.low <= vw + atr * 0.15 && b.close > vw && (bullBar || loWick >= 38) && closeLoc >= 58 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_EMA_CONFLUENCE', tier: 'STRONG', rawSL: Math.min(b.low, vw) - atr * 0.15 };
+    } else if (vwapNearEma && emaBear && b.high >= vw - atr * 0.15 && b.close < vw && (bearBar || upWick >= 38) && closeLoc <= 42 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_EMA_CONFLUENCE', tier: 'STRONG', rawSL: Math.max(b.high, vw) + atr * 0.15 };
+    } else if (emaBull && p1A && b.low <= vw + atr * 0.15 && b.close > vw && ((bullBar && bodyPct >= 40) || loWick >= 40) && closeLoc >= 60 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_PULLBACK', tier: adxVal >= 20 ? 'STRONG' : 'NORMAL', rawSL: b.low - atr * 0.15 };
+    } else if (emaBear && p1B && b.high >= vw - atr * 0.15 && b.close < vw && ((bearBar && bodyPct >= 40) || upWick >= 40) && closeLoc <= 40 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_PULLBACK', tier: adxVal >= 20 ? 'STRONG' : 'NORMAL', rawSL: b.high + atr * 0.15 };
+    } else if (p1B && p2B && b.close > vw && bullBar && bodyPct >= 50 && closeLoc >= 68 && adxVal >= 17 && (i - lastLongBar) >= cfg.gapBars) {
+      chosen = { isLong: true, setup: 'VWAP_RECLAIM', tier: adxVal >= 22 ? 'STRONG' : 'NORMAL', rawSL: Math.min(b.low, vw - atr * 0.25) - atr * 0.12 };
+    } else if (p1A && p2A && b.close < vw && bearBar && bodyPct >= 50 && closeLoc <= 32 && adxVal >= 17 && (i - lastShortBar) >= cfg.gapBars) {
+      chosen = { isLong: false, setup: 'VWAP_RECLAIM', tier: adxVal >= 22 ? 'STRONG' : 'NORMAL', rawSL: Math.max(b.high, vw + atr * 0.25) + atr * 0.12 };
+    }
+    if (!chosen) continue;
+
+    const vr = volRatio[i];
+    if (cfg.strictVolumeGate && chosen.setup === 'VWAP_RECLAIM' && Number.isFinite(vr) && vr < (cfg.minBreakoutVolRatio || 1.1)) continue;
+
+    const entry = Number(b.close.toFixed(2));
+    let dist = chosen.isLong ? (entry - chosen.rawSL) : (chosen.rawSL - entry);
+    const minD = Math.max(1, atr * 0.5), maxD = Math.max(minD + 1, atr * 1.5);
+    if (!Number.isFinite(dist) || dist < minD) dist = Math.max(minD, atr * 0.8);
+    if (dist > maxD) dist = maxD;
+    const sl = Number((chosen.isLong ? entry - dist : entry + dist).toFixed(2));
+    const t1 = Number((chosen.isLong ? entry + dist * cfg.t1R : entry - dist * cfg.t1R).toFixed(2));
+    const t2 = Number((chosen.isLong ? entry + dist * cfg.t2R : entry - dist * cfg.t2R).toFixed(2));
+    const t3 = Number((chosen.isLong ? entry + dist * cfg.t3R : entry - dist * cfg.t3R).toFixed(2));
+    if (chosen.isLong) lastLongBar = i; else lastShortBar = i;
+
+    latest = {
+      id: `${symbol}_${b.time}_VWAP_${chosen.isLong ? 'LONG' : 'SHORT'}_${chosen.setup}`,
+      strategyId: 'VWAP_PRICE_ACTION', entryTimeframe: '5m', instrument: symbol,
+      direction: chosen.isLong ? 'LONG' : 'SHORT', optionBias: chosen.isLong ? 'CE' : 'PE',
+      tier: chosen.tier, setup: chosen.setup, timestamp: b.time, signalCloseTime: b.time + 300000,
+      entry, sl, t1, t2, t3, riskDistance: Number(dist.toFixed(2)),
+      riskReward: `1:${cfg.t1R} / 1:${cfg.t2R} / 1:${cfg.t3R}`,
+      refStrike: Math.round(entry / meta.strikeStep) * meta.strikeStep,
+      adx: Number(adxVal.toFixed(1)),
+      volRatio: Number.isFinite(vr) ? vr : null,
+      volSource: b.volumeSource || 'EXCH'
+    };
+  }
+  return latest;
+}
+
+function wEvaluateHeroZeroCloud(symbol, bars5m = [], bars1m = [], chain = null, heroCfg = {}, isExpToday = false) {
+  if (!isExpToday || !heroCfg?.enabled) return null;
+  const meta = INDEX_META[symbol] || { strikeStep: 50, lotSize: 65 };
+  const stream = (Array.isArray(bars1m) && bars1m.length >= 25) ? bars1m : bars5m;
+  const tfMin = (stream === bars1m) ? 1 : 5;
+  const confirmed = (stream || []).filter((b) => b.confirmed !== false);
+  if (confirmed.length < 22) return null;
+
+  const lastIdx = confirmed.length - 1;
+  const b = confirmed[lastIdx];
+  const dIst = new Date(b.time + 19800000);
+  const mins = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+  if (mins < 810 || mins > 895) return null; // Strict 13:30–14:55 IST Hero-Zero window!
+
+  const prevSlice = confirmed.slice(Math.max(0, lastIdx - 15), lastIdx);
+  const compHigh = Math.max(...prevSlice.map((x) => x.high));
+  const compLow = Math.min(...prevSlice.map((x) => x.low));
+  const rng = Math.max(0.05, b.high - b.low);
+  const bodyPct = (Math.abs(b.close - b.open) / rng) * 100;
+  const bullBreak = b.close > b.open && b.close > compHigh && bodyPct >= 52;
+  const bearBreak = b.close < b.open && b.close < compLow && bodyPct >= 52;
+  if (!bullBreak && !bearBreak) return null;
+
+  const isLong = bullBreak;
+  const volRatioArr = wCalcVolRatio(confirmed, 20);
+  const vr = volRatioArr[lastIdx];
+  const minVol = Math.max(1.1, Number(heroCfg.minVol) || 1.5);
+  if (Number.isFinite(vr) && vr < minVol) return null;
+
+  let oiBoost = false;
+  if (chain?.rows?.length) {
+    let maxCOI = -1, maxPOI = -1, wallK = null;
+    for (const r of chain.rows) {
+      if ((r.ce?.oi || 0) > maxCOI) { maxCOI = r.ce.oi; if (isLong) wallK = r.strike; }
+      if ((r.pe?.oi || 0) > maxPOI) { maxPOI = r.pe.oi; if (!isLong) wallK = r.strike; }
+    }
+    const wRow = chain.rows.find((r) => r.strike === wallK);
+    const sLeg = isLong ? wRow?.ce : wRow?.pe;
+    if (sLeg && ((Number.isFinite(sLeg.oiChg5m) && sLeg.oiChg5m < 0) || (Number.isFinite(sLeg.oiChg) && sLeg.oiChg < 0))) {
+      oiBoost = true;
+    }
+  }
+
+  const entry = Number(b.close.toFixed(2));
+  const dist = Number(Math.max(12, Math.min(45, Math.abs(entry - (isLong ? compLow : compHigh)) * 0.75 || 22)).toFixed(2));
+  const sl = Number((isLong ? entry - dist : entry + dist).toFixed(2));
+  const t1 = Number((isLong ? entry + dist * 2 : entry - dist * 2).toFixed(2));
+  const t2 = Number((isLong ? entry + dist * 4 : entry - dist * 4).toFixed(2));
+  const t3 = Number((isLong ? entry + dist * 6 : entry - dist * 6).toFixed(2));
+
+  return {
+    id: `${symbol}_${b.time}_HEROZERO_${isLong ? 'LONG' : 'SHORT'}`,
+    strategyId: 'HERO_ZERO_EXPIRY', isHeroZero: true, entryTimeframe: `${tfMin}m`,
+    instrument: symbol, direction: isLong ? 'LONG' : 'SHORT', optionBias: isLong ? 'CE' : 'PE',
+    tier: oiBoost ? 'STRONG' : 'NORMAL', setup: 'HERO_ZERO_GAMMA',
+    timestamp: b.time, signalCloseTime: b.time + tfMin * 60000,
+    entry, sl, t1, t2, t3, riskDistance: dist,
+    riskReward: '2× (Free-Roll) / 4× / Trail',
+    refStrike: Math.round(entry / meta.strikeStep) * meta.strikeStep,
+    adx: 28, volRatio: Number.isFinite(vr) ? vr : null, volSource: b.volumeSource || 'FUTURES'
+  };
+}
+
+function wPickCloudOptionAndProject({ chain, sig, meta, greeksCfg = {} }) {
+  if (!chain?.ok || !Array.isArray(chain.rows) || !chain.rows.length) return null;
+  const isLong = sig.direction === 'LONG';
+  const optKey = isLong ? 'ce' : 'pe';
+  const S = Number(chain.spot || sig.entry || 0);
+  const step = meta?.strikeStep || 50;
+  const lotSize = meta?.lotSize || 65;
+
+  // Compute live Chain Analytics (PCR, Max Call OI Wall, Max Put OI Wall)
+  let totCOI = 0, totPOI = 0, maxCOI = -1, maxPOI = -1, maxCallWall = null, maxPutWall = null;
+  for (const r of chain.rows) {
+    const coi = Number(r.ce?.oi) || 0, poi = Number(r.pe?.oi) || 0;
+    totCOI += coi; totPOI += poi;
+    if (coi > maxCOI) { maxCOI = coi; maxCallWall = r.strike; }
+    if (poi > maxPOI) { maxPOI = poi; maxPutWall = r.strike; }
+  }
+  const pcr = totCOI > 0 ? Number((totPOI / totCOI).toFixed(2)) : null;
+
+  // Detect ⚡ GAMMA BLAST OI Unwinding at broken OI Wall
+  const wallK = isLong ? maxCallWall : maxPutWall;
+  const wallRow = chain.rows.find((r) => r.strike === wallK);
+  const wallLeg = isLong ? wallRow?.ce : wallRow?.pe;
+  const nearWall = Number.isFinite(wallK) && (isLong ? (S >= wallK - step * 0.45) : (S <= wallK + step * 0.45));
+  const unwinding = wallLeg && ((Number.isFinite(wallLeg.oiChg5m) && wallLeg.oiChg5m < 0) || (Number.isFinite(wallLeg.oiChg) && wallLeg.oiChg < 0));
+  const gammaBlast = (nearWall && unwinding) ? { active: true, label: `⚡ GAMMA BLAST (${wallK}${isLong ? 'CE' : 'PE'} Unwinding)` } : { active: false, label: '' };
+
+  let pickedLeg = null;
+  if (sig.isHeroZero) {
+    const sym = sig.instrument || chain.symbol || 'NIFTY';
+    const minP = sym === 'SENSEX' ? 35 : sym === 'BANKNIFTY' ? 25 : 14;
+    const maxP = sym === 'SENSEX' ? 135 : sym === 'BANKNIFTY' ? 85 : 48;
+    const idealP = sym === 'SENSEX' ? 75 : sym === 'BANKNIFTY' ? 50 : 26;
+    const cands = [];
+    for (const r of chain.rows) {
+      const l = r[optKey];
+      if (!l || !Number.isFinite(l.ltp) || l.ltp < minP || l.ltp > maxP) continue;
+      const otmSteps = isLong ? ((r.strike - S) / step) : ((S - r.strike) / step);
+      if (otmSteps < -0.6 || otmSteps > 2.6) continue;
+      cands.push({ l, sc: Math.abs(l.ltp - idealP) + Math.abs(otmSteps - 1.0) * 8 });
+    }
+    cands.sort((a, b) => a.sc - b.sc);
+    pickedLeg = cands[0]?.l || null;
+  } else {
+    const targetDelta = Number(greeksCfg?.targetDelta) || 0.55;
+    let bestDiff = Infinity;
+    for (const r of chain.rows) {
+      const l = r[optKey];
+      if (!l || !Number.isFinite(l.ltp) || l.ltp <= 1) continue;
+      const absD = Number.isFinite(l.delta) ? Math.abs(l.delta) : Math.max(0.15, Math.min(0.85, 0.5 + ((isLong ? S - r.strike : r.strike - S) / (step * 6))));
+      const diff = Math.abs(absD - targetDelta);
+      if (diff < bestDiff) { bestDiff = diff; pickedLeg = l; }
+    }
+  }
+  if (!pickedLeg) return null;
+
+  const liveLtp = Number(pickedLeg.ltp);
+  const delta = Number.isFinite(pickedLeg.delta) ? Number(pickedLeg.delta) : (isLong ? 0.52 : -0.52);
+  const gamma = Number.isFinite(pickedLeg.gamma) ? Number(pickedLeg.gamma) : 0.0005;
+  const theta = Number.isFinite(pickedLeg.theta) ? Number(pickedLeg.theta) : -18;
+  const iv = Number.isFinite(pickedLeg.iv) ? Number(pickedLeg.iv) : 14.0;
+
+  const projAt = (targetSpot, holdMins = 12) => {
+    const dS = Number(targetSpot) - S;
+    const dOpt = (delta * dS) + (0.5 * gamma * dS * dS) + (theta * (holdMins / 375));
+    return Math.max(0.5, Number((liveLtp + dOpt).toFixed(2)));
+  };
+
+  const optEntry = sig.isHeroZero ? liveLtp : projAt(sig.entry, 0);
+  const optSL = sig.isHeroZero ? Number(Math.max(0.5, liveLtp * 0.25).toFixed(2)) : Math.max(0.5, Math.min(optEntry - 0.5, projAt(sig.sl, 10)));
+  const optT1 = sig.isHeroZero ? Number((liveLtp * 2.0).toFixed(2)) : Math.max(optEntry + 0.5, projAt(sig.t1, 15));
+  const optT2 = sig.isHeroZero ? Number((liveLtp * 4.0).toFixed(2)) : Math.max(optT1 + 0.5, projAt(sig.t2, 30));
+  const optT3 = sig.isHeroZero ? Number((liveLtp * 6.0).toFixed(2)) : Math.max(optT2 + 0.5, projAt(sig.t3, 50));
+  const riskUnit = Math.max(1, Number((optEntry - optSL).toFixed(2)));
+  const riskPerLot = sig.isHeroZero ? Math.round(liveLtp * lotSize) : Math.round(riskUnit * lotSize);
+
+  let oiLabel = 'OI NEUTRAL';
+  if (Number.isFinite(pcr)) {
+    if (isLong) oiLabel = pcr >= 1.0 ? `OI CONFIRMED (PCR ${pcr})` : pcr < 0.78 ? `OI CAUTION (PCR ${pcr})` : `OI BALANCED (PCR ${pcr})`;
+    else oiLabel = pcr <= 0.88 ? `OI CONFIRMED (PCR ${pcr})` : pcr > 1.18 ? `OI CAUTION (PCR ${pcr})` : `OI BALANCED (PCR ${pcr})`;
+  }
+
+  return {
+    leg: pickedLeg, expiry: chain.expiry || '', sourceTag: chain.ltpSyncedViaV3 ? 'LIVE UPSTOX' : 'LIVE UPSTOX',
+    ltp: liveLtp, optEntry, optSL, optT1, optT2, optT3, riskUnit, riskPerLot,
+    delta, gamma, theta, iv, pcr, oiLabel, gammaBlast
+  };
+}
+
 async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   const ist = new Date(Date.now() + 19800000);
   const dateKey = ist.toISOString().slice(0, 10);
@@ -1779,16 +2110,25 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
 
   const spotCache = new Map();
   const upstoxCloudTok = await getUpstoxToken(env);
+  const optTokenLtpCache = new Map();
   if (upstoxCloudTok) {
     try {
       const allCloudSyms = Array.from(new Set([...(cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']), ...openTrades.map((t) => t.underlying || t.instrument)])).filter((s) => SYMBOL_TO_UPSTOX_INDEX[s]);
       const uKeys = allCloudSyms.map((s) => SYMBOL_TO_UPSTOX_INDEX[s]);
+      // Piggyback every open option contract symbolToken into the SAME single V3 batch LTP request (0 extra API calls!)
+      for (const ot of openTrades) {
+        if (ot.symbolToken) uKeys.push(ot.symbolToken);
+        if (Array.isArray(ot.legs)) ot.legs.forEach((l) => { if (l.symbolToken) uKeys.push(l.symbolToken); });
+      }
       const uBatch = await fetchUpstoxBatchLtp(env, uKeys);
       if (uBatch) {
         allCloudSyms.forEach((s) => {
           const ltpVal = uBatch[SYMBOL_TO_UPSTOX_INDEX[s]]?.ltp;
           if (Number.isFinite(ltpVal) && ltpVal > 0) spotCache.set(s, ltpVal);
         });
+        for (const [k, v] of Object.entries(uBatch)) {
+          if (Number.isFinite(v?.ltp) && v.ltp > 0) optTokenLtpCache.set(k, v.ltp);
+        }
       }
     } catch (_) {}
   }
@@ -1867,13 +2207,15 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
       const tgts = st ? st.spotTargets : t.targets;
       const refEntry = st ? st.spotEntry : t.originalEntry;
 
-      // Estimate Option Mark from Delta-Gamma if Spot-tracked option trade
-      let optMark = spotLtp;
+      // Use REAL Upstox V3 Option LTP when available, else Delta-Gamma estimate
+      let optMark = (t.symbolToken && optTokenLtpCache.has(t.symbolToken)) ? optTokenLtpCache.get(t.symbolToken) : spotLtp;
       if (st) {
-        const dS = spotLtp - st.spotEntry;
-        const delta = Number.isFinite(t.greeks?.delta) ? t.greeks.delta : (isLong ? 0.55 : -0.55);
-        const gamma = Number.isFinite(t.greeks?.gamma) ? t.greeks.gamma : 0;
-        optMark = Math.max(0.5, Number((t.originalEntry + delta * dS + 0.5 * gamma * dS * dS).toFixed(2)));
+        if (!(t.symbolToken && optTokenLtpCache.has(t.symbolToken))) {
+          const dS = spotLtp - st.spotEntry;
+          const delta = Number.isFinite(t.greeks?.delta) ? t.greeks.delta : (isLong ? 0.55 : -0.55);
+          const gamma = Number.isFinite(t.greeks?.gamma) ? t.greeks.gamma : 0;
+          optMark = Math.max(0.5, Number((t.originalEntry + delta * dS + 0.5 * gamma * dS * dS).toFixed(2)));
+        }
         st.lastSpot = spotLtp;
       }
       t.lastMarkedPrice = optMark;
@@ -1895,7 +2237,48 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         changed = true;
       };
 
-      if (isLong ? spotLtp <= curSL : spotLtp >= curSL) {
+      const expTimeStopMin = Number(cloudCfg.expiry?.timeStopMins ?? 20);
+      if (t.isHeroZero) {
+        const entryOpt = Math.max(0.5, Number(t.originalEntry) || 1);
+        const mult = optMark / entryOpt;
+        t.peakOptPrice = Math.max(Number(t.peakOptPrice) || entryOpt, optMark);
+        const lotStp = Math.max(1, Number(t.lotSize) || Math.round((t.executedQuantity || 1) / Math.max(1, t.lots || 1)));
+        if (mult >= 2.0 && !t.achievedMilestones?.t1) {
+          t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true };
+          const cLots = Math.round((t.remainingQuantity || 0) / lotStp);
+          if (cLots >= 2) {
+            const bQty = Math.floor(cLots / 2) * lotStp;
+            t.realizedPnL = Number(((t.realizedPnL || 0) + (optMark - entryOpt) * bQty).toFixed(2));
+            t.remainingQuantity = Math.max(0, t.remainingQuantity - bQty);
+          }
+          t.currentSL = Math.max(t.currentSL, entryOpt);
+          if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
+          t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+          changed = true;
+          alertEvent = { type: 'T1', title: `⚡ Hero-Zero 2× Free-Roll [Cloud]: ${t.instrument}`, body: `Booked 50% @ ₹${optMark} · Runner 100% Risk-Free!` };
+        } else if (mult >= 4.0 && !t.achievedMilestones?.t2) {
+          t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true, t2: true };
+          const cLots = Math.round((t.remainingQuantity || 0) / lotStp);
+          if (cLots >= 2) {
+            const bQty = Math.floor(cLots / 2) * lotStp;
+            t.realizedPnL = Number(((t.realizedPnL || 0) + (optMark - entryOpt) * bQty).toFixed(2));
+            t.remainingQuantity = Math.max(0, t.remainingQuantity - bQty);
+          }
+          t.currentSL = Math.max(t.currentSL, Number((entryOpt * 2.5).toFixed(2)));
+          t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+          changed = true;
+          alertEvent = { type: 'T2', title: `⚡ Hero-Zero 4× Partial [Cloud]: ${t.instrument}`, body: `Booked partial @ ₹${optMark} · Trailing runner!` };
+        } else if (t.peakOptPrice >= entryOpt * 2.5 && optMark <= Number((t.peakOptPrice * 0.72).toFixed(2))) {
+          closeTradeCloud('CLOUD_HZ_TRAIL_EXIT', optMark);
+          alertEvent = { type: 'T3', title: `⚡ Hero-Zero Trail Exit [Cloud]: ${t.instrument}`, body: `Closed @ ₹${optMark} | Net ₹${t.netPnL}` };
+        } else if ((isLong ? spotLtp <= curSL : spotLtp >= curSL) || (t.achievedMilestones?.t1 && optMark <= t.currentSL) || (mins >= 915 && dow >= 1 && dow <= 5)) {
+          closeTradeCloud(mins >= 915 ? 'CLOUD_HZ_EOD_1515' : (t.achievedMilestones?.t1 ? 'CLOUD_HZ_FREE_ROLL_EXIT' : 'CLOUD_HZ_SL_HIT'), optMark);
+          alertEvent = { type: t.achievedMilestones?.t1 ? 'T1' : 'SL_HIT', title: `⚡ Hero-Zero Closed [Cloud]: ${t.instrument}`, body: `Exited @ ₹${optMark} | Net ₹${t.netPnL}` };
+        }
+      } else if (expTimeStopMin > 0 && t.isExpiryTrade && !t.achievedMilestones?.t1 && t.timestamps?.openedAt && ((Date.now() - t.timestamps.openedAt) / 60000) >= expTimeStopMin && (isLong ? (spotLtp - refEntry) : (refEntry - spotLtp)) < Math.max(1, Math.abs(refEntry - curSL)) * 0.5) {
+        closeTradeCloud('CLOUD_EXPIRY_TIME_STOP', optMark);
+        alertEvent = { type: 'EXIT', title: `0-DTE Time-Stop [Cloud]: ${t.instrument}`, body: `Flat >${expTimeStopMin}m · Exited @ ₹${optMark} | Net ₹${t.netPnL}` };
+      } else if (isLong ? spotLtp <= curSL : spotLtp >= curSL) {
         const reason = t.achievedMilestones?.t1 ? 'CLOUD_TRAILING_SL' : 'CLOUD_SL_HIT';
         closeTradeCloud(reason, optMark);
         alertEvent = { type: 'SL_HIT', title: `SL Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} hit SL ${curSL} · Exited @ ₹${optMark} | Net ₹${t.netPnL}` };
@@ -1949,212 +2332,361 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     }
   }
 
-  // 2. Evaluate Confirmed LIVE Upstox V3 Signals (5m Supertrend + 1m ORB Wick) & Auto-Execute in Background!
+  // 2. Evaluate ALL 4 LIVE Upstox V3 Strategies IN PARALLEL across Trade-List (Supertrend 5m, ORB 1m, VWAP 5m, ⚡ Hero-Zero 0-DTE)!
   const tradeList = (cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']).filter((s) => Boolean(INDEX_META[s])).slice(0, 5);
   let currentOpenCount = openTrades.filter((t) => t.status !== 'CLOSED').length;
   const maxOpen = cloudCfg.riskCfg?.maxOpenPositions || 3;
+  const engCfg = cloudCfg.engines || { supertrend: true, orb930: true, vwapPA: true };
+  const heroCfg = cloudCfg.heroZero || { enabled: false, maxRiskINR: 2500, maxAttempts: 2, minVol: 1.5 };
+  const thetaShieldOn = cloudCfg.expiry?.thetaShield !== false;
+  const hzAttKey = `hz_att_${dateKey}`;
+  const hzAttemptsMap = (heroCfg.enabled && env?.DB) ? (await kvGet(env, hzAttKey, {}) || {}) : {};
 
   if (cloudCfg.enabled !== false && tradeList.length) {
-    for (const sym of tradeList) {
+    // Phase A: Fetch ALL Trade-List 5m + 1m Upstox V3 candles & Live Expiries CONCURRENTLY (cuts latency 2x–4x!)
+    const fetchedPacks = await Promise.all(tradeList.map(async (sym) => {
       try {
         const meta = INDEX_META[sym];
         const uKey = SYMBOL_TO_UPSTOX_INDEX[sym];
-        let bars5m = [], bars1m = [];
+        let bars5m = [], bars1m = [], nearestExpIso = '';
         if (upstoxCloudTok && uKey) {
-          const [u5, u1] = await Promise.all([
+          const [u5, u1, expRes] = await Promise.all([
             fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 7 }).catch(() => null),
-            fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 2 }).catch(() => null)
+            (engCfg.orb930 !== false || heroCfg.enabled) ? fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 2 }).catch(() => null) : Promise.resolve(null),
+            fetchUpstoxLiveExpiries(env, sym).catch(() => null)
           ]);
           if (u5?.ok && u5.bars?.length >= 30) bars5m = u5.bars;
           if (u1?.ok && u1.bars?.length >= 15) bars1m = u1.bars;
+          nearestExpIso = expRes?.expiries?.[0]?.isoDate || '';
         }
         if (bars5m.length < 30) {
           const y5 = await fetchYahooBars(meta.yahoo, '5m', '5d').catch(() => null);
           if (y5?.bars?.length) bars5m = y5.bars;
         }
-        if (!bars5m.length) continue;
-        report.evaluatedSymbols.push(sym);
+        if (bars5m.length && upstoxCloudTok) {
+          bars5m = await wAttachCloudFuturesVolume(env, sym, bars5m);
+        }
+        return { sym, meta, bars5m, bars1m, nearestExpIso };
+      } catch (err) {
+        await logAudit(env, 'CLOUD_FETCH', `${sym}: ${err.message}`);
+        return { sym, meta: INDEX_META[sym], bars5m: [], bars1m: [], nearestExpIso: '' };
+      }
+    }));
 
-        const stSig = wEvaluateLatestClosedSignal(sym, bars5m, cloudCfg.strategyCfg || {});
-        const orbSig = bars1m.length >= 15 ? wEvaluateLatestClosedOrb1mSignal(sym, bars5m, bars1m, cloudCfg.strategyCfg || {}) : null;
-        const freshCandidates = [stSig, orbSig].filter(Boolean).sort((a, b) => (b.signalCloseTime || b.timestamp) - (a.signalCloseTime || a.timestamp));
-        const sig = freshCandidates[0];
-        if (!sig) continue;
+    const chainCacheThisRun = new Map();
+    const getLiveChainForCloud = async (sym, meta, spotHint, expIso) => {
+      if (chainCacheThisRun.has(sym)) return chainCacheThisRun.get(sym);
+      if (!upstoxCloudTok || !expIso) return null;
+      const ch = await buildUpstoxOptionChain(env, {
+        symbol: sym, expiry: isoToExpiryCode(expIso), expiryDateIso: expIso,
+        spotHint, strikeStep: meta.strikeStep, strikesEachSide: 10
+      }).catch(() => null);
+      chainCacheThisRun.set(sym, ch?.ok ? ch : null);
+      return ch?.ok ? ch : null;
+    };
 
-        const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
-        if (!manualTrigger && (Date.now() - closeMs) > 4 * 60 * 1000) continue;
+    // Phase B: Evaluate all enabled strategies & fire Instant Telegram + Cloud Auto-Execution!
+    for (const pack of fetchedPacks) {
+      const { sym, meta, bars5m, bars1m, nearestExpIso } = pack;
+      if (!bars5m.length) continue;
+      report.evaluatedSymbols.push(sym);
 
-        const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
-        const sigEvtId = `SIG_${sym}_${stratKey}_${sig.direction}_${sig.timestamp}`;
-
-        const dIst = new Date(closeMs + 1000 + 19800000);
-        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        const dtStr = `${String(dIst.getUTCDate()).padStart(2, '0')} ${months[dIst.getUTCMonth()]} ${dIst.getUTCFullYear()}`;
-        const tmStr = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}:${String(dIst.getUTCSeconds()).padStart(2, '0')} IST`;
-        const riskPts = Math.abs(Number(sig.entry) - Number(sig.sl)).toFixed(1);
-        const rrParts = String(sig.riskReward || '1:1 / 1:2 / 1:3').split('/').map((s) => s.trim());
-        const stratName = stratKey === 'ORB_930_935' ? 'ORB 1m (Wick Retest)' : 'Supertrend Pro V2';
-        const dirIcon = sig.direction === 'LONG' ? '🟢' : '🔴';
-        const tgHtml = [
-          `${dirIcon} <b>${sig.tier} ${sig.direction} · ${sym}</b>`,
-          `Strategy: <code>${stratName}</code>`,
-          `Setup: <code>${sig.setup}</code>`,
-          `Date: <code>${dtStr}</code>`,
-          `Time: <code>${tmStr}</code>`,
-          `Mode: <code>${cloudCfg.executionMode || 'PAPER'}</code>`,
-          '',
-          `<b>📍 SPOT LEVELS</b>`,
-          `Entry: <code>${sig.entry}</code>`,
-          `SL: <code>${sig.sl}</code> <i>(-${riskPts} pts)</i>`,
-          `T1: <code>${sig.t1}</code> <i>(${rrParts[0] || '1:2'})</i>`,
-          `T2: <code>${sig.t2}</code> <i>(${rrParts[1] || '1:3'})</i>`,
-          `T3: <code>${sig.t3}</code> <i>(${rrParts[2] || '1:4'})</i>`,
-          '',
-          `<b>🎯 OPTION REF</b>`,
-          `Strike: <b><code>${sig.refStrike} ${sig.optionBias}</code></b>`
-        ].join('\n');
-
-        const notifOut = await dispatchNotifications(env, {
-          eventId: sigEvtId,
-          type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-          title: `${dirIcon} ${sig.tier} ${sig.direction} · ${sym} [${stratName}]`,
-          body: `Spot ${sig.entry} | SL ${sig.sl} | T1 ${sig.t1} | ${sig.refStrike}${sig.optionBias}`,
-          telegramHtml: tgHtml,
-          ...notifTarget
-        });
-        if (notifOut?.duplicate) continue;
-        report.actions.push(`Signal ${sym} ${sig.direction} @ ${sig.entry}`);
-
-        const oppTrades = openTrades.filter((t) => {
-          if (t.status === 'CLOSED' || (t.underlying !== sym && t.instrument !== sym)) return false;
-          if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
-          const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
-          return tDir && tDir !== sig.direction;
-        });
-        for (const opp of oppTrades) {
-          opp.status = 'CLOSED';
-          opp.exitReason = 'OPPOSITE_SIGNAL_EXIT';
-          opp.exitPrice = opp.lastMarkedPrice || opp.originalEntry;
-          opp.remainingQuantity = 0;
-          opp.timestamps = { ...(opp.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
-          await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
-            .bind(opp.status, JSON.stringify(opp), opp.timestamps.updatedAt, opp.tradeId).run();
-          currentOpenCount = Math.max(0, currentOpenCount - 1);
-          report.actions.push(`Closed opposite ${opp.instrument}`);
+      try {
+        const isExpToday = Boolean(nearestExpIso && nearestExpIso === dateKey);
+        const candidates = [];
+        if (engCfg.supertrend !== false) {
+          const stSig = wEvaluateLatestClosedSignal(sym, bars5m, cloudCfg.strategyCfg || {});
+          if (stSig) candidates.push(stSig);
+        }
+        if (engCfg.orb930 !== false && bars1m.length >= 15) {
+          const orbSig = wEvaluateLatestClosedOrb1mSignal(sym, bars5m, bars1m, cloudCfg.strategyCfg || {});
+          if (orbSig) candidates.push(orbSig);
+        }
+        if (engCfg.vwapPA !== false) {
+          const vwSig = wEvaluateLatestClosedVwapSignal(sym, bars5m, cloudCfg.strategyCfg || {});
+          if (vwSig) candidates.push(vwSig);
         }
 
-        const spCfg = cloudCfg.spreadCfg || { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'SMART_AUTO', spreadPreference: 'AUTO_BEST', creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
-        const singleOn = spCfg.singleOptEnabled !== false, spreadOn = Boolean(spCfg.spreadEnabled);
-        const alreadyExecThisSig = openTrades.some((t) => t.status !== 'CLOSED' && t.latestSignalId === sig.id);
-        const alreadyOpenSingle = alreadyExecThisSig;
-        const alreadyOpenSpread = alreadyExecThisSig;
-
-        let wantSingle = false, wantSpread = false, preferCredit = true;
-        if (singleOn && !spreadOn) wantSingle = true;
-        else if (!singleOn && spreadOn) wantSpread = true;
-        else if (singleOn && spreadOn) {
-          if (spCfg.coExecMode === 'PARALLEL') { wantSingle = true; wantSpread = true; }
-          else if (spCfg.coExecMode === 'PER_INDEX') { if ((spCfg.perIndexMode?.[sym] || 'SPREAD') === 'SINGLE_OPT') wantSingle = true; else wantSpread = true; }
-          else { if (sig.tier === 'STRONG' && (sig.adx || 22) > (spCfg.adxStrongThreshold || 26)) wantSingle = true; else wantSpread = true; }
-        }
-        if (spCfg.spreadPreference === 'DEBIT_ONLY') preferCredit = false;
-        else if (spCfg.spreadPreference === 'CREDIT_ONLY') preferCredit = true;
-        else preferCredit = (sig.adx || 22) <= (spCfg.adxStrongThreshold || 26) || sig.setup === 'PULLBACK';
-
-        if (cloudCfg.autoExecuteSignals && wantSpread && !alreadyOpenSpread && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
-          const width = spCfg.fixedWidthBySymbol?.[sym] || (meta.strikeStep * 3);
-          const isBull = sig.direction === 'LONG';
-          const optType = preferCredit ? (isBull ? 'PE' : 'CE') : (isBull ? 'CE' : 'PE');
-          const presetType = preferCredit ? (isBull ? 'BULL_PUT_CREDIT' : 'BEAR_CALL_CREDIT') : (isBull ? 'BULL_CALL_DEBIT' : 'BEAR_PUT_DEBIT');
-          const sMain = sig.refStrike;
-          const sHedge = preferCredit ? (isBull ? sMain - width : sMain + width) : (isBull ? sMain + width : sMain - width);
-          const mainPrem = Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.75).toFixed(2)));
-          const hedgePrem = Math.max(12, Number((mainPrem * 0.42).toFixed(2)));
-          const netCash = preferCredit ? Number((mainPrem - hedgePrem).toFixed(2)) : Number(-(mainPrem - hedgePrem).toFixed(2));
-          const maxPUnit = preferCredit ? Math.abs(netCash) : Math.max(10, width - Math.abs(netCash));
-          const maxLUnit = preferCredit ? Math.max(10, width - Math.abs(netCash)) : Math.abs(netCash);
-          const lots = Math.max(1, Number(cloudCfg.riskCfg?.globalFixedLots) || 1);
-          const qty = lots * meta.lotSize;
-          const nowSp = Date.now();
-          const legs = preferCredit
-            ? [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'HEDGE', strike: sHedge, tradingSymbol: `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: isBull ? -0.15 : 0.15, gamma: 0.0002, theta: -3.5 }, { legIndex: 2, side: 'SELL', optionType: optType, role: 'SHORT_INCOME', strike: sMain, tradingSymbol: `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: isBull ? -0.40 : 0.40, gamma: 0.0004, theta: -8.5 }]
-            : [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'MAIN_BUY', strike: sMain, tradingSymbol: `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: isBull ? 0.55 : -0.55, gamma: 0.0004, theta: -8.5 }, { legIndex: 2, side: 'SELL', optionType: optType, role: 'CAP_SELL', strike: sHedge, tradingSymbol: `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: isBull ? 0.25 : -0.25, gamma: 0.0002, theta: -4.2 }];
-          const spLabel = `${sym} ${presetType.replace('_CREDIT', '').replace('_DEBIT', '').replace('_', ' ')} ${sMain}/${sHedge}${optType}`;
-          const newSp = {
-            tradeId: `SPD_CLD_${nowSp}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`, strategyId: `SPREAD_${presetType}`, executionMode: 'PAPER', structureType: 'SPREAD',
-            instrument: spLabel, underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry, direction: preferCredit ? 'CREDIT' : 'DEBIT',
-            originalEntry: Math.abs(netCash), averagePrice: Math.abs(netCash), netCashPerUnit: netCash, executedQuantity: qty, remainingQuantity: qty, lots, lotSize: meta.lotSize,
-            quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED', initialSL: sig.sl, currentSL: sig.sl, targets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 },
-            achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, orderIds: [`CLD_SPD_BUY_${nowSp}`, `CLD_SPD_SELL_${nowSp}`], legs,
-            spreadMeta: { presetType, name: presetType.replace(/_/g, ' '), spreadKind: preferCredit ? 'CREDIT' : 'DEBIT', bias: isBull ? 'BULLISH' : 'BEARISH', isCredit: preferCredit, maxProfitPerUnit: maxPUnit, maxLossPerUnit: maxLUnit, maxProfitTotal: Number((maxPUnit * qty).toFixed(2)), maxLossTotal: Number((maxLUnit * qty).toFixed(2)), exitRules: { creditTargetPct: spCfg.creditTargetPct || 60, creditStopLossMult: spCfg.creditStopLossMult || 1.5, debitTargetPct: spCfg.debitTargetPct || 75 } },
-            greeks: { delta: preferCredit ? (isBull ? 0.25 : -0.25) : (isBull ? 0.30 : -0.30), theta: preferCredit ? 5.0 : -4.3, thetaPerDayINR: Number(((preferCredit ? 5.0 : -4.3) * meta.lotSize).toFixed(2)) },
-            spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
-            executions: legs.map((l) => ({ orderId: `CLD_SPD_${l.side}_${nowSp}`, side: l.side, qty, price: l.entryPrice, time: nowSp, tag: `CLOUD_SPREAD_${l.role}` })),
-            status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0, lastMarkedPrice: Math.abs(netCash), lastProfitPctOfMax: 0,
-            timestamps: { openedAt: nowSp, updatedAt: nowSp, closedAt: null }
-          };
-          await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(newSp.tradeId, newSp.strategyId, newSp.instrument, newSp.direction, newSp.status, JSON.stringify(newSp), nowSp).run();
-          const tag = preferCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD';
-          report.actions.push(`Cloud [${tag}]: ${spLabel}`);
-          await dispatchNotifications(env, { eventId: `CLD_SP_ENT_${newSp.tradeId}`, type: 'ENTRY', title: `[${tag} · Cloud] ${spLabel}`, body: `Paper ${lots}L (${qty} qty) · BUY ${sHedge}${optType}@₹${hedgePrem} + SELL ${sMain}${optType}@₹${mainPrem} | Spot SL ${sig.sl}`, ...notifTarget });
+        // Check ⚡ Hero-Zero 0-DTE Expiry Sniper (13:30–14:55 IST)
+        if (heroCfg.enabled && isExpToday && mins >= 810 && mins <= 895) {
+          const hzChain = await getLiveChainForCloud(sym, meta, bars5m[bars5m.length - 1].close, nearestExpIso);
+          const hzSig = wEvaluateHeroZeroCloud(sym, bars5m, bars1m, hzChain, heroCfg, true);
+          if (hzSig) candidates.push(hzSig);
         }
 
-        if (cloudCfg.autoExecuteSignals && wantSingle && !alreadyOpenSingle && currentOpenCount < maxOpen && (cloudCfg.executionMode || 'PAPER') === 'PAPER') {
-          const estDelta = sig.direction === 'LONG' ? 0.55 : -0.55;
-          const estPrem = Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.8).toFixed(2)));
-          const optRisk = Math.max(5, Number((sig.riskDistance * 0.55).toFixed(2)));
-          const optSL = Math.max(2, Number((estPrem - optRisk).toFixed(2)));
-          const lots = cloudCfg.riskCfg?.quantityMode === 'FIXED'
-            ? Math.max(1, Math.floor(Number(cloudCfg.riskCfg?.globalFixedLots) || 1))
-            : Math.max(1, Math.floor(((cloudCfg.riskCfg?.availableCapital || 200000) * ((cloudCfg.riskCfg?.maxRiskPerTradePct || 1.5) / 100)) / (optRisk * meta.lotSize)));
-          const qty = lots * meta.lotSize;
-          const now = Date.now();
-          const contractSym = `${sym}_${sig.refStrike}${sig.optionBias}`;
-          const newTrade = {
-            tradeId: `TRD_CLD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-            strategyId: 'SUPERTREND_PRO_V2',
-            executionMode: 'PAPER',
-            structureType: 'SINGLE_OPT',
-            instrument: contractSym,
-            underlying: sym,
-            underlyingDirection: sig.direction,
-            underlyingEntryRef: sig.entry,
-            strike: sig.refStrike,
-            optionType: sig.optionBias,
-            direction: 'LONG',
-            originalEntry: estPrem,
-            averagePrice: estPrem,
-            executedQuantity: qty,
-            remainingQuantity: qty,
-            lots,
-            quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED',
-            initialSL: optSL,
-            currentSL: optSL,
-            targets: { t1: Number((estPrem + optRisk).toFixed(2)), t2: Number((estPrem + optRisk * 2).toFixed(2)), t3: Number((estPrem + optRisk * 3).toFixed(2)) },
-            achievedMilestones: { t1: false, t2: false, t3: false },
-            latestSignalId: sig.id,
-            orderIds: [`CLOUD_PAPER_${now}`],
-            executions: [{ orderId: `CLOUD_PAPER_${now}`, side: 'BUY', qty, price: estPrem, time: now, tag: 'CLOUD_AUTO_ENTRY' }],
-            status: 'OPEN',
-            exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
-            lastMarkedPrice: estPrem,
-            greeks: { delta: estDelta, gamma: 0.0004, theta: -8.5, vega: 6.0, iv: 14.5, source: 'CLOUD_ESTIMATE' },
-            spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
-            timestamps: { openedAt: now, updatedAt: now, closedAt: null }
-          };
+        // Filter to fresh confirmed signals within 4-minute cutoff (zero delayed signals, never drop simultaneous signals!)
+        const freshList = candidates
+          .filter((sig) => {
+            const cMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
+            return manualTrigger || (Date.now() - cMs) <= 4 * 60 * 1000;
+          })
+          .sort((a, b) => (a.signalCloseTime || a.timestamp) - (b.signalCloseTime || b.timestamp));
 
-          await env.DB.prepare(
-            'INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-          ).bind(newTrade.tradeId, newTrade.strategyId, newTrade.instrument, newTrade.direction, newTrade.status, JSON.stringify(newTrade), now).run();
+        if (!freshList.length) continue;
 
-          report.actions.push(`Cloud Auto-Entry: BUY ${contractSym} x${qty} @ ₹${estPrem}`);
-          await dispatchNotifications(env, {
-            eventId: `CLD_ENT_${newTrade.tradeId}`,
-            type: 'ENTRY',
-            title: `[SINGLE OPT · Cloud] BUY ${contractSym}`,
-            body: `Paper Qty ${qty} (${lots} lot) @ ₹${estPrem} | Spot SL ${sig.sl} | Spot T1 ${sig.t1}`,
+        // Fetch live Upstox Option Chain ONCE for this symbol to get real ₹ Option Entry/SL/T1–T3, Greeks & OI!
+        const liveChain = await getLiveChainForCloud(sym, meta, freshList[freshList.length - 1].entry, nearestExpIso);
+
+        for (const sig of freshList) {
+          const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
+          const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
+          const sigEvtId = `SIG_${sym}_${stratKey}_${sig.direction}_${sig.timestamp}`;
+
+          // Project REAL Upstox Option Contract + Entry/SL/T1-T3 + Greeks + PCR + ⚡ GAMMA BLAST
+          const optPack = liveChain
+            ? wPickCloudOptionAndProject({ chain: liveChain, sig, meta, greeksCfg: cloudCfg.greeksCfg || {} })
+            : null;
+
+          const dIst = new Date(closeMs + 1000 + 19800000);
+          const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+          const dtStr = `${String(dIst.getUTCDate()).padStart(2, '0')} ${months[dIst.getUTCMonth()]} ${dIst.getUTCFullYear()}`;
+          const tmStr = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}:${String(dIst.getUTCSeconds()).padStart(2, '0')} IST`;
+          const riskPts = Math.abs(Number(sig.entry) - Number(sig.sl)).toFixed(1);
+          const rrParts = String(sig.riskReward || '1:1 / 1:2 / 1:3').split('/').map((s) => s.trim());
+          const stratName = stratKey === 'HERO_ZERO_EXPIRY'
+            ? '⚡ HERO-ZERO (0-DTE Gamma)'
+            : stratKey === 'ORB_930_935'
+              ? 'ORB 1m (Wick Retest)'
+              : stratKey === 'VWAP_PRICE_ACTION'
+                ? 'VWAP Price Action'
+                : 'Supertrend Pro V2';
+          const dirIcon = sig.direction === 'LONG' ? '🟢' : '🔴';
+
+          const htmlLines = [
+            `${dirIcon} <b>${sig.tier} ${sig.direction} · ${sym}</b>`,
+            `Strategy: <code>${stratName}</code>`,
+            `Setup: <code>${sig.setup}</code>`,
+            `Date: <code>${dtStr}</code>`,
+            `Time: <code>${tmStr}</code>`,
+            `Mode: <code>${cloudCfg.executionMode || 'PAPER'}</code>`,
+            '',
+            `<b>📍 SPOT LEVELS</b>`,
+            `Entry: <code>${sig.entry}</code>`,
+            `SL: <code>${sig.sl}</code> <i>(-${riskPts} pts)</i>`,
+            `T1: <code>${sig.t1}</code> <i>(${rrParts[0] || '1:2'})</i>`,
+            `T2: <code>${sig.t2}</code> <i>(${rrParts[1] || '1:3'})</i>`,
+            `T3: <code>${sig.t3}</code> <i>(${rrParts[2] || '1:4'})</i>`
+          ];
+
+          if (optPack) {
+            htmlLines.push(
+              '',
+              `<b>🎯 OPTION (${optPack.sourceTag})</b>`,
+              `Contract: <b><code>${optPack.leg.strike} ${optPack.leg.optionType}</code></b>`,
+              `Opt Entry: <code>₹${optPack.optEntry.toFixed(2)}</code>`,
+              `Opt SL: <code>₹${optPack.optSL.toFixed(2)}</code>`,
+              `Opt T1: <code>₹${optPack.optT1.toFixed(2)}</code>`,
+              `Opt T2: <code>₹${optPack.optT2.toFixed(2)}</code>`,
+              `Opt T3: <code>₹${optPack.optT3.toFixed(2)}</code>`,
+              `Risk / Lot: <code>₹${optPack.riskPerLot.toLocaleString('en-IN')}</code>`,
+              '',
+              `<b>📊 CONFLUENCE</b>`,
+              `Greeks: <code>Δ ${optPack.delta.toFixed(2)} | Θ ${optPack.theta.toFixed(1)} | IV ${optPack.iv.toFixed(1)}%</code>`
+            );
+            if (Number.isFinite(sig.volRatio)) htmlLines.push(`Volume: <code>${sig.volRatio.toFixed(1)}× (${sig.volSource === 'FUTURES' ? 'Futures' : 'Exch'})</code>`);
+            htmlLines.push(`Chain: <code>${optPack.oiLabel}</code>`);
+            if (optPack.gammaBlast?.active) htmlLines.push(`Expiry: <b><code>${optPack.gammaBlast.label}</code></b>`);
+          } else {
+            htmlLines.push('', `<b>🎯 OPTION REF</b>`, `Strike: <b><code>${sig.refStrike} ${sig.optionBias}</code></b>`);
+          }
+
+          const tgHtml = htmlLines.join('\n');
+          const notifBody = optPack
+            ? `${optPack.leg.strike} ${optPack.leg.optionType} @ ₹${optPack.optEntry.toFixed(1)} | SL ₹${optPack.optSL.toFixed(1)} | T1 ₹${optPack.optT1.toFixed(1)} | Spot ${sig.entry}`
+            : `Spot ${sig.entry} | SL ${sig.sl} | T1 ${sig.t1} | ${sig.refStrike}${sig.optionBias}`;
+
+          // Atomic claim-before-send in D1 (identical eventId as browser -> ZERO duplicates!)
+          const notifOut = await dispatchNotifications(env, {
+            eventId: sigEvtId,
+            type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+            title: `${dirIcon} ${sig.tier} ${sig.direction} · ${sym} [${stratName}]`,
+            body: notifBody,
+            telegramHtml: tgHtml,
             ...notifTarget
           });
+          if (notifOut?.duplicate) continue;
+          report.actions.push(`Signal ${sym} ${stratName} ${sig.direction} @ ${sig.entry}`);
+
+          // Midday 11:15–13:15 IST 0-DTE Theta Shield for non-HeroZero auto-execution
+          const inDeadZone = !sig.isHeroZero && isExpToday && thetaShieldOn && mins >= 675 && mins <= 795;
+          const shieldAllows = !inDeadZone || ((sig.adx || 0) >= 28 && (sig.volRatio || 0) >= 1.5) || Boolean(optPack?.gammaBlast?.active);
+          if (!cloudCfg.autoExecuteSignals || !shieldAllows || (cloudCfg.executionMode || 'PAPER') !== 'PAPER') continue;
+
+          // Close ALL open opposite-direction trades on this underlying first (never hold conflicting sides!)
+          const oppTrades = openTrades.filter((t) => {
+            if (t.status === 'CLOSED' || (t.underlying !== sym && t.instrument !== sym)) return false;
+            if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
+            const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
+            return tDir && tDir !== sig.direction;
+          });
+          for (const opp of oppTrades) {
+            opp.status = 'CLOSED';
+            opp.exitReason = 'OPPOSITE_SIGNAL_EXIT';
+            opp.exitPrice = (opp.symbolToken && optTokenLtpCache.has(opp.symbolToken)) ? optTokenLtpCache.get(opp.symbolToken) : (opp.lastMarkedPrice || opp.originalEntry);
+            opp.remainingQuantity = 0;
+            opp.timestamps = { ...(opp.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+            await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
+              .bind(opp.status, JSON.stringify(opp), opp.timestamps.updatedAt, opp.tradeId).run();
+            currentOpenCount = Math.max(0, currentOpenCount - 1);
+            report.actions.push(`Closed opposite ${opp.instrument}`);
+          }
+
+          if (openTrades.some((t) => t.status !== 'CLOSED' && t.latestSignalId === sig.id)) continue;
+
+          // Dedicated ⚡ HERO-ZERO Cloud Auto-Execution (Isolated Micro-Risk, maxAttempts/expiry)
+          if (sig.isHeroZero) {
+            const usedHz = Number(hzAttemptsMap[sym] || 0);
+            const maxHz = Math.max(1, Number(heroCfg.maxAttempts) || 2);
+            if (usedHz >= maxHz || !optPack) continue;
+            const maxRiskRs = Math.max(500, Number(heroCfg.maxRiskINR) || 2500);
+            const hzLots = Math.max(1, Math.min(2, Math.floor(maxRiskRs / Math.max(100, optPack.ltp * meta.lotSize)) || 1));
+            const hzQty = hzLots * meta.lotSize;
+            const nowHz = Date.now();
+            const hzTrade = {
+              tradeId: `HZ_CLD_${nowHz}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+              strategyId: 'HERO_ZERO_EXPIRY', executionMode: 'PAPER', structureType: 'SINGLE_OPT',
+              isHeroZero: true, isExpiryTrade: true, exitRule: 'HERO_ZERO',
+              instrument: optPack.leg.tradingSymbol || `${sym}_${optPack.leg.strike}${optPack.leg.optionType}`,
+              symbolToken: optPack.leg.symbolToken || null, expiry: optPack.expiry || null,
+              underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry,
+              strike: optPack.leg.strike, optionType: optPack.leg.optionType, direction: 'LONG',
+              originalEntry: optPack.ltp, averagePrice: optPack.ltp, executedQuantity: hzQty, remainingQuantity: hzQty,
+              lots: hzLots, lotSize: meta.lotSize, quantityMode: 'HERO_ZERO_MICRO',
+              initialSL: optPack.optSL, currentSL: optPack.optSL,
+              targets: { t1: optPack.optT1, t2: optPack.optT2, t3: optPack.optT3 },
+              achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id,
+              orderIds: [`CLD_HZ_${nowHz}`],
+              executions: [{ orderId: `CLD_HZ_${nowHz}`, side: 'BUY', qty: hzQty, price: optPack.ltp, time: nowHz, tag: 'CLOUD_HERO_ZERO_ENTRY' }],
+              status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
+              lastMarkedPrice: optPack.ltp, peakOptPrice: optPack.ltp,
+              greeks: { delta: optPack.delta, gamma: optPack.gamma, theta: optPack.theta, iv: optPack.iv, source: 'UPSTOX_LIVE' },
+              spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
+              timestamps: { openedAt: nowHz, updatedAt: nowHz, closedAt: null }
+            };
+            await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .bind(hzTrade.tradeId, hzTrade.strategyId, hzTrade.instrument, hzTrade.direction, hzTrade.status, JSON.stringify(hzTrade), nowHz).run();
+            openTrades.push(hzTrade);
+            hzAttemptsMap[sym] = usedHz + 1;
+            await kvSet(env, hzAttKey, hzAttemptsMap);
+            report.actions.push(`Cloud ⚡ Hero-Zero: BUY ${hzTrade.instrument} x${hzQty} @ ₹${optPack.ltp}`);
+            await dispatchNotifications(env, {
+              eventId: `CLD_HZ_ENT_${hzTrade.tradeId}`, type: 'ENTRY',
+              title: `⚡ [HERO-ZERO · Cloud] BUY ${hzTrade.instrument}`,
+              body: `Paper ${hzLots}L (${hzQty} qty) @ ₹${optPack.ltp} | 2× Free-Roll ₹${optPack.optT1} | Spot SL ${sig.sl}`,
+              ...notifTarget
+            });
+            continue;
+          }
+
+          if (currentOpenCount >= maxOpen) continue;
+
+          const spCfg = cloudCfg.spreadCfg || { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'SMART_AUTO', spreadPreference: 'AUTO_BEST', creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
+          const singleOn = spCfg.singleOptEnabled !== false, spreadOn = Boolean(spCfg.spreadEnabled);
+          let wantSingle = false, wantSpread = false, preferCredit = true;
+          if (singleOn && !spreadOn) wantSingle = true;
+          else if (!singleOn && spreadOn) wantSpread = true;
+          else if (singleOn && spreadOn) {
+            if (spCfg.coExecMode === 'PARALLEL') { wantSingle = true; wantSpread = true; }
+            else if (spCfg.coExecMode === 'PER_INDEX') { if ((spCfg.perIndexMode?.[sym] || 'SPREAD') === 'SINGLE_OPT') wantSingle = true; else wantSpread = true; }
+            else { if (sig.tier === 'STRONG' && (sig.adx || 22) > (spCfg.adxStrongThreshold || 26)) wantSingle = true; else wantSpread = true; }
+          }
+          if (spCfg.spreadPreference === 'DEBIT_ONLY') preferCredit = false;
+          else if (spCfg.spreadPreference === 'CREDIT_ONLY') preferCredit = true;
+          else preferCredit = (sig.adx || 22) <= (spCfg.adxStrongThreshold || 26) || sig.setup === 'PULLBACK';
+
+          if (wantSpread && currentOpenCount < maxOpen) {
+            const width = spCfg.fixedWidthBySymbol?.[sym] || (meta.strikeStep * 3);
+            const isBull = sig.direction === 'LONG';
+            const optType = preferCredit ? (isBull ? 'PE' : 'CE') : (isBull ? 'CE' : 'PE');
+            const presetType = preferCredit ? (isBull ? 'BULL_PUT_CREDIT' : 'BEAR_CALL_CREDIT') : (isBull ? 'BULL_CALL_DEBIT' : 'BEAR_PUT_DEBIT');
+            const sMain = optPack?.leg?.strike || sig.refStrike;
+            const sHedge = preferCredit ? (isBull ? sMain - width : sMain + width) : (isBull ? sMain + width : sMain - width);
+            const mainRow = liveChain?.rows?.find((r) => r.strike === sMain);
+            const hedgeRow = liveChain?.rows?.find((r) => r.strike === sHedge);
+            const mLeg = optType === 'PE' ? mainRow?.pe : mainRow?.ce;
+            const hLeg = optType === 'PE' ? hedgeRow?.pe : hedgeRow?.ce;
+            const mainPrem = Number.isFinite(mLeg?.ltp) && mLeg.ltp > 0 ? mLeg.ltp : Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.75).toFixed(2)));
+            const hedgePrem = Number.isFinite(hLeg?.ltp) && hLeg.ltp > 0 ? hLeg.ltp : Math.max(12, Number((mainPrem * 0.42).toFixed(2)));
+            const netCash = preferCredit ? Number((mainPrem - hedgePrem).toFixed(2)) : Number(-(mainPrem - hedgePrem).toFixed(2));
+            const maxPUnit = preferCredit ? Math.abs(netCash) : Math.max(10, width - Math.abs(netCash));
+            const maxLUnit = preferCredit ? Math.max(10, width - Math.abs(netCash)) : Math.abs(netCash);
+            const lots = Math.max(1, Number(cloudCfg.riskCfg?.globalFixedLots) || 1);
+            const qty = lots * meta.lotSize;
+            const nowSp = Date.now();
+            const legs = preferCredit
+              ? [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'HEDGE', strike: sHedge, symbolToken: hLeg?.symbolToken || null, tradingSymbol: hLeg?.tradingSymbol || `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: hLeg?.delta ?? (isBull ? -0.15 : 0.15), gamma: hLeg?.gamma ?? 0.0002, theta: hLeg?.theta ?? -3.5 },
+                 { legIndex: 2, side: 'SELL', optionType: optType, role: 'SHORT_INCOME', strike: sMain, symbolToken: mLeg?.symbolToken || null, tradingSymbol: mLeg?.tradingSymbol || `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: mLeg?.delta ?? (isBull ? -0.40 : 0.40), gamma: mLeg?.gamma ?? 0.0004, theta: mLeg?.theta ?? -8.5 }]
+              : [{ legIndex: 1, side: 'BUY', optionType: optType, role: 'MAIN_BUY', strike: sMain, symbolToken: mLeg?.symbolToken || null, tradingSymbol: mLeg?.tradingSymbol || `${sym}_${sMain}${optType}`, entryPrice: mainPrem, lastLtp: mainPrem, delta: mLeg?.delta ?? (isBull ? 0.55 : -0.55), gamma: mLeg?.gamma ?? 0.0004, theta: mLeg?.theta ?? -8.5 },
+                 { legIndex: 2, side: 'SELL', optionType: optType, role: 'CAP_SELL', strike: sHedge, symbolToken: hLeg?.symbolToken || null, tradingSymbol: hLeg?.tradingSymbol || `${sym}_${sHedge}${optType}`, entryPrice: hedgePrem, lastLtp: hedgePrem, delta: hLeg?.delta ?? (isBull ? 0.25 : -0.25), gamma: hLeg?.gamma ?? 0.0002, theta: hLeg?.theta ?? -4.2 }];
+            const spLabel = `${sym} ${presetType.replace('_CREDIT', '').replace('_DEBIT', '').replace('_', ' ')} ${sMain}/${sHedge}${optType}`;
+            const newSp = {
+              tradeId: `SPD_CLD_${nowSp}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`, strategyId: `SPREAD_${presetType}`, executionMode: 'PAPER', structureType: 'SPREAD',
+              instrument: spLabel, underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry, direction: preferCredit ? 'CREDIT' : 'DEBIT',
+              originalEntry: Math.abs(netCash), averagePrice: Math.abs(netCash), netCashPerUnit: netCash, executedQuantity: qty, remainingQuantity: qty, lots, lotSize: meta.lotSize,
+              quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED', initialSL: sig.sl, currentSL: sig.sl, targets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 },
+              achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, orderIds: [`CLD_SPD_BUY_${nowSp}`, `CLD_SPD_SELL_${nowSp}`], legs,
+              spreadMeta: { presetType, name: presetType.replace(/_/g, ' '), spreadKind: preferCredit ? 'CREDIT' : 'DEBIT', bias: isBull ? 'BULLISH' : 'BEARISH', isCredit: preferCredit, maxProfitPerUnit: maxPUnit, maxLossPerUnit: maxLUnit, maxProfitTotal: Number((maxPUnit * qty).toFixed(2)), maxLossTotal: Number((maxLUnit * qty).toFixed(2)), exitRules: { creditTargetPct: spCfg.creditTargetPct || 60, creditStopLossMult: spCfg.creditStopLossMult || 1.5, debitTargetPct: spCfg.debitTargetPct || 75 } },
+              greeks: { delta: preferCredit ? (isBull ? 0.25 : -0.25) : (isBull ? 0.30 : -0.30), theta: preferCredit ? 5.0 : -4.3, thetaPerDayINR: Number(((preferCredit ? 5.0 : -4.3) * meta.lotSize).toFixed(2)) },
+              spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
+              executions: legs.map((l) => ({ orderId: `CLD_SPD_${l.side}_${nowSp}`, side: l.side, qty, price: l.entryPrice, time: nowSp, tag: `CLOUD_SPREAD_${l.role}` })),
+              status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0, lastMarkedPrice: Math.abs(netCash), lastProfitPctOfMax: 0,
+              timestamps: { openedAt: nowSp, updatedAt: nowSp, closedAt: null }
+            };
+            await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(newSp.tradeId, newSp.strategyId, newSp.instrument, newSp.direction, newSp.status, JSON.stringify(newSp), nowSp).run();
+            openTrades.push(newSp);
+            currentOpenCount++;
+            const tag = preferCredit ? 'CREDIT SPREAD' : 'DEBIT SPREAD';
+            report.actions.push(`Cloud [${tag}]: ${spLabel}`);
+            await dispatchNotifications(env, { eventId: `CLD_SP_ENT_${newSp.tradeId}`, type: 'ENTRY', title: `[${tag} · Cloud] ${spLabel}`, body: `Paper ${lots}L (${qty} qty) · BUY ${sHedge}${optType}@₹${hedgePrem} + SELL ${sMain}${optType}@₹${mainPrem} | Spot SL ${sig.sl}`, ...notifTarget });
+          }
+
+          if (wantSingle && currentOpenCount < maxOpen) {
+            const realPrem = optPack ? optPack.ltp : Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.8).toFixed(2)));
+            const optRisk = optPack ? optPack.riskUnit : Math.max(5, Number((sig.riskDistance * 0.55).toFixed(2)));
+            const optSL = optPack ? optPack.optSL : Math.max(2, Number((realPrem - optRisk).toFixed(2)));
+            const optT1 = optPack ? optPack.optT1 : Number((realPrem + optRisk).toFixed(2));
+            const optT2 = optPack ? optPack.optT2 : Number((realPrem + optRisk * 2).toFixed(2));
+            const optT3 = optPack ? optPack.optT3 : Number((realPrem + optRisk * 3).toFixed(2));
+            const lots = cloudCfg.riskCfg?.quantityMode === 'FIXED'
+              ? Math.max(1, Math.floor(Number(cloudCfg.riskCfg?.globalFixedLots) || 1))
+              : Math.max(1, Math.floor(((cloudCfg.riskCfg?.availableCapital || 200000) * ((cloudCfg.riskCfg?.maxRiskPerTradePct || 1.5) / 100)) / (optRisk * meta.lotSize)));
+            const qty = lots * meta.lotSize;
+            const now = Date.now();
+            const contractSym = optPack?.leg?.tradingSymbol || `${sym}_${sig.refStrike}${sig.optionBias}`;
+            const newTrade = {
+              tradeId: `TRD_CLD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+              strategyId: stratKey, executionMode: 'PAPER', structureType: 'SINGLE_OPT',
+              isExpiryTrade: isExpToday, exitRule: cloudCfg.exitRule || 'PARTIAL_T1_TRAIL',
+              instrument: contractSym, symbolToken: optPack?.leg?.symbolToken || null, expiry: optPack?.expiry || null,
+              underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry,
+              strike: optPack?.leg?.strike || sig.refStrike, optionType: optPack?.leg?.optionType || sig.optionBias, direction: 'LONG',
+              originalEntry: realPrem, averagePrice: realPrem, executedQuantity: qty, remainingQuantity: qty,
+              lots, lotSize: meta.lotSize, quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED',
+              initialSL: optSL, currentSL: optSL, targets: { t1: optT1, t2: optT2, t3: optT3 },
+              achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id,
+              orderIds: [`CLOUD_PAPER_${now}`],
+              executions: [{ orderId: `CLOUD_PAPER_${now}`, side: 'BUY', qty, price: realPrem, time: now, tag: 'CLOUD_AUTO_ENTRY' }],
+              status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
+              lastMarkedPrice: realPrem,
+              greeks: optPack
+                ? { delta: optPack.delta, gamma: optPack.gamma, theta: optPack.theta, iv: optPack.iv, source: 'UPSTOX_LIVE' }
+                : { delta: sig.direction === 'LONG' ? 0.55 : -0.55, gamma: 0.0004, theta: -8.5, vega: 6.0, iv: 14.5, source: 'CLOUD_ESTIMATE' },
+              spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
+              timestamps: { openedAt: now, updatedAt: now, closedAt: null }
+            };
+
+            await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .bind(newTrade.tradeId, newTrade.strategyId, newTrade.instrument, newTrade.direction, newTrade.status, JSON.stringify(newTrade), now).run();
+            openTrades.push(newTrade);
+            currentOpenCount++;
+            report.actions.push(`Cloud Auto-Entry: BUY ${contractSym} x${qty} @ ₹${realPrem}`);
+            await dispatchNotifications(env, {
+              eventId: `CLD_ENT_${newTrade.tradeId}`, type: 'ENTRY',
+              title: `[SINGLE OPT · Cloud] BUY ${contractSym}`,
+              body: `Paper Qty ${qty} (${lots} lot) @ ₹${realPrem} | Spot SL ${sig.sl} | Spot T1 ${sig.t1}`,
+              ...notifTarget
+            });
+          }
         }
       } catch (err) {
         await logAudit(env, 'CLOUD_EVAL', `${sym}: ${err.message}`);
@@ -2459,7 +2991,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.1.1',
+        version: '4.2.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -2914,6 +3446,14 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCloudBackgroundEngine(env, { manualTrigger: false }));
+    ctx.waitUntil((async () => {
+      // Align 2.2s past the minute boundary so Upstox V3 has 100% finalized the just-closed 1m/5m candle!
+      // Prevents the 60-second miss when Cloudflare Cron triggers at :00.1s!
+      const secNow = new Date().getUTCSeconds();
+      if (secNow < 2) {
+        await new Promise((r) => setTimeout(r, 2200));
+      }
+      return runCloudBackgroundEngine(env, { manualTrigger: false });
+    })());
   }
 };

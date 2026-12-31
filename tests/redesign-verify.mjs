@@ -439,7 +439,7 @@ assert.ok(atrSig && atrSig.riskReward.startsWith('1:2'), 'ORB ATR SL mode must a
 const nlMsg = buildSignalNotificationMessages({ signal: wickSig, mode: 'PAPER' });
 assert.ok(nlMsg.telegramHtml.includes('Strategy:') && nlMsg.telegramHtml.includes('📍 SPOT LEVELS') && nlMsg.telegramHtml.includes('\nEntry:'), 'Telegram signal must use clean new-line format');
 
-// 30. Verify v4.1.0 2027 SENSEX Lot Size (25), Hero-Zero Strike Selector & Upstox V3 Protobuf Frame Decoder
+// 30. Verify v4.2.0 2027 SENSEX Lot Size (25), Hero-Zero Strike Selector & Upstox V3 Protobuf Frame Decoder
 const sensexInstV41 = getInstrumentBySymbol('SENSEX');
 assert.equal(sensexInstV41.lotSize, 25, 'BSE SENSEX lot size must be 25 for Jan 2027+ contracts (BSE Notice 20260930-58)');
 const hzPick = selectHeroZeroOptionLeg(estChain, 'LONG', 'NIFTY');
@@ -447,7 +447,7 @@ assert.ok(hzPick && (hzPick.ok || hzPick.reason), 'Hero-Zero strike selector mus
 const decodedEmpty = decodeUpstoxV3FeedFrame(new Uint8Array(0));
 assert.ok(decodedEmpty && typeof decodedEmpty.feeds === 'object', 'Upstox V3 Protobuf decoder must handle empty/binary frames safely');
 
-// 31. Verify v4.1.1 IST Bucket Normalization eliminates off-grid flat ticks (09:16:04, 09:18, 09:21) on 5m charts
+// 31. Verify v4.2.0 IST Bucket Normalization eliminates off-grid flat ticks (09:16:04, 09:18, 09:21) on 5m charts
 const t0915 = Date.UTC(2026, 11, 31, 3, 45, 0); // 09:15:00 IST
 const messyBars = [
   { time: t0915, open: 25080, high: 25115, low: 25075, close: 25105, volume: 1000 },
@@ -461,6 +461,6 @@ assert.equal(clean5m[0].time, t0915, 'First bucket must anchor cleanly at 09:15:
 assert.equal(clean5m[0].high, 25115, 'Merged 09:15 bar must preserve real high/low wicks');
 assert.equal(clean5m[1].time, t0915 + 300000, 'Second bucket must snap cleanly to 09:20:00 IST');
 
-console.log('ALL v4.1.1 REDESIGN TESTS PASSED');
+console.log('ALL v4.2.0 REDESIGN TESTS PASSED');
 
 
