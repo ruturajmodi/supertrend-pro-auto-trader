@@ -21,6 +21,8 @@ export const DEFAULT_NOTIF_PREFS = Object.freeze({
   postMarketChartEnabled: true,
   preMarketChartTime: '09:05',
   postMarketChartTime: '15:35',
+  healthCheckEnabled: true,
+  dailyDigestEnabled: true,
   ntfyTopic: '',
   emailEnabled: false,
   emailTo: '',

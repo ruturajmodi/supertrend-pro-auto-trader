@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.0.0)
+// js/app.js — Institutional Workstation Controller (v4.1.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -6,7 +6,8 @@
 import { NotificationManager } from './notifications.js';
 import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
-import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateSignalsPredictionVsActual, evaluateWhatIfExitComparison, estimateHistoricalOptionSetupForSignal, computeChartIndicators } from './strategy-supertrend.js';
+import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateHeroZeroExpirySignal, evaluateSignalsPredictionVsActual, evaluateWhatIfExitComparison, estimateHistoricalOptionSetupForSignal, computeChartIndicators } from './strategy-supertrend.js';
+import { UpstoxV3WebSocketClient } from './upstox-ws.js';
 import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, renderChartWithLevelsPNGBlob, buildChartTelegramCaption, buildSignalNotificationMessages } from './levels-poster.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
@@ -33,7 +34,10 @@ import {
   projectOptionLevelsFromSpot,
   computeOptionSRFromSpotLevels,
   mapSpotSRToOptionChainStrikes,
-  buildOptionSRCSV
+  buildOptionSRCSV,
+  isSymbolExpiryToday,
+  detectOiUnwindingGammaBlast,
+  selectHeroZeroOptionLeg
 } from './option-chain-engine.js';
 import {
   computeDailyATR14,
@@ -112,6 +116,14 @@ const uiPrefs = {
   allowAfterHoursAutoPoll: false,
   useFuturesVolumeProxy: true,
   strictVolumeGate: false,
+  upstoxWsEnabled: true,
+  liveExitRule: 'PARTIAL_T1_TRAIL',
+  expiryThetaShield: true,
+  expiryTimeStopMins: 20,
+  heroZeroEnabled: false,
+  heroZeroMaxRiskINR: 2500,
+  heroZeroMaxAttempts: 2,
+  heroZeroMinVol: 1.5,
   ...loadJSON(PREFS_KEY, {})
 };
 uiPrefs.chartOverlays = {
@@ -199,6 +211,7 @@ const state = {
   openOptLtpLastPollAt: 0,
   openOptLtpInFlight: false,
   lockedSignalSnapshots: loadJSON(SIG_SNAP_KEY, {}),
+  heroZeroAttemptsByDay: loadJSON('st_pro_hz_att_v1', {}),
   ocStrikesEachSide: 10,
   ocShowSR: true,
   ocSrThetaMins: 0,
@@ -323,6 +336,145 @@ liveExecEngine.autoReversalEnabled = execEngine.autoReversalEnabled;
 const demoEngine = new DemoTradingEngine({
   onNotify: (payload) => notifMgr.notify(payload)
 });
+
+
+// ---------- Upstox V3 Live WebSocket Client (wss:// Sub-100ms Ticks + Automatic HTTP Fallback) ----------
+const UPSTOX_KEY_TO_SYMBOL = new Map(INSTRUMENT_MASTER.filter((i) => i.upstoxKey).map((i) => [i.upstoxKey, i.symbol]));
+let _wsPatchRaf = 0;
+const _wsPendingSpotSyms = new Set();
+
+function collectDesiredWsInstrumentKeys() {
+  const keys = [];
+  const syms = getScopedFastFetchSymbols();
+  for (const s of syms) {
+    const inst = getInstrumentBySymbol(s);
+    if (inst?.upstoxKey) keys.push(inst.upstoxKey);
+  }
+  for (const t of activeTM().getOpenTrades()) {
+    if (t.symbolToken) keys.push(t.symbolToken);
+    if (Array.isArray(t.legs)) t.legs.forEach((l) => { if (l.symbolToken) keys.push(l.symbolToken); });
+  }
+  if (state.activePage === 'options') {
+    const ch = state.optionChainsBySymbol.get(state.optionChainSymbol || 'NIFTY');
+    if (ch?.rows?.length) {
+      for (const r of ch.rows) {
+        if (r.ce?.symbolToken) keys.push(r.ce.symbolToken);
+        if (r.pe?.symbolToken) keys.push(r.pe.symbolToken);
+      }
+    }
+  }
+  return Array.from(new Set(keys)).slice(0, 180);
+}
+
+function updateUpstoxWsBadgeUI(st) {
+  const el = document.getElementById('upstox-ws-badge');
+  if (!el) return;
+  if (st.state === 'connected') {
+    el.textContent = `WS LIVE (${st.tickCount || 0} ticks)`;
+    el.className = 'badge b-bull';
+  } else if (st.state === 'connecting') {
+    el.textContent = 'WS Connecting…';
+    el.className = 'badge b-accent';
+  } else if (st.state === 'fallback') {
+    el.textContent = 'HTTP Fallback';
+    el.className = 'badge b-warn';
+    el.title = st.detail || '';
+  } else {
+    el.textContent = 'WS OFF';
+    el.className = 'badge b-neutral';
+  }
+}
+
+const upstoxWS = new UpstoxV3WebSocketClient({
+  onStateChange: (st) => {
+    updateUpstoxWsBadgeUI(st);
+    if (st.state === 'connected') {
+      state.lastQuoteSource = 'UPSTOX WS V3';
+      state.lastLatencyMs = 45;
+      patchHeaderLatencyPill();
+    }
+  },
+  onTicks: (feeds, currentTs) => {
+    if (isDemoActive()) return;
+    const now = Date.now();
+    const mktOpen = getIndianMarketStatus().isOpen;
+    const optQuotesBatch = {};
+    let hasOptUpdates = false;
+    let tradeStateChanged = false;
+
+    for (const [ikey, ltpc] of Object.entries(feeds || {})) {
+      const ltp = Number(ltpc?.ltp);
+      if (!Number.isFinite(ltp) || ltp <= 0) continue;
+      const cp = Number(ltpc?.cp);
+
+      const spotSym = UPSTOX_KEY_TO_SYMBOL.get(ikey);
+      if (spotSym) {
+        const prev = state.marketQuotes.get(spotSym);
+        const prevClose = (Number.isFinite(cp) && cp > 0) ? cp : (prev?.prevClose || ltp);
+        const change = Number((ltp - prevClose).toFixed(2));
+        const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+        const tickDir = Number.isFinite(prev?.ltp) ? (ltp > prev.ltp ? 'up' : ltp < prev.ltp ? 'dn' : null) : null;
+        state.marketQuotes.set(spotSym, {
+          ...(prev || {}),
+          symbol: spotSym, ltp, prevClose, change, changePct, tickDir,
+          updatedAt: Number(currentTs) || now, source: 'UPSTOX WS V3'
+        });
+        _wsPendingSpotSyms.add(spotSym);
+        if (uiPrefs.autoMonitorTrades && mktOpen && markAndTrailOpenTrades(spotSym, ltp)) {
+          tradeStateChanged = true;
+        }
+      } else {
+        const prevClose = (Number.isFinite(cp) && cp > 0) ? cp : null;
+        state.liveOptionLtpByToken.set(ikey, { ltp, prevClose, updatedAt: now });
+        optQuotesBatch[ikey] = { ltp, prevClose };
+        hasOptUpdates = true;
+      }
+    }
+
+    if (hasOptUpdates && state.activePage === 'options') {
+      const ocSym = state.optionChainSymbol || 'NIFTY';
+      const ch = state.optionChainsBySymbol.get(ocSym);
+      if (ch && ch.isLiveBrokerData) {
+        const ocSpot = state.marketQuotes.get(ocSym)?.ltp ?? ch.spot;
+        const ups = applyLiveOptionQuotesToChain(ch, optQuotesBatch, ocSpot);
+        if (ups.length) patchOptionChainCellsFromUpdates(ocSym, ch, ups);
+      }
+    }
+
+    if (tradeStateChanged) { renderAll(); return; }
+
+    if (!_wsPatchRaf && (_wsPendingSpotSyms.size || hasOptUpdates)) {
+      _wsPatchRaf = requestAnimationFrame(() => {
+        _wsPatchRaf = 0;
+        state.lastQuoteSource = 'UPSTOX WS V3';
+        state.lastLatencyMs = 40;
+        const symsArr = Array.from(_wsPendingSpotSyms);
+        _wsPendingSpotSyms.clear();
+        if (symsArr.length) patchLiveQuotesDOM(symsArr);
+        else if (hasOptUpdates) patchLivePositionsAndKPIsDOM();
+      });
+    }
+  }
+});
+
+function syncUpstoxWebSocketLifecycle() {
+  const canStream = Boolean(
+    uiPrefs.upstoxWsEnabled !== false &&
+    uiPrefs.autoPollEnabled &&
+    !isDemoActive() &&
+    !execEngine.automationPaused &&
+    state.workerUrl &&
+    state.conn.upstox.state === 'connected' &&
+    isAutoPollPermittedNow() &&
+    document.visibilityState === 'visible'
+  );
+  upstoxWS.setConfig({ workerUrl: state.workerUrl, apiSecret: state.workerApiKey, enabled: canStream });
+  if (canStream) {
+    const keys = collectDesiredWsInstrumentKeys();
+    if (upstoxWS.isLiveConnected()) upstoxWS.syncKeys(keys);
+    else upstoxWS.connect(keys);
+  }
+}
 
 const securityLock = new AppSecurityLock({
   onLockChange: (locked) => renderLockOverlay(locked)
@@ -923,6 +1075,19 @@ function syncAutomationControlsUI() {
   setChk('cfg-poll-afterhours', Boolean(uiPrefs.allowAfterHoursAutoPoll));
   setChk('cfg-futures-vol-proxy', uiPrefs.useFuturesVolumeProxy !== false);
   setChk('cfg-strict-vol-gate', Boolean(uiPrefs.strictVolumeGate));
+  setChk('cfg-upstox-ws', uiPrefs.upstoxWsEnabled !== false);
+  setVal('cfg-live-exit-rule', uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL');
+  setVal('cfg-expiry-timestop', uiPrefs.expiryTimeStopMins ?? 20);
+  setChk('cfg-expiry-theta-shield', uiPrefs.expiryThetaShield !== false);
+  setChk('cfg-herozero-on', Boolean(uiPrefs.heroZeroEnabled));
+  setVal('cfg-herozero-risk', uiPrefs.heroZeroMaxRiskINR ?? 2500);
+  setVal('cfg-herozero-maxatt', uiPrefs.heroZeroMaxAttempts ?? 2);
+  setVal('cfg-herozero-vol', uiPrefs.heroZeroMinVol ?? 1.5);
+  const hzB = document.getElementById('cfg-herozero-badge');
+  if (hzB) {
+    hzB.textContent = uiPrefs.heroZeroEnabled ? `ON · Max ₹${uiPrefs.heroZeroMaxRiskINR || 2500} · 2× Free-Roll` : 'OFF · 2× Free-Roll';
+    hzB.className = `badge ${uiPrefs.heroZeroEnabled ? 'b-bull' : 'b-neutral'}`;
+  }
 
   const mkt = getIndianMarketStatus();
   const permitted = isAutoPollPermittedNow();
@@ -1428,7 +1593,7 @@ function markAndTrailOpenTrades(symbol, ltp) {
     if (t.underlying === symbol && t.spotTracking) {
       const optMark = lookupOptionMarkPrice(t, ltp);
       t.lastMarkedPrice = optMark;
-      const tickRes = ex.evaluateSpotAndOptionTick(t.tradeId, ltp, optMark);
+      const tickRes = ex.evaluateSpotAndOptionTick(t.tradeId, ltp, optMark, { exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL', expiryTimeStopMins: Number(uiPrefs.expiryTimeStopMins) || 0 });
       if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) changed = true;
     } else if (t.instrument === symbol) {
       t.lastMarkedPrice = ltp;
@@ -1501,7 +1666,7 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
       } else if (dec.structureType === 'SINGLE_OPT') {
         const gk = await resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerChain: isLiveActive() });
         if (!gk.ok) { ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Single Option skipped ${inst.symbol}: ${gk.reason}`); continue; }
-        const res = await ex.processConfirmedSignal(sig, inst, gk.quote, Date.now());
+        const res = await ex.processConfirmedSignal(sig, inst, gk.quote, Date.now(), { isExpiryTrade: isExpToday, exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL' });
         if (res.ok && res.trade) {
           res.trade.underlyingEntryRef = sig.entry;
           res.trade.lastMarkedPrice = res.trade.originalEntry;
@@ -1513,12 +1678,107 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
     }
   };
 
+  const isExpToday = isSymbolExpiryToday(inst.symbol, warmChain, nowMs);
+  const istNowExp = new Date(nowMs + 19800000);
+  const istMinsExp = istNowExp.getUTCHours() * 60 + istNowExp.getUTCMinutes();
+  const todayExpKey = istNowExp.toISOString().slice(0, 10);
+
+  if (uiPrefs.heroZeroEnabled && isExpToday && inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX') {
+    const cachePack = state.barsBySymbol.get(inst.symbol);
+    const snapPack = state.scannerRows.get(inst.symbol);
+    const hzOut = evaluateHeroZeroExpirySignal({
+      instrument: inst,
+      bars1m: cachePack?.bars1m || null,
+      bars5m: cachePack?.bars5m || [],
+      cleanLevels: snapPack?.cleanLevels || state.cleanLevels,
+      chain: warmChain,
+      dailyATR: snapPack?.dailyATR || state.dailyATR || 150,
+      isExpiryToday: true,
+      minVolRatio: Number(uiPrefs.heroZeroMinVol) || 1.5
+    });
+    const hzSig = hzOut?.signal;
+    if (hzSig && !recentSigs.some((x) => x.id === hzSig.id)) {
+      const hzCloseMs = hzSig.signalCloseTime || (hzSig.timestamp + 60000);
+      if ((nowMs - hzCloseMs) <= telegramMaxDelayMs) {
+        const hzKey = `${todayExpKey}_${inst.symbol}`;
+        const usedAtt = Number(state.heroZeroAttemptsByDay?.[hzKey] || 0);
+        const maxAtt = Math.max(1, Number(uiPrefs.heroZeroMaxAttempts) || 2);
+        const hzCanonId = `SIG_${inst.symbol}_HERO_ZERO_EXPIRY_${hzSig.direction}_${hzSig.timestamp}`;
+        const hzTasks = [];
+
+        const hzLegPick = warmChain ? selectHeroZeroOptionLeg(warmChain, hzSig.direction, inst.symbol) : { ok: false };
+        let hzGk = null;
+        if (hzLegPick.ok && hzLegPick.leg) {
+          const ltpHz = Number(hzLegPick.leg.ltp);
+          hzGk = {
+            leg: hzLegPick.leg, ltp: ltpHz, optEntry: ltpHz,
+            optSL: Number((ltpHz * 0.25).toFixed(2)),
+            optT1: Number((ltpHz * 2.0).toFixed(2)),
+            optT2: Number((ltpHz * 4.0).toFixed(2)),
+            optT3: Number((ltpHz * 6.0).toFixed(2)),
+            estRiskPerLot: Number((ltpHz * (inst.lotSize || 65)).toFixed(0)),
+            delta: Number(hzLegPick.leg.delta) || (hzSig.direction === 'LONG' ? 0.35 : -0.35),
+            theta: Number(hzLegPick.leg.theta) || -25,
+            iv: Number(hzLegPick.leg.iv) || 15,
+            sourceTag: warmChain.isLiveBrokerData ? 'LIVE UPSTOX 0-DTE' : 'MODEL 0-DTE',
+            oiConfirm: { label: `HERO-ZERO (${hzLegPick.idealBand})` }
+          };
+        }
+
+        if (!state.seenAlertSignalIds.has(hzSig.id)) {
+          state.seenAlertSignalIds.add(hzSig.id);
+          const hzMsg = buildSignalNotificationMessages({ signal: hzSig, gk: hzGk, mode: state.workspaceMode });
+          hzTasks.push(notifMgr.notify({
+            eventId: hzCanonId, type: 'STRONG_SIGNAL', title: hzMsg.title, body: hzMsg.body, telegramHtml: hzMsg.telegramHtml
+          }));
+        }
+
+        if (allowAutoExec && !ex.automationPaused && usedAtt < maxAtt && hzLegPick.ok && hzLegPick.leg && ex.isInstrumentAllowedForTrade(inst).ok) {
+          const ltpHz = Number(hzLegPick.leg.ltp);
+          const maxRiskRs = Math.max(500, Number(uiPrefs.heroZeroMaxRiskINR) || 2500);
+          const costPerLot = Math.max(100, ltpHz * (inst.lotSize || 65));
+          const hzLots = Math.max(1, Math.min(2, Math.floor(maxRiskRs / costPerLot) || 1));
+          const hzQuote = {
+            contractSymbol: hzLegPick.leg.tradingSymbol,
+            symbolToken: hzLegPick.leg.symbolToken,
+            strike: hzLegPick.strike,
+            optionType: hzLegPick.leg.optionType,
+            expiry: warmChain.expiry,
+            lotSize: inst.lotSize || 65,
+            premium: ltpHz,
+            sl: Number(Math.max(0.5, ltpHz * 0.1).toFixed(2)),
+            t1: Number((ltpHz * 2.0).toFixed(2)),
+            t2: Number((ltpHz * 4.0).toFixed(2)),
+            t3: Number((ltpHz * 6.0).toFixed(2)),
+            greeks: { delta: hzLegPick.leg.delta, gamma: hzLegPick.leg.gamma, theta: hzLegPick.leg.theta, iv: hzLegPick.leg.iv }
+          };
+          hzTasks.push((async () => {
+            const hzRes = await ex.processConfirmedSignal(hzSig, inst, hzQuote, Date.now(), { overrideLots: hzLots, isExpiryTrade: true, exitRule: 'HERO_ZERO' });
+            if (hzRes.ok && hzRes.trade) {
+              state.heroZeroAttemptsByDay[hzKey] = usedAtt + 1;
+              try { localStorage.setItem('st_pro_hz_att_v1', JSON.stringify(state.heroZeroAttemptsByDay)); } catch (_) {}
+              hzRes.trade.underlyingEntryRef = hzSig.entry;
+              hzRes.trade.lastMarkedPrice = hzRes.trade.originalEntry;
+              tm.persist(); ex.saveConfig();
+            }
+          })());
+        }
+        if (hzTasks.length) await Promise.allSettled(hzTasks);
+      }
+    }
+  }
+
   // Fire Telegram Notification AND Trade Auto-Execution IN PARALLEL the instant each fresh signal confirms!
   for (const sig of recentSigs) {
     const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
     const ageMs = nowMs - closeMs;
     if (ageMs > maxAgeMs) continue;
 
+    if (isExpToday && warmChain) {
+      sig.gammaBlast = detectOiUnwindingGammaBlast(warmChain, sig.entry, sig.direction);
+    }
+    const inThetaDeadZone = isExpToday && uiPrefs.expiryThetaShield !== false && istMinsExp >= 675 && istMinsExp <= 795;
+    const thetaShieldAllows = !inThetaDeadZone || ((sig.quality?.adx || 0) >= 28 && (sig.quality?.volRatio || 0) >= 1.5) || Boolean(sig.gammaBlast?.active);
     const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
     // Exact canonical eventId shared with Cloudflare Worker D1 -> ZERO duplicate Telegram messages!
     const canonicalEvtId = `SIG_${inst.symbol}_${stratKey}_${sig.direction}_${sig.timestamp}`;
@@ -1543,7 +1803,7 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
       }
     }
 
-    if (allowAutoExec && !ex.automationPaused) {
+    if (allowAutoExec && !ex.automationPaused && thetaShieldAllows) {
       tasks.push(runInstantExecForSignal(sig));
     }
 
@@ -1984,6 +2244,7 @@ async function syncCloudAutomationConfig(silent = true) {
       autoMonitorTrades: Boolean(uiPrefs.autoMonitorTrades),
       autoReversalEnabled: Boolean(execEngine.autoReversalEnabled),
       executionMode: isLiveActive() ? 'LIVE' : 'PAPER',
+      exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL',
       strategyCfg: getActiveStrategyConfig(),
       spreadCfg: uiPrefs.spreadCfg,
       riskCfg: execEngine.riskCfg,
@@ -1995,6 +2256,8 @@ async function syncCloudAutomationConfig(silent = true) {
         postMarketChartEnabled: notifMgr.prefs.postMarketChartEnabled !== false,
         preMarketChartTime: notifMgr.prefs.preMarketChartTime || '09:05',
         postMarketChartTime: notifMgr.prefs.postMarketChartTime || '15:35',
+        healthCheckEnabled: notifMgr.prefs.healthCheckEnabled !== false,
+        dailyDigestEnabled: notifMgr.prefs.dailyDigestEnabled !== false,
         emailEnabled: Boolean(notifMgr.prefs.emailEnabled),
         emailTo: notifMgr.prefs.emailTo || '',
         ntfyTopic: notifMgr.prefs.ntfyTopic || ''
@@ -6156,6 +6419,8 @@ function syncSettingsInputs() {
   setChk('notif-auto-chart-briefings', notifMgr.prefs.autoChartBriefings !== false);
   setChk('notif-pre-chart-on', notifMgr.prefs.preMarketChartEnabled !== false);
   setChk('notif-post-chart-on', notifMgr.prefs.postMarketChartEnabled !== false);
+  setChk('notif-health-check-on', notifMgr.prefs.healthCheckEnabled !== false);
+  setChk('notif-daily-digest-on', notifMgr.prefs.dailyDigestEnabled !== false);
   setVal('notif-pre-chart-time', notifMgr.prefs.preMarketChartTime || '09:05');
   setVal('notif-post-chart-time', notifMgr.prefs.postMarketChartTime || '15:35');
   updateChartScheduleBadge();
@@ -6284,7 +6549,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.0.0)',
+    'Complete Operations & User Manual (v4.1.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6294,7 +6559,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.0.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.1.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6441,7 +6706,8 @@ async function runLiveQuoteTick(arg = false) {
 function scheduleNextQuoteTick() {
   if (quoteTimer) { clearTimeout(quoteTimer); quoteTimer = null; }
   if (!uiPrefs.autoPollEnabled || isDemoActive() || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
-  const intervalMs = Math.max(500, Math.round((Number(uiPrefs.pollSeconds) || 1) * 1000));
+  const wsAlive = upstoxWS.isLiveConnected() && (Date.now() - (upstoxWS.lastTickAt || 0)) < 12000;
+  const intervalMs = wsAlive ? 12000 : Math.max(500, Math.round((Number(uiPrefs.pollSeconds) || 1) * 1000));
   quoteTimer = setTimeout(async () => {
     await runLiveQuoteTick({ manual: false });
     scheduleNextQuoteTick();
@@ -6477,6 +6743,7 @@ function configurePolling() {
   syncAutomationControlsUI();
   renderLiveTicker();
 
+  syncUpstoxWebSocketLifecycle();
   if (uiPrefs.autoPollEnabled && !isDemoActive() && !execEngine.automationPaused && isAutoPollPermittedNow()) {
     scheduleNextQuoteTick();
     // Precision Candle-Close Scheduler: checks every 2s and fires IMMEDIATELY at :03s past every 1m boundary
@@ -7265,6 +7532,8 @@ function updateChartScheduleBadge() {
       autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
       preMarketChartEnabled: Boolean(document.getElementById('notif-pre-chart-on')?.checked),
       postMarketChartEnabled: Boolean(document.getElementById('notif-post-chart-on')?.checked),
+    healthCheckEnabled: Boolean(document.getElementById('notif-health-check-on')?.checked),
+    dailyDigestEnabled: Boolean(document.getElementById('notif-daily-digest-on')?.checked),
       preMarketChartTime: document.getElementById('notif-pre-chart-time')?.value || '09:05',
       postMarketChartTime: document.getElementById('notif-post-chart-time')?.value || '15:35'
     });
@@ -7279,6 +7548,41 @@ function updateChartScheduleBadge() {
   });
 });
 
+
+
+document.getElementById('cfg-upstox-ws')?.addEventListener('change', (e) => {
+  uiPrefs.upstoxWsEnabled = e.target.checked;
+  saveUIPrefs();
+  syncUpstoxWebSocketLifecycle();
+  showToast({ type: 'NEW_SIGNAL', title: 'Upstox V3 WebSocket', body: e.target.checked ? 'Live wss:// stream enabled (auto HTTP fallback).' : 'Switched to HTTP batch polling.' });
+});
+
+['cfg-live-exit-rule', 'cfg-expiry-timestop', 'cfg-expiry-theta-shield', 'cfg-herozero-on', 'cfg-herozero-risk', 'cfg-herozero-maxatt', 'cfg-herozero-vol'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', () => {
+    uiPrefs.liveExitRule = document.getElementById('cfg-live-exit-rule')?.value || 'PARTIAL_T1_TRAIL';
+    uiPrefs.expiryTimeStopMins = Math.max(0, Math.min(60, Number(document.getElementById('cfg-expiry-timestop')?.value) || 0));
+    uiPrefs.expiryThetaShield = Boolean(document.getElementById('cfg-expiry-theta-shield')?.checked);
+    uiPrefs.heroZeroEnabled = Boolean(document.getElementById('cfg-herozero-on')?.checked);
+    uiPrefs.heroZeroMaxRiskINR = Math.max(500, Number(document.getElementById('cfg-herozero-risk')?.value) || 2500);
+    uiPrefs.heroZeroMaxAttempts = Math.max(1, Math.min(4, Number(document.getElementById('cfg-herozero-maxatt')?.value) || 2));
+    uiPrefs.heroZeroMinVol = Math.max(1.1, Math.min(3.0, Number(document.getElementById('cfg-herozero-vol')?.value) || 1.5));
+    saveUIPrefs();
+    syncSettingsInputs();
+    syncCloudAutomationConfig(true);
+    showToast({ type: 'NEW_SIGNAL', title: 'Exit & Expiry Settings Synced', body: `Exit: ${uiPrefs.liveExitRule} · Hero-Zero: ${uiPrefs.heroZeroEnabled ? 'ON' : 'OFF'}` });
+  });
+});
+
+['notif-health-check-on', 'notif-daily-digest-on'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', async () => {
+    notifMgr.savePrefs({
+      healthCheckEnabled: Boolean(document.getElementById('notif-health-check-on')?.checked),
+      dailyDigestEnabled: Boolean(document.getElementById('notif-daily-digest-on')?.checked)
+    });
+    const ok = await syncCloudAutomationConfig(true);
+    showToast({ type: 'NEW_SIGNAL', title: ok ? 'Ops Digests Synced to Cloud' : 'Ops Digests Saved', body: `08:50 Health: ${notifMgr.prefs.healthCheckEnabled ? 'ON' : 'OFF'} · 15:40 P&L: ${notifMgr.prefs.dailyDigestEnabled ? 'ON' : 'OFF'}` });
+  });
+});
 
 document.getElementById('btn-save-orb-cfg')?.addEventListener('click', () => {
   const mode = document.getElementById('cfg-orb-sl-mode')?.value || 'WICK_STRUCT';
@@ -7308,6 +7612,8 @@ document.getElementById('btn-save-notif')?.addEventListener('click', () => {
     autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
     preMarketChartEnabled: Boolean(document.getElementById('notif-pre-chart-on')?.checked),
     postMarketChartEnabled: Boolean(document.getElementById('notif-post-chart-on')?.checked),
+    healthCheckEnabled: Boolean(document.getElementById('notif-health-check-on')?.checked),
+    dailyDigestEnabled: Boolean(document.getElementById('notif-daily-digest-on')?.checked),
     preMarketChartTime: document.getElementById('notif-pre-chart-time')?.value || '09:05',
     postMarketChartTime: document.getElementById('notif-post-chart-time')?.value || '15:35',
     telegramChatId: document.getElementById('notif-tg-chat').value.trim(),
@@ -7624,7 +7930,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.0.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.1.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

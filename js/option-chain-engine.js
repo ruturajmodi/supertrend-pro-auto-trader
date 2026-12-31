@@ -144,12 +144,8 @@ export function solveImpliedVolatility({ marketPrice, spot, strike, dteDays, opt
 
 // Known major NSE/BSE weekday trading holidays that shift Tuesday/Thursday expiries to the preceding trading day
 const INDIAN_EXCHANGE_HOLIDAYS = new Set([
-  '2026-12-25', // Christmas
-  '2027-01-26', // Republic Day (Tue -> shifts NSE Jan monthly expiry to Mon 25 Jan 2027)
-  '2027-03-23', // Holi
-  '2027-04-14', // Ambedkar Jayanti
-  '2027-08-15', // Independence Day
-  '2027-10-02'  // Gandhi Jayanti
+  '2026-12-25', '2027-01-26', '2027-03-10', '2027-03-22', '2027-03-26',
+  '2027-04-14', '2027-04-15', '2027-04-19', '2027-05-17', '2027-06-16', '2027-10-29'
 ]);
 
 function shiftForHoliday(utcDate) {
@@ -1058,4 +1054,78 @@ export function applyLiveOptionQuotesToChain(chain, quotesByKey = {}, newSpot = 
     }
   }
   return updates;
+}
+
+export function isSymbolExpiryToday(symbol = 'NIFTY', chain = null, nowMs = Date.now()) {
+  const todayIso = new Date(nowMs + 19800000).toISOString().slice(0, 10);
+  if (chain?.expiry) {
+    const expIso = expiryCodeToIso(chain.expiry);
+    if (expIso) return expIso === todayIso;
+  }
+  const upcoming = getUpcomingExpiries(symbol, 1, nowMs);
+  return Boolean(upcoming[0]?.isoDate === todayIso);
+}
+
+export function detectOiUnwindingGammaBlast(chain, spot, direction = 'LONG') {
+  if (!chain || !Array.isArray(chain.rows) || !chain.rows.length || !Number.isFinite(Number(spot))) {
+    return { active: false, label: '', score: 0 };
+  }
+  const isLong = String(direction).toUpperCase() === 'LONG';
+  const an = chain.analytics || {};
+  const wallStrike = isLong ? Number(an.maxCallWall) : Number(an.maxPutWall);
+  if (!Number.isFinite(wallStrike)) return { active: false, label: '', score: 0 };
+  const wallRow = chain.rows.find((r) => r.strike === wallStrike);
+  const sellerLeg = isLong ? wallRow?.ce : wallRow?.pe;
+  if (!sellerLeg) return { active: false, label: '', score: 0 };
+
+  const S = Number(spot);
+  const step = Math.abs((chain.rows[1]?.strike || wallStrike + 50) - (chain.rows[0]?.strike || wallStrike)) || 50;
+  const nearOrBrokenWall = isLong ? (S >= wallStrike - step * 0.45) : (S <= wallStrike + step * 0.45);
+  const oi5m = Number(sellerLeg.oiChg5m);
+  const oiDay = Number(sellerLeg.oiChg);
+  const isUnwinding = (Number.isFinite(oi5m) && oi5m < 0) || (Number.isFinite(oiDay) && oiDay < 0);
+
+  if (nearOrBrokenWall && isUnwinding) {
+    return {
+      active: true,
+      wallStrike,
+      oiChg5m: Number.isFinite(oi5m) ? oi5m : null,
+      label: `⚡ GAMMA BLAST (${wallStrike}${isLong ? 'CE' : 'PE'} Unwinding)`,
+      score: 2
+    };
+  }
+  return { active: false, wallStrike, label: '', score: 0 };
+}
+
+export function selectHeroZeroOptionLeg(chain, direction = 'LONG', symbol = 'NIFTY') {
+  if (!chain || !Array.isArray(chain.rows) || !chain.rows.length) {
+    return { ok: false, reason: 'Option chain unavailable for Hero-Zero strike selection.' };
+  }
+  const sym = String(symbol || chain.symbol || 'NIFTY').toUpperCase();
+  const isLong = String(direction).toUpperCase() === 'LONG';
+  const optKey = isLong ? 'ce' : 'pe';
+  const S = Number(chain.spot || chain.atmStrike || 0);
+  const step = sym === 'SENSEX' || sym === 'BANKNIFTY' ? 100 : sym === 'MIDCPNIFTY' ? 25 : 50;
+  const minPrem = sym === 'SENSEX' ? 35 : sym === 'BANKNIFTY' ? 25 : 14;
+  const maxPrem = sym === 'SENSEX' ? 135 : sym === 'BANKNIFTY' ? 85 : 48;
+  const idealPrem = sym === 'SENSEX' ? 75 : sym === 'BANKNIFTY' ? 50 : 26;
+
+  const candidates = [];
+  for (const r of chain.rows) {
+    const leg = r[optKey];
+    if (!leg || !Number.isFinite(leg.ltp) || leg.ltp < minPrem || leg.ltp > maxPrem) continue;
+    const otmSteps = isLong ? ((r.strike - S) / step) : ((S - r.strike) / step);
+    if (otmSteps < -0.6 || otmSteps > 2.6) continue;
+    candidates.push({ row: r, leg, strike: r.strike, otmSteps, score: Math.abs(leg.ltp - idealPrem) + Math.abs(otmSteps - 1.0) * 8 });
+  }
+  candidates.sort((a, b) => a.score - b.score);
+  if (!candidates.length) {
+    const fb = chain.rows
+      .map((r) => ({ row: r, leg: r[optKey], strike: r.strike, otmSteps: isLong ? ((r.strike - S) / step) : ((S - r.strike) / step) }))
+      .filter((x) => x.leg && Number.isFinite(x.leg.ltp) && x.leg.ltp >= 8 && x.otmSteps >= -0.5 && x.otmSteps <= 3.0)
+      .sort((a, b) => Math.abs(a.leg.ltp - idealPrem) - Math.abs(b.leg.ltp - idealPrem));
+    if (!fb.length) return { ok: false, reason: `No Hero-Zero strike in ₹${minPrem}–₹${maxPrem} band for ${sym}.` };
+    return { ok: true, strike: fb[0].strike, leg: fb[0].leg, idealBand: `₹${minPrem}–₹${maxPrem}` };
+  }
+  return { ok: true, strike: candidates[0].strike, leg: candidates[0].leg, idealBand: `₹${minPrem}–₹${maxPrem}` };
 }

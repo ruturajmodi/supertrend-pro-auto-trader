@@ -370,10 +370,18 @@ export class UnifiedExecutionEngine {
   /**
    * Evaluate live Index Spot + live Option Strike LTP for dual Spot-SL/TP option trades.
    */
-  evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp) {
-    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp);
+  evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp, tickOpts = {}) {
+    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp, tickOpts);
     if (!res.ok) return res;
-    if (res.actions?.includes('T1_REACHED_SL_TO_COST')) {
+    if (res.actions?.includes('HZ_2X_FREE_ROLL')) {
+      this._emitNotification('T1', `⚡ Hero-Zero 2× Free-Roll: ${res.trade.instrument}`, `Booked 50% @ ₹${optionLtp} — Runner 100% Risk-Free!`, `HZ2X_${tradeId}`);
+    }
+    if (res.actions?.includes('HZ_4X_PARTIAL')) {
+      this._emitNotification('T2', `⚡ Hero-Zero 4× Hit: ${res.trade.instrument}`, `Booked partial @ ₹${optionLtp} — Runner trailing!`, `HZ4X_${tradeId}`);
+    }
+    if (res.actions?.includes('T1_PARTIAL_BOOK_50')) {
+      this._emitNotification('T1', `T1 50% Booked + Trail: ${res.trade.instrument}`, `Booked 50% @ ₹${optionLtp} · Remaining trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1P_${tradeId}`);
+    } else if (res.actions?.includes('T1_REACHED_SL_TO_COST')) {
       this._emitNotification('T1', `Spot T1 Hit: ${res.trade.instrument}`, `Spot SL trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1_${tradeId}`);
     }
     if (res.actions?.includes('T2_REACHED_SL_TO_T1')) {
@@ -397,7 +405,7 @@ export class UnifiedExecutionEngine {
       this.tradeManager.persist();
       this.saveConfig();
 
-      const evtType = String(res.reason || '').includes('T3') ? 'T3' : 'SL_HIT';
+      const evtType = /(T3|T1_BOOKED|HZ_TRAIL|FREE_ROLL)/i.test(String(res.reason || '')) ? 'T3' : 'SL_HIT';
       this._emitNotification(evtType, `${res.reason}: ${t.instrument}`, `Exited Option @ ${t.exitPrice} | Net P&L: ₹${t.netPnL}`, `CLOSE_${tradeId}`);
     }
     return res;
@@ -569,7 +577,7 @@ export class UnifiedExecutionEngine {
       { ...signal, allowDuplicateStrike: true },
       instrument,
       optionQuote,
-      { overrideLots: Number(execOpts?.overrideLots) || null }
+      { overrideLots: Number(execOpts?.overrideLots) || null, isExpiryTrade: Boolean(execOpts?.isExpiryTrade), exitRule: execOpts?.exitRule || null }
     );
     if (res.ok && !isManual) this.processedEventIds.add(eventKey);
     return res;
@@ -726,6 +734,10 @@ export class UnifiedExecutionEngine {
     opened.trade.underlyingDirection = signal.direction;
     opened.trade.quantityMode = qtyRes.mode;
     opened.trade.lots = qtyRes.lots;
+    opened.trade.lotSize = contract.execInstrument.lotSize || instrument.lotSize || 1;
+    if (signal.isHeroZero) opened.trade.isHeroZero = true;
+    if (meta?.isExpiryTrade) opened.trade.isExpiryTrade = true;
+    if (meta?.exitRule) opened.trade.exitRule = meta.exitRule;
     if (contract.execInstrument.symbolToken) opened.trade.symbolToken = contract.execInstrument.symbolToken;
     if (contract.execInstrument.strike) opened.trade.strike = contract.execInstrument.strike;
     if (contract.execInstrument.expiry) opened.trade.expiry = contract.execInstrument.expiry;

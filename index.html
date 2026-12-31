@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v4.0</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v4.1</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.0.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.0.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.1.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.1.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.0.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.1.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.0.0</div>
+        <div class="splash-sub">AUTO TRADER · v4.1.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.0.0</span>
+          <span class="num">v4.1.0</span>
         </div>
       </div>
     </aside>
@@ -1332,6 +1332,18 @@
                 <span id="upstox-test-out" class="muted" style="font-size:12px;">Not verified yet.</span>
               </div>
               <div class="panel" style="background:var(--bg-subtle);padding:9px 11px;margin:8px 0;">
+                <div class="row" style="margin-bottom:4px;flex-wrap:wrap;gap:6px;">
+                  <label class="flex" style="gap:8px;cursor:pointer;">
+                    <input type="checkbox" id="cfg-upstox-ws" checked />
+                    <strong style="font-size:12px;">Upstox V3 Live WebSocket Stream (<code>wss://</code> Sub-100ms Ticks)</strong>
+                  </label>
+                  <span id="upstox-ws-badge" class="badge b-neutral" style="font-size:10px;">WS Idle</span>
+                </div>
+                <div class="muted" style="font-size:11px;">
+                  Streams live Spot, Option Chain &amp; Open Trade ticks directly via Upstox V3 binary Protobuf WebSocket (Worker authorizes 1-time URL; token stays secret). Automatically falls back to HTTP batch polling on disconnect.
+                </div>
+              </div>
+              <div class="panel" style="background:var(--bg-subtle);padding:9px 11px;margin:8px 0;">
                 <div class="row" style="margin-bottom:4px;">
                   <strong style="font-size:12px;">Real Near-Month Index Futures Volume &amp; VWAP Proxy (Auto-Rolled Monthly)</strong>
                   <button id="btn-upstox-futures-detect" class="btn btn-sm btn-ghost">Auto-Detect Futures Keys</button>
@@ -1482,6 +1494,63 @@
               <label class="row" style="padding:6px 0;"><span>Auto-Monitor &amp; Trail Open Trades (T1→Cost, T2→T1, T3/SL Exit)</span><input type="checkbox" id="cfg-auto-moni" checked /></label>
               <label class="row" style="padding:6px 0;"><span>Automatic Opposite-Signal Reversal (15-Step Close-First)</span><input type="checkbox" id="cfg-auto-rev" /></label>
               <label class="row" style="padding:6px 0;"><span>Enforce Sahi Static-IP Gate Before Live Mode Activation</span><input type="checkbox" id="cfg-enforce-ip" checked /></label>
+              <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;">
+                <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                  <strong style="font-size:12px;">Live / Paper Exit Rule &amp; 0-DTE Expiry Sniper Mode</strong>
+                  <span class="badge b-accent" style="font-size:10px;">Jan 2027 Ready (SENSEX 25)</span>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-bottom:8px;">
+                  <div>
+                    <label class="field-lbl">Live &amp; Paper Exit Style</label>
+                    <select id="cfg-live-exit-rule" class="sel sel-sm">
+                      <option value="PARTIAL_T1_TRAIL" selected>50% at T1 + Trail 50% (Balanced)</option>
+                      <option value="BOOK_T1">Book 100% at T1 / SL (Max Win %)</option>
+                      <option value="FULL_TRAIL">Full Trail 100% (T1→BE, T2→T1)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-lbl">0-DTE Expiry Flat Time-Stop (Mins)</label>
+                    <input id="cfg-expiry-timestop" type="number" min="0" max="60" step="5" value="20" class="inp inp-sm num" title="0 = disabled; exits flat 0-DTE option trades that fail to reach +0.5R within N mins" />
+                  </div>
+                  <div style="display:flex;align-items:flex-end;">
+                    <label class="flex" style="gap:6px;cursor:pointer;padding:6px 0;">
+                      <input type="checkbox" id="cfg-expiry-theta-shield" checked />
+                      <span style="font-size:11.5px;font-weight:700;">11:15–13:15 Theta Shield</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="muted" style="font-size:11px;">
+                  On 0-DTE Expiry (NIFTY Tue / SENSEX Thu), Theta Shield pauses low-momentum midday chop (unless ADX &gt; 28 &amp; Vol &gt; 1.5×), detects <strong>⚡ GAMMA BLAST</strong> OI wall unwinding, and protects profits with T1 booking + flat time-stop.
+                </div>
+              </div>
+
+              <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--warn);">
+                <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                  <label class="flex" style="gap:8px;cursor:pointer;">
+                    <input type="checkbox" id="cfg-herozero-on" />
+                    <strong style="font-size:12px;">⚡ Hero-Zero 0-DTE Expiry Sniper (13:30–14:55 IST · Isolated Micro-Risk)</strong>
+                  </label>
+                  <span id="cfg-herozero-badge" class="badge b-neutral" style="font-size:10px;">OFF · 2× Free-Roll</span>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-bottom:6px;">
+                  <div>
+                    <label class="field-lbl">Max Risk Per Hero-Zero (Rs)</label>
+                    <input id="cfg-herozero-risk" type="number" min="500" max="15000" step="250" value="2500" class="inp inp-sm num" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Max Attempts Per Expiry</label>
+                    <input id="cfg-herozero-maxatt" type="number" min="1" max="4" value="2" class="inp inp-sm num" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Min Volume Surge Gate</label>
+                    <input id="cfg-herozero-vol" type="number" min="1.1" max="3.0" step="0.1" value="1.5" class="inp inp-sm num" />
+                  </div>
+                </div>
+                <div class="muted" style="font-size:11px;">
+                  Picks ATM / 1–2 OTM strikes (₹14–₹48 NIFTY / ₹35–₹135 SENSEX) on compression + OI wall unwinding breakouts. Books <strong>50% at 2× (100% Free-Roll)</strong> → <strong>4× partial</strong> → trails runner with 28% peak pullback stop.
+                </div>
+              </div>
+
               <div style="max-width:260px;margin-top:8px;">
                 <label class="field-lbl">Signal Freshness Window After Candle Close (Minutes)</label>
                 <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
@@ -1618,6 +1687,16 @@
                     <label class="field-lbl">Send Time (IST · Once Daily · Default 15:35)</label>
                     <input id="notif-post-chart-time" type="time" class="inp inp-sm num" value="15:35" />
                   </div>
+                </div>
+                <div class="grid-2" style="gap:10px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
+                  <label class="row" style="padding:2px 4px;cursor:pointer;">
+                    <span style="font-size:11.5px;font-weight:700;">🩺 08:50 IST Pre-Market Health Check</span>
+                    <input type="checkbox" id="notif-health-check-on" checked />
+                  </label>
+                  <label class="row" style="padding:2px 4px;cursor:pointer;">
+                    <span style="font-size:11.5px;font-weight:700;">💰 15:40 IST Daily P&amp;L Summary Digest</span>
+                    <input type="checkbox" id="notif-daily-digest-on" checked />
+                  </label>
                 </div>
               </div>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
@@ -1896,6 +1975,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.0.0"></script>
+  <script type="module" src="./js/app.js?v=4.1.0"></script>
 </body>
 </html>

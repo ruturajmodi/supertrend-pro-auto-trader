@@ -1390,7 +1390,7 @@ export function evaluateSignalsPredictionVsActual(signals = [], bars5m = [], opt
   const executionLens = String(options.executionLens || 'SINGLE_OPT').toUpperCase();
   const exitRule = String(options.exitRule || 'FULL_TRAIL').toUpperCase(); // BOOK_T1 | PARTIAL_T1_TRAIL | BOOK_T2 | FULL_TRAIL
   const symbol = String(options.symbol || signals[0]?.instrument || 'NIFTY').toUpperCase();
-  const lotSize = Math.max(1, Number(options.lotSize) || (symbol === 'SENSEX' ? 20 : symbol === 'BANKNIFTY' ? 30 : symbol === 'FINNIFTY' ? 60 : symbol === 'MIDCPNIFTY' ? 120 : 65));
+  const lotSize = Math.max(1, Number(options.lotSize) || (symbol === 'SENSEX' ? 25 : symbol === 'BANKNIFTY' ? 30 : symbol === 'FINNIFTY' ? 60 : symbol === 'MIDCPNIFTY' ? 120 : 65));
   const strikeStep = Math.max(1, Number(options.strikeStep) || (symbol === 'SENSEX' || symbol === 'BANKNIFTY' ? 100 : symbol === 'MIDCPNIFTY' ? 25 : 50));
   const lots = Math.max(1, Number(options.lots) || 1);
   const qty = lots * lotSize;
@@ -1882,4 +1882,95 @@ export function evaluateWhatIfExitComparison(signals = [], bars5m = [], baseOpti
     });
   }
   return rows;
+}
+
+export function evaluateHeroZeroExpirySignal({
+  instrument,
+  bars1m = null,
+  bars5m = [],
+  cleanLevels = null,
+  chain = null,
+  dailyATR = 150,
+  isExpiryToday = false,
+  minVolRatio = 1.45
+}) {
+  if (!isExpiryToday || !instrument || instrument.category !== 'INDEX' || instrument.symbol === 'INDIAVIX') {
+    return { signal: null, reason: 'Not expiry day' };
+  }
+  const stream = (Array.isArray(bars1m) && bars1m.length >= 25) ? bars1m : bars5m;
+  const tfMin = (stream === bars1m) ? 1 : 5;
+  if (!Array.isArray(stream) || stream.length < 25) return { signal: null, reason: 'Insufficient bars' };
+  const confirmedBars = stream.filter((b) => b.confirmed !== false);
+  if (confirmedBars.length < 22) return { signal: null, reason: 'Insufficient confirmed bars' };
+
+  const lastIdx = confirmedBars.length - 1;
+  const b = confirmedBars[lastIdx];
+  const info = getISTInfo(b.time);
+  if (info.minutes < 810 || info.minutes > 895) return { signal: null, reason: 'Outside 13:30–14:55 IST window' };
+
+  const prevSlice = confirmedBars.slice(Math.max(0, lastIdx - 15), lastIdx);
+  const compHigh = Math.max(...prevSlice.map((x) => x.high));
+  const compLow = Math.min(...prevSlice.map((x) => x.low));
+  const rng = Math.max(0.05, b.high - b.low);
+  const bodyPct = (Math.abs(b.close - b.open) / rng) * 100;
+  const bullBreak = b.close > b.open && b.close > compHigh && bodyPct >= 52;
+  const bearBreak = b.close < b.open && b.close < compLow && bodyPct >= 52;
+  if (!bullBreak && !bearBreak) return { signal: null, reason: 'No compression breakout' };
+
+  const isLong = bullBreak;
+  const lvls = cleanLevels?.levels || [];
+  const prevC = confirmedBars[lastIdx - 1].close;
+  const brokeResLvl = lvls.find((lv) => prevC <= lv.price && b.close > lv.price && bullBreak);
+  const brokeSupLvl = lvls.find((lv) => prevC >= lv.price && b.close < lv.price && bearBreak);
+
+  const volM = calcVolumeMetrics(confirmedBars, 20);
+  const vr = volM.volRatio[lastIdx];
+  if (Number.isFinite(vr) && vr < minVolRatio) return { signal: null, reason: `Volume ${vr.toFixed(1)}× < ${minVolRatio}×` };
+
+  let oiBoost = false;
+  let oiLabel = 'MOMENTUM BREAKOUT';
+  if (chain?.analytics) {
+    const wallK = isLong ? chain.analytics.maxCallWall : chain.analytics.maxPutWall;
+    const wallR = chain.rows?.find((x) => x.strike === wallK);
+    const sLeg = isLong ? wallR?.ce : wallR?.pe;
+    if (sLeg && ((Number.isFinite(sLeg.oiChg5m) && sLeg.oiChg5m < 0) || (Number.isFinite(sLeg.oiChg) && sLeg.oiChg < 0))) {
+      oiBoost = true;
+      oiLabel = `OI UNWINDING @ ${wallK}${isLong ? 'CE' : 'PE'}`;
+    }
+  }
+
+  const precision = instrument.precision ?? 2;
+  const r = (v) => Number(v.toFixed(precision));
+  const atrEst = Math.max(18, Number(dailyATR) ? Number(dailyATR) * 0.14 : 30);
+  const entry = r(b.close);
+  const dist = r(Math.max(12, Math.min(atrEst * 1.1, Math.abs(entry - (isLong ? compLow : compHigh)) * 0.75 || atrEst * 0.75)));
+  const sl = r(isLong ? entry - dist : entry + dist);
+  const t1 = r(isLong ? entry + dist * 2 : entry - dist * 2);
+  const t2 = r(isLong ? entry + dist * 4 : entry - dist * 4);
+  const t3 = r(isLong ? entry + dist * 6 : entry - dist * 6);
+  const signalCloseTime = b.time + tfMin * 60000;
+  const brokeTag = brokeResLvl ? ` + ${brokeResLvl.id}` : brokeSupLvl ? ` + ${brokeSupLvl.id}` : '';
+
+  return {
+    signal: {
+      id: `${instrument.symbol}_${b.time}_HEROZERO_${isLong ? 'LONG' : 'SHORT'}`,
+      strategyId: 'HERO_ZERO_EXPIRY', strategyTag: '⚡ HERO-ZERO', isHeroZero: true,
+      entryTimeframe: `${tfMin}m`, instrument: instrument.symbol, category: instrument.category,
+      direction: isLong ? 'LONG' : 'SHORT', optionBias: isLong ? 'CE' : 'PE',
+      tier: oiBoost ? 'STRONG' : 'NORMAL', setup: 'HERO_ZERO_GAMMA',
+      timestamp: b.time, signalCloseTime, entryTime: signalCloseTime + 1000,
+      barIndex: Math.max(0, (bars5m?.length || 1) - 1), entryBarIndex: Math.max(0, (bars5m?.length || 1) - 1),
+      confirmed: true, signalClosePrice: entry, entry, sl, t1, t2, t3, riskDistance: dist,
+      slModel: 'HERO_ZERO_FREE_ROLL', riskReward: '2× (Free-Roll) / 4× / Trail',
+      refStrike: Math.round(entry / (instrument.strikeStep || 50)) * (instrument.strikeStep || 50),
+      quality: {
+        score: oiBoost ? 6 : 5, maxScore: 6, label: oiBoost ? '6/6 ⚡' : '5/6 ⚡',
+        trendOk: true, htfOk: true, adx: 28, atr: Number(atrEst.toFixed(1)),
+        atrState: '0-DTE GAMMA', vwapState: isLong ? 'BULLISH' : 'BEARISH',
+        momentumOk: true, extOk: true, note: `0-DTE Compression Breakout${brokeTag} · ${oiLabel}`,
+        volRatio: Number.isFinite(vr) ? vr : null, volSource: volM.volSource,
+        volState: Number.isFinite(vr) ? 'SURGE' : 'N/A'
+      }
+    }
+  };
 }

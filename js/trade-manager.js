@@ -337,7 +337,25 @@ export class CentralTradeManager {
    * - Evaluates SL, T1, T2, T3 strictly on live Index Spot price (`trade.spotTracking`)
    * - Books the actual fill/exit at live Option Strike LTP (`optionLtp`)!
    */
-  updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp) {
+  _bookPartialTrade(trade, exitPrice, qtyToBook, reason) {
+    const qty = Math.max(0, Math.min(trade.remainingQuantity, Math.floor(qtyToBook)));
+    if (qty <= 0) return 0;
+    const isLong = trade.direction === 'LONG';
+    const pnl = Number(((isLong ? (exitPrice - trade.originalEntry) : (trade.originalEntry - exitPrice)) * qty).toFixed(2));
+    trade.realizedPnL = Number(((trade.realizedPnL || 0) + pnl).toFixed(2));
+    trade.remainingQuantity = Math.max(0, trade.remainingQuantity - qty);
+    trade.executions = trade.executions || [];
+    trade.executions.push({
+      orderId: `${this.modeTag}_PART_${Date.now()}`,
+      side: isLong ? 'SELL' : 'BUY',
+      qty, price: Number(exitPrice.toFixed(2)), time: Date.now(), tag: reason
+    });
+    trade.timestamps.updatedAt = Date.now();
+    this._log(reason, trade.tradeId, `Booked partial ${qty} qty of ${trade.instrument} @ ₹${exitPrice} (Realized ${pnl >= 0 ? '+' : ''}₹${pnl})`, { trade, qty, pnl });
+    return pnl;
+  }
+
+  updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp, opts = {}) {
     const trade = this.trades.find((t) => t.tradeId === tradeId);
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Trade not active' };
     if (!trade.spotTracking || !Number.isFinite(spotPrice)) {
@@ -345,49 +363,91 @@ export class CentralTradeManager {
     }
 
     const st = trade.spotTracking;
-    const isSpotLong = (trade.underlyingDirection || trade.direction) === 'LONG';
+    const inferredSpotDir = trade.underlyingDirection
+      || (Number.isFinite(st.spotTargets?.t1) && Number.isFinite(st.spotEntry)
+          ? (st.spotTargets.t1 >= st.spotEntry ? 'LONG' : 'SHORT')
+          : (trade.optionType === 'PE' ? 'SHORT' : trade.direction));
+    const isSpotLong = inferredSpotDir === 'LONG';
     const exitOptPx = Number.isFinite(optionLtp) && optionLtp > 0 ? optionLtp : (trade.lastMarkedPrice || trade.originalEntry);
     trade.lastMarkedPrice = exitOptPx;
     st.lastSpot = spotPrice;
     const actions = [];
 
-    // 1. Check Spot SL first (conservative protection)
-    const spotSlHit = isSpotLong ? spotPrice <= st.currentSpotSL : spotPrice >= st.currentSpotSL;
-    if (spotSlHit) {
-      const reason = trade.achievedMilestones.t1 ? 'SPOT_TRAILING_SL_HIT' : 'SPOT_SL_HIT';
-      return this._closeTrade(trade, exitOptPx, reason);
+    if (trade.isHeroZero) {
+      const entryOpt = Math.max(0.5, Number(trade.originalEntry) || 1);
+      const mult = exitOptPx / entryOpt;
+      trade.peakOptPrice = Math.max(Number(trade.peakOptPrice) || entryOpt, exitOptPx);
+      const lotStep = Math.max(1, Number(trade.lotSize) || Math.round((trade.executedQuantity || 1) / Math.max(1, trade.lots || 1)));
+
+      if (mult >= 2.0 && !trade.achievedMilestones.t1) {
+        trade.achievedMilestones.t1 = true;
+        const curLots = Math.round(trade.remainingQuantity / lotStep);
+        if (curLots >= 2) this._bookPartialTrade(trade, exitOptPx, Math.floor(curLots / 2) * lotStep, 'HZ_2X_FREE_ROLL');
+        trade.currentSL = Math.max(trade.currentSL, entryOpt);
+        st.currentSpotSL = isSpotLong ? Math.max(st.currentSpotSL, st.spotEntry) : Math.min(st.currentSpotSL, st.spotEntry);
+        actions.push('HZ_2X_FREE_ROLL');
+      }
+      if (mult >= 4.0 && !trade.achievedMilestones.t2) {
+        trade.achievedMilestones.t2 = true;
+        const curLots = Math.round(trade.remainingQuantity / lotStep);
+        if (curLots >= 2) this._bookPartialTrade(trade, exitOptPx, Math.floor(curLots / 2) * lotStep, 'HZ_4X_PARTIAL');
+        trade.currentSL = Math.max(trade.currentSL, Number((entryOpt * 2.5).toFixed(2)));
+        actions.push('HZ_4X_PARTIAL');
+      }
+      if (trade.peakOptPrice >= entryOpt * 2.5 && exitOptPx <= Number((trade.peakOptPrice * 0.72).toFixed(2))) {
+        trade.achievedMilestones.t3 = true;
+        return this._closeTrade(trade, exitOptPx, 'HZ_TRAIL_PROFIT_EXIT');
+      }
+      const spotSlHit = isSpotLong ? spotPrice <= st.currentSpotSL : spotPrice >= st.currentSpotSL;
+      if (spotSlHit || (trade.achievedMilestones.t1 && exitOptPx <= trade.currentSL)) {
+        return this._closeTrade(trade, exitOptPx, trade.achievedMilestones.t1 ? 'HZ_FREE_ROLL_EXIT' : 'HZ_SPOT_SL_HIT');
+      }
+      if (actions.length) this.persist();
+      return { ok: true, actions, trade };
     }
 
-    // 2. Check Spot T3 -> Full exit of Option Strike at live Option LTP
+    const exitRule = String(opts.exitRule || trade.exitRule || 'PARTIAL_T1_TRAIL').toUpperCase();
+    const lotStep = Math.max(1, Number(trade.lotSize) || Math.round((trade.executedQuantity || 1) / Math.max(1, trade.lots || 1)));
+
+    const spotSlHit = isSpotLong ? spotPrice <= st.currentSpotSL : spotPrice >= st.currentSpotSL;
+    if (spotSlHit) return this._closeTrade(trade, exitOptPx, trade.achievedMilestones.t1 ? 'SPOT_TRAILING_SL_HIT' : 'SPOT_SL_HIT');
+
+    const timeStopMin = Number(opts.expiryTimeStopMins || 0);
+    if (timeStopMin > 0 && trade.isExpiryTrade && !trade.achievedMilestones.t1 && trade.timestamps?.openedAt) {
+      const heldMin = (Date.now() - trade.timestamps.openedAt) / 60000;
+      const riskPts = Math.max(1, Math.abs((st.spotEntry || spotPrice) - (st.initialSpotSL || st.currentSpotSL)));
+      const favPts = isSpotLong ? (spotPrice - st.spotEntry) : (st.spotEntry - spotPrice);
+      if (heldMin >= timeStopMin && favPts < riskPts * 0.5) return this._closeTrade(trade, exitOptPx, 'EXPIRY_TIME_STOP_EXIT');
+    }
+
     const spotT3Hit = isSpotLong ? spotPrice >= st.spotTargets.t3 : spotPrice <= st.spotTargets.t3;
     if (spotT3Hit) {
-      trade.achievedMilestones.t1 = true;
-      trade.achievedMilestones.t2 = true;
-      trade.achievedMilestones.t3 = true;
+      trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true; trade.achievedMilestones.t3 = true;
       return this._closeTrade(trade, exitOptPx, 'SPOT_T3_TARGET');
     }
 
-    // 3. Check Spot T2 -> Trail Spot SL to Spot T1 & Option SL to Option T1
     const spotT2Hit = isSpotLong ? spotPrice >= st.spotTargets.t2 : spotPrice <= st.spotTargets.t2;
     if (spotT2Hit && !trade.achievedMilestones.t2) {
-      trade.achievedMilestones.t1 = true;
-      trade.achievedMilestones.t2 = true;
-      st.currentSpotSL = isSpotLong
-        ? Math.max(st.currentSpotSL, st.spotTargets.t1)
-        : Math.min(st.currentSpotSL, st.spotTargets.t1);
+      trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true;
+      st.currentSpotSL = isSpotLong ? Math.max(st.currentSpotSL, st.spotTargets.t1) : Math.min(st.currentSpotSL, st.spotTargets.t1);
       trade.currentSL = Math.max(trade.currentSL, trade.targets.t1);
       trade.timestamps.updatedAt = Date.now();
       actions.push('T2_REACHED_SL_TO_T1');
       this._log('T2_TRAIL', trade.tradeId, `Spot T2 (${st.spotTargets.t2}) hit on ${trade.underlying}. Spot SL trailed to T1 (${st.currentSpotSL}).`, { trade });
     }
 
-    // 4. Check Spot T1 -> Trail Spot SL to Spot Entry Cost & Option SL to Option Cost
     const spotT1Hit = isSpotLong ? spotPrice >= st.spotTargets.t1 : spotPrice <= st.spotTargets.t1;
     if (spotT1Hit && !trade.achievedMilestones.t1) {
       trade.achievedMilestones.t1 = true;
-      st.currentSpotSL = isSpotLong
-        ? Math.max(st.currentSpotSL, st.spotEntry)
-        : Math.min(st.currentSpotSL, st.spotEntry);
+      if (exitRule === 'BOOK_T1') return this._closeTrade(trade, exitOptPx, 'SPOT_T1_BOOKED');
+      if (exitRule === 'PARTIAL_T1_TRAIL') {
+        const curLots = Math.round(trade.remainingQuantity / lotStep);
+        if (curLots >= 2) {
+          this._bookPartialTrade(trade, exitOptPx, Math.floor(curLots / 2) * lotStep, 'T1_PARTIAL_BOOK_50');
+          actions.push('T1_PARTIAL_BOOK_50');
+        }
+      }
+      st.currentSpotSL = isSpotLong ? Math.max(st.currentSpotSL, st.spotEntry) : Math.min(st.currentSpotSL, st.spotEntry);
       trade.currentSL = Math.max(trade.currentSL, trade.originalEntry);
       trade.timestamps.updatedAt = Date.now();
       actions.push('T1_REACHED_SL_TO_COST');
@@ -520,7 +580,7 @@ export class CentralTradeManager {
       pnlPerUnit += leg.side === 'BUY' ? (exitPx - leg.entryPrice) : (leg.entryPrice - exitPx);
       exitNetCash += leg.side === 'SELL' ? exitPx : -exitPx;
     }
-    trade.realizedPnL = Number((pnlPerUnit * closedQty).toFixed(2));
+    trade.realizedPnL = Number(((trade.realizedPnL || 0) + (pnlPerUnit * closedQty)).toFixed(2));
     trade.remainingQuantity = 0; trade.exitPrice = Number(Math.abs(exitNetCash).toFixed(2));
     trade.exitReason = reason; trade.status = 'CLOSED';
     trade.timestamps.closedAt = now; trade.timestamps.updatedAt = now;

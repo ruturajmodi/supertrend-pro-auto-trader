@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.0.0):
+// Cloudflare Worker (Production v4.1.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -14,7 +14,7 @@ const INDEX_META = {
   NIFTY:      { yahoo: '^NSEI',                exchange: 'NSE', fnoExch: 'NFO', lotSize: 65,  strikeStep: 50 },
   BANKNIFTY:  { yahoo: '^NSEBANK',             exchange: 'NSE', fnoExch: 'NFO', lotSize: 30,  strikeStep: 100 },
   FINNIFTY:   { yahoo: 'NIFTY_FIN_SERVICE.NS', exchange: 'NSE', fnoExch: 'NFO', lotSize: 60,  strikeStep: 50 },
-  SENSEX:     { yahoo: '^BSESN',               exchange: 'BSE', fnoExch: 'BFO', lotSize: 20,  strikeStep: 100 },
+  SENSEX:     { yahoo: '^BSESN',               exchange: 'BSE', fnoExch: 'BFO', lotSize: 25,  strikeStep: 100 },
   MIDCPNIFTY: { yahoo: 'NIFTY_MID_SELECT.NS',  exchange: 'NSE', fnoExch: 'NFO', lotSize: 120, strikeStep: 25 }
 };
 
@@ -25,11 +25,12 @@ const INDIAN_MARKET_HOLIDAYS = {
   '2026-05-01': 'Maharashtra Day', '2026-05-28': 'Bakri Id', '2026-06-26': 'Muharram',
   '2026-09-14': 'Ganesh Chaturthi', '2026-10-02': 'Gandhi Jayanti', '2026-10-20': 'Dussehra',
   '2026-11-10': 'Diwali-Balipratipada', '2026-11-24': 'Guru Nanak Jayanti', '2026-12-25': 'Christmas',
-  '2027-01-26': 'Republic Day', '2027-03-06': 'Mahashivratri', '2027-03-22': 'Holi',
-  '2027-03-26': 'Good Friday', '2027-04-14': 'Ambedkar Jayanti', '2027-04-15': 'Shri Ram Navami',
-  '2027-04-19': 'Mahavir Jayanti', '2027-05-01': 'Maharashtra Day', '2027-05-18': 'Bakri Id',
-  '2027-06-16': 'Muharram', '2027-08-15': 'Independence Day', '2027-09-04': 'Ganesh Chaturthi',
-  '2027-10-02': 'Gandhi Jayanti', '2027-10-10': 'Dussehra', '2027-10-29': 'Diwali-Balipratipada',
+  '2027-01-26': 'Republic Day', '2027-03-06': 'Mahashivratri', '2027-03-10': 'Eid-Ul-Fitr (Ramzan Eid)',
+  '2027-03-22': 'Holi', '2027-03-26': 'Good Friday', '2027-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+  '2027-04-15': 'Shri Ram Navami', '2027-04-19': 'Shri Mahavir Jayanti', '2027-05-01': 'Maharashtra Day',
+  '2027-05-17': 'Bakri Eid (Eid-ul-Zuha)', '2027-06-16': 'Muharram', '2027-08-15': 'Independence Day',
+  '2027-09-04': 'Ganesh Chaturthi', '2027-10-02': 'Gandhi Jayanti', '2027-10-09': 'Dussehra',
+  '2027-10-29': 'Diwali-Laxmi Pujan (Muhurat Trading)', '2027-10-30': 'Diwali-Balipratipada',
   '2027-11-14': 'Guru Nanak Jayanti', '2027-12-25': 'Christmas'
 };
 const SYMBOL_QUOTE_CACHE = new Map(); // yahooSym -> { ts, data }
@@ -1604,6 +1605,81 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return fallbackMins;
     return hh * 60 + mm;
   };
+
+  // 08:50–08:59 IST Automated Pre-Market Health Check Digest (Once Daily, ON/OFF)
+  const healthCheckOn = cloudCfg?.notif?.healthCheckEnabled !== false && cloudCfg?.notif?.telegramEnabled !== false;
+  const isHealthCheckWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 530 && mins <= 539;
+  if (healthCheckOn && isHealthCheckWindow) {
+    try {
+      const upTok = await getUpstoxToken(env);
+      const futMap = upTok ? await resolveUpstoxNearFuturesMap(env, false).catch(() => null) : null;
+      const futKeys = futMap?.contracts ? Object.values(futMap.contracts).map((c) => c.tradingSymbol).slice(0, 4).join(', ') : 'Not cached';
+      const symsTxt = (cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']).join(', ');
+      const hcHtml = [
+        `🩺 <b>PRE-MARKET SYSTEM HEALTH CHECK</b>`,
+        `Date: <code>${dateKey}</code>`,
+        `Time: <code>08:50 IST</code>`,
+        `Worker: <code>v4.1.0 ONLINE (D1 OK)</code>`,
+        `Upstox V3: <code>${upTok ? 'CONNECTED' : 'NOT CONFIGURED'}</code>`,
+        `Futures Vol: <code>${futKeys}</code>`,
+        `Trade List: <code>${symsTxt}</code>`,
+        `Mode: <code>${cloudCfg.executionMode || 'PAPER'}</code>`,
+        `Exit Rule: <code>${cloudCfg.exitRule || 'PARTIAL_T1_TRAIL'}</code>`
+      ].join('\n');
+      const hcOut = await dispatchNotifications(env, {
+        eventId: `PRE_HEALTH_${dateKey}`,
+        type: 'HEALTH_CHECK',
+        title: `Pre-Market Health Check (${dateKey})`,
+        body: `Worker v4.1.0 OK | Upstox: ${upTok ? 'OK' : 'OFF'} | TradeList: ${symsTxt}`,
+        telegramHtml: hcHtml,
+        telegram: { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID || '' }
+      });
+      if (!hcOut?.duplicate) report.actions.push('PRE_HEALTH_SENT');
+    } catch (_) {}
+  }
+
+  // 15:40–15:52 IST Automated Daily P&L & Performance Summary Digest (Once Daily, ON/OFF)
+  const digestOn = cloudCfg?.notif?.dailyDigestEnabled !== false && cloudCfg?.notif?.telegramEnabled !== false;
+  const isDigestWindow = !holidayName && dow >= 1 && dow <= 5 && mins >= 940 && mins <= 952;
+  if (digestOn && isDigestWindow) {
+    try {
+      const allRows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 200').all();
+      const allTrds = (allRows.results || []).map((r) => JSON.parse(r.payload_json));
+      const todayTrds = allTrds.filter((t) => {
+        const ts = t.timestamps?.closedAt || t.timestamps?.openedAt || 0;
+        return ts > 0 && new Date(ts + 19800000).toISOString().slice(0, 10) === dateKey;
+      });
+      const closedToday = todayTrds.filter((t) => t.status === 'CLOSED');
+      const wins = closedToday.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) > 0).length;
+      const losses = closedToday.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) < 0).length;
+      const gross = closedToday.reduce((s, t) => s + (Number(t.realizedPnL) || 0), 0);
+      const charges = closedToday.reduce((s, t) => s + (Number(t.charges) || 0), 0);
+      const net = closedToday.reduce((s, t) => s + (Number(t.netPnL ?? t.realizedPnL) || 0), 0);
+      const winPct = closedToday.length ? ((wins / closedToday.length) * 100).toFixed(0) : '0';
+      const dgIcon = net > 0 ? '🟢' : net < 0 ? '🔴' : '⚪';
+      const dgHtml = [
+        `${dgIcon} <b>DAILY TRADING SUMMARY · ${dateKey}</b>`,
+        `Mode: <code>${cloudCfg.executionMode || 'PAPER'}</code>`,
+        `Total Trades: <code>${todayTrds.length}</code> (Closed: <code>${closedToday.length}</code>)`,
+        `Win / Loss: <code>${wins}W / ${losses}L (${winPct}%)</code>`,
+        '',
+        `<b>💰 P&amp;L BREAKDOWN</b>`,
+        `Gross P&amp;L: <code>${gross >= 0 ? '+' : ''}₹${gross.toFixed(0)}</code>`,
+        `Est. Charges: <code>-₹${charges.toFixed(0)}</code>`,
+        `<b>Net P&amp;L:</b> <code>${net >= 0 ? '+' : ''}₹${net.toFixed(0)}</code>`
+      ].join('\n');
+      const dgOut = await dispatchNotifications(env, {
+        eventId: `DAILY_PNL_${dateKey}`,
+        type: 'DAILY_DIGEST',
+        title: `Daily P&L Summary (${dateKey})`,
+        body: `Trades: ${closedToday.length} (${wins}W/${losses}L) | Net: ${net >= 0 ? '+' : ''}₹${net.toFixed(0)}`,
+        telegramHtml: dgHtml,
+        telegram: { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID || '' }
+      });
+      if (!dgOut?.duplicate) report.actions.push('DAILY_PNL_DIGEST_SENT');
+    } catch (_) {}
+  }
+
   const preStartMins = parseHHMM(cloudCfg?.notif?.preMarketChartTime, 545);   // Default 09:05 IST
   const postStartMins = parseHHMM(cloudCfg?.notif?.postMarketChartTime, 935); // Default 15:35 IST
   const masterChartsOn = cloudCfg?.notif?.autoChartBriefings !== false && cloudCfg?.notif?.telegramEnabled !== false;
@@ -2303,7 +2379,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.0.0',
+        version: '4.1.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -2497,6 +2573,22 @@ export default {
     }
 
 
+
+    if (u.pathname === '/api/upstox/ws-authorize' && request.method === 'GET') {
+      const tok = await getUpstoxToken(env);
+      if (!tok) return new Response(JSON.stringify({ ok: false, error: 'Upstox token not configured in Worker.' }), { status: 503, headers: cors });
+      try {
+        const r = await fetch(`${UPSTOX_BASE}/v3/feed/market-data-feed/authorize`, { method: 'GET', headers: upstoxHeaders(tok) });
+        const d = await r.json().catch(() => ({}));
+        const uri = d?.data?.authorized_redirect_uri || d?.data?.authorizedRedirectUri || '';
+        if (!r.ok || d?.status !== 'success' || !uri) {
+          return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || d?.message || `Upstox WS Authorize HTTP ${r.status}` }), { status: r.status || 502, headers: cors });
+        }
+        return new Response(JSON.stringify({ ok: true, authorizedRedirectUri: uri, timestamp: Date.now() }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
 
     if (u.pathname === '/api/upstox/candles' && request.method === 'GET') {
       const out = await fetchUpstoxCandlesV3(env, {

@@ -439,4 +439,13 @@ assert.ok(atrSig && atrSig.riskReward.startsWith('1:2'), 'ORB ATR SL mode must a
 const nlMsg = buildSignalNotificationMessages({ signal: wickSig, mode: 'PAPER' });
 assert.ok(nlMsg.telegramHtml.includes('Strategy:') && nlMsg.telegramHtml.includes('📍 SPOT LEVELS') && nlMsg.telegramHtml.includes('\nEntry:'), 'Telegram signal must use clean new-line format');
 
-console.log('ALL v4.0.0 REDESIGN TESTS PASSED');
+// 30. Verify v4.1.0 2027 SENSEX Lot Size (25), Hero-Zero Strike Selector & Upstox V3 Protobuf Frame Decoder
+const sensexInstV41 = getInstrumentBySymbol('SENSEX');
+assert.equal(sensexInstV41.lotSize, 25, 'BSE SENSEX lot size must be 25 for Jan 2027+ contracts (BSE Notice 20260930-58)');
+const hzPick = selectHeroZeroOptionLeg(estChain, 'LONG', 'NIFTY');
+assert.ok(hzPick && (hzPick.ok || hzPick.reason), 'Hero-Zero strike selector must evaluate cleanly');
+const decodedEmpty = decodeUpstoxV3FeedFrame(new Uint8Array(0));
+assert.ok(decodedEmpty && typeof decodedEmpty.feeds === 'object', 'Upstox V3 Protobuf decoder must handle empty/binary frames safely');
+
+console.log('ALL v4.1.0 REDESIGN TESTS PASSED');
+

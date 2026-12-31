@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.0.0)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.1.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -419,7 +419,9 @@ export function buildLevelsTelegramCaption({ symbol, name, spot, dailyATR, playb
 export function buildSignalNotificationMessages({ signal, gk = null, scenario = null, mode = 'PAPER' }) {
   const isLong = signal.direction === 'LONG';
   const dirIcon = isLong ? '🟢' : '🔴';
-  const stratLabel = signal.strategyId === 'ORB_930_935'
+  const stratLabel = signal.strategyId === 'HERO_ZERO_EXPIRY'
+    ? '⚡ HERO-ZERO (0-DTE Gamma)'
+    : signal.strategyId === 'ORB_930_935'
     ? (signal.entryTimeframe === '1m' ? 'ORB 1m (Wick Retest)' : 'ORB 9:30')
     : signal.strategyId === 'VWAP_PRICE_ACTION'
       ? 'VWAP Price Action'
@@ -475,6 +477,7 @@ export function buildSignalNotificationMessages({ signal, gk = null, scenario = 
     confLines.push(`Volume: <code>${signal.quality.volRatio.toFixed(1)}× (${srcTag})</code>`);
   }
   if (gk?.oiConfirm?.label) confLines.push(`Chain: <code>${escHtml(gk.oiConfirm.label)}</code>`);
+  if (signal.gammaBlast?.active) confLines.push(`Expiry: <b><code>${escHtml(signal.gammaBlast.label)}</code></b>`);
   if (signal.levelConfluence?.alignment) confLines.push(`Levels: <code>${escHtml(signal.levelConfluence.alignment)}</code>`);
 
   if (confLines.length) {
