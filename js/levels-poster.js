@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.2.2)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.3.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -416,72 +416,93 @@ export function buildLevelsTelegramCaption({ symbol, name, spot, dailyATR, playb
 /**
  * Redesigned Institutional Signal Notification Formatter (Telegram HTML + Compact Lock-Screen Push)
  */
+export function formatStrategyShortName(strategyId = '', entryTimeframe = '') {
+  const id = String(strategyId || '').toUpperCase();
+  if (id === 'HERO_ZERO_EXPIRY') return '⚡ Hero-Zero';
+  if (id === 'ORB_930_935') return entryTimeframe === '1m' ? 'ORB 1m' : 'ORB 1m';
+  if (id === 'VWAP_PRICE_ACTION') return 'VWAP PA';
+  if (id.startsWith('SPREAD_')) return id.replace('SPREAD_', '').replace(/_/g, ' ');
+  return 'Supertrend V2';
+}
+
+export function formatTradeStrengthBadge(tier = 'NORMAL', qualityLabel = '') {
+  const t = String(tier || 'NORMAL').toUpperCase();
+  const q = qualityLabel && qualityLabel !== '--' && !String(qualityLabel).toLowerCase().includes('not scored')
+    ? ` (${qualityLabel})`
+    : '';
+  if (t === 'STRONG') return `🔥 STRONG${q}`;
+  if (t === 'REVERSAL') return `🔄 REVERSAL${q}`;
+  return `✅ NORMAL${q}`;
+}
+
 export function buildSignalNotificationMessages({ signal, gk = null, scenario = null, mode = 'PAPER' }) {
   const isLong = signal.direction === 'LONG';
-  const dirIcon = isLong ? '🟢' : '🔴';
-  const stratLabel = signal.strategyId === 'HERO_ZERO_EXPIRY'
-    ? '⚡ HERO-ZERO (0-DTE Gamma)'
-    : signal.strategyId === 'ORB_930_935'
-    ? (signal.entryTimeframe === '1m' ? 'ORB 1m (Wick Retest)' : 'ORB 9:30')
-    : signal.strategyId === 'VWAP_PRICE_ACTION'
-      ? 'VWAP Price Action'
-      : 'Supertrend Pro V2';
+  const isHZ = Boolean(signal.isHeroZero || signal.strategyId === 'HERO_ZERO_EXPIRY');
+  const dirIcon = isHZ ? '⚡' : (isLong ? '🟢' : '🔴');
+  const stratShort = formatStrategyShortName(signal.strategyId, signal.entryTimeframe);
+  const strengthTxt = formatTradeStrengthBadge(signal.tier, signal.quality?.label || '');
+  const setupShort = String(signal.setup || '').replace(/_/g, ' ');
 
   const closeMs = signal.signalCloseTime || (signal.timestamp + (signal.entryTimeframe === '1m' ? 60000 : 300000));
   const entryMs = signal.entryTime || (closeMs + 1000);
   const dateStr = fmtISTDateShort(entryMs);
   const entryStr = fmtISTTimeShort(entryMs, true);
-  const riskPts = Math.abs(Number(signal.entry) - Number(signal.sl)).toFixed(1);
   const rrParts = String(signal.riskReward || '1:1 / 1:2 / 1:3').split('/').map((s) => s.trim());
 
-  const shortTitle = `${dirIcon} ${signal.tier} ${signal.direction} · ${signal.instrument} [${stratLabel}]`;
-  const shortBody = gk
-    ? `${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.optEntry.toFixed(1)} | SL ₹${gk.optSL.toFixed(1)} | T1 ₹${gk.optT1.toFixed(1)} | Spot ${signal.entry}`
-    : `Spot ${signal.entry} | SL ${signal.sl} | T1 ${signal.t1} (${entryStr} IST)`;
+  const optStr = gk ? `${gk.leg.strike} ${gk.leg.optionType}` : `${signal.refStrike} ${signal.optionBias}`;
+  const optPx = gk ? `₹${gk.optEntry.toFixed(1)}` : `Spot ${fmtPx(signal.entry, 1)}`;
 
-  // Clean New-Line Telegram HTML Format (1 field per line for instant mobile scanning)
-  const htmlLines = [
-    `${dirIcon} <b>${escHtml(signal.tier)} ${escHtml(signal.direction)} · ${escHtml(signal.instrument)}</b>`,
-    `Strategy: <code>${escHtml(stratLabel)}</code>`,
-    `Setup: <code>${escHtml(signal.setup)}</code>`,
-    `Date: <code>${dateStr}</code>`,
-    `Time: <code>${entryStr} IST</code>`,
-    `Mode: <code>${escHtml(mode)}</code>`,
-    '',
-    `<b>📍 SPOT LEVELS</b>`,
-    `Entry: <code>${fmtPx(signal.entry, 2)}</code>`,
-    `SL: <code>${fmtPx(signal.sl, 2)}</code> <i>(-${riskPts} pts)</i>`,
-    `T1: <code>${fmtPx(signal.t1, 2)}</code> <i>(${escHtml(rrParts[0] || '1:2')})</i>`,
-    `T2: <code>${fmtPx(signal.t2, 2)}</code> <i>(${escHtml(rrParts[1] || '1:3')})</i>`,
-    `T3: <code>${fmtPx(signal.t3, 2)}</code> <i>(${escHtml(rrParts[2] || '1:4')})</i>`
-  ];
+  const shortTitle = isHZ
+    ? `⚡ HERO-ZERO · ${signal.instrument} ${signal.direction} · ${optStr} @ ${optPx}`
+    : `${dirIcon} ${signal.instrument} ${signal.direction} · ${optStr} @ ${optPx}`;
 
-  if (gk) {
+  const shortBody = isHZ
+    ? `${strengthTxt} · 2× ₹${gk ? gk.optT1.toFixed(1) : '--'} | 4× ₹${gk ? gk.optT2.toFixed(1) : '--'} | Spot SL ${fmtPx(signal.sl, 1)}`
+    : gk
+      ? `${strengthTxt} · ${stratShort} | T1 ₹${gk.optT1.toFixed(1)} | T2 ₹${gk.optT2.toFixed(1)} | SL ₹${gk.optSL.toFixed(1)}`
+      : `${strengthTxt} · ${stratShort} | Spot ${fmtPx(signal.entry, 1)} → T1 ${fmtPx(signal.t1, 1)} | SL ${fmtPx(signal.sl, 1)}`;
+
+  const htmlLines = [];
+  if (isHZ) {
     htmlLines.push(
-      '',
-      `<b>🎯 OPTION (${escHtml(gk.sourceTag)})</b>`,
-      `Contract: <b><code>${gk.leg.strike} ${gk.leg.optionType}</code></b>`,
-      `Opt Entry: <code>₹${gk.optEntry.toFixed(2)}</code>`,
-      `Opt SL: <code>₹${gk.optSL.toFixed(2)}</code>`,
-      `Opt T1: <code>₹${gk.optT1.toFixed(2)}</code>`,
-      `Opt T2: <code>₹${gk.optT2.toFixed(2)}</code>`,
-      `Opt T3: <code>₹${gk.optT3.toFixed(2)}</code>`,
-      `Risk / Lot: <code>₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')}</code>`
+      `⚡ <b>HERO-ZERO · ${escHtml(signal.instrument)} ${escHtml(signal.direction)} · ${escHtml(optStr)} @ ${escHtml(optPx)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>0-DTE Gamma Breakout</code>`,
+      gk
+        ? `🎯 <b>2× ₹${gk.optT1.toFixed(1)} (Free-Roll) | 4× ₹${gk.optT2.toFixed(1)} | 🛑 Spot SL ${fmtPx(signal.sl, 1)}</b>`
+        : `🎯 <b>Spot T1 ${fmtPx(signal.t1, 1)} | T2 ${fmtPx(signal.t2, 1)} | 🛑 SL ${fmtPx(signal.sl, 1)}</b>`,
+      `📍 <b>Spot ${fmtPx(signal.entry, 1)}${gk ? ` · Risk/Lot ₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')}` : ''}</b>`,
+      `────────────────────`,
+      `Time: <code>${entryStr} IST</code> (<code>${dateStr}</code>) · Mode: <code>${escHtml(mode)}</code>`,
+      `Fuel: <code>${escHtml(signal.quality?.note || setupShort)}</code>`,
+      `Exit Plan: <code>50% @ 2× → SL Cost → Trail Runner</code>`
     );
-  }
-
-  const confLines = [];
-  if (gk) confLines.push(`Greeks: <code>Δ ${gk.delta.toFixed(2)} | Θ ${gk.theta.toFixed(1)} | IV ${gk.iv.toFixed(1)}%</code>`);
-  if (Number.isFinite(signal.quality?.volRatio)) {
-    const srcTag = signal.quality.volSource === 'FUTURES' ? 'Futures' : (signal.quality.volSource === 'ETF_PROXY' ? 'ETF' : 'Exch');
-    confLines.push(`Volume: <code>${signal.quality.volRatio.toFixed(1)}× (${srcTag})</code>`);
-  }
-  if (gk?.oiConfirm?.label) confLines.push(`Chain: <code>${escHtml(gk.oiConfirm.label)}</code>`);
-  if (signal.gammaBlast?.active) confLines.push(`Expiry: <b><code>${escHtml(signal.gammaBlast.label)}</code></b>`);
-  if (signal.levelConfluence?.alignment) confLines.push(`Levels: <code>${escHtml(signal.levelConfluence.alignment)}</code>`);
-
-  if (confLines.length) {
-    htmlLines.push('', `<b>📊 CONFLUENCE</b>`, ...confLines);
+  } else {
+    htmlLines.push(
+      `${dirIcon} <b>${escHtml(signal.instrument)} ${escHtml(signal.direction)} · ${escHtml(optStr)} @ ${escHtml(optPx)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> (${escHtml(setupShort)})`,
+      gk
+        ? `🎯 <b>T1 ₹${gk.optT1.toFixed(1)} | T2 ₹${gk.optT2.toFixed(1)} | 🛑 SL ₹${gk.optSL.toFixed(1)}</b>`
+        : `🎯 <b>Spot T1 ${fmtPx(signal.t1, 1)} | T2 ${fmtPx(signal.t2, 1)} | 🛑 SL ${fmtPx(signal.sl, 1)}</b>`,
+      `📍 <b>Spot ${fmtPx(signal.entry, 1)} → T1 ${fmtPx(signal.t1, 1)} | SL ${fmtPx(signal.sl, 1)}</b>`,
+      `────────────────────`,
+      `Mode: <code>${escHtml(mode)}</code> · Time: <code>${entryStr} IST</code> (<code>${dateStr}</code>)`,
+      `Spot T2: <code>${fmtPx(signal.t2, 1)}</code> · T3: <code>${fmtPx(signal.t3, 1)}</code> (${escHtml(rrParts.join(' / '))})`
+    );
+    if (gk) {
+      htmlLines.push(
+        `Opt T3: <code>₹${gk.optT3.toFixed(1)}</code> · Risk/Lot: <code>₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')}</code>`,
+        `Greeks: <code>Δ ${gk.delta.toFixed(2)} | Θ ${gk.theta.toFixed(1)} | IV ${gk.iv.toFixed(1)}%</code>`
+      );
+    }
+    const checks = [];
+    if (Number.isFinite(signal.quality?.volRatio)) {
+      const srcTag = signal.quality.volSource === 'FUTURES' ? 'Fut' : (signal.quality.volSource === 'ETF_PROXY' ? 'ETF' : 'Exch');
+      checks.push(`Vol ${signal.quality.volRatio.toFixed(1)}× (${srcTag})`);
+    }
+    if (gk?.oiConfirm?.label) checks.push(gk.oiConfirm.label);
+    if (signal.levelConfluence?.alignment) checks.push(signal.levelConfluence.alignment);
+    if (checks.length) htmlLines.push(`Check: <code>${escHtml(checks.join(' | '))}</code>`);
+    if (signal.gammaBlast?.active) htmlLines.push(`⚡ <b>Expiry: <code>${escHtml(signal.gammaBlast.label)}</code></b>`);
   }
 
   return {
@@ -489,6 +510,157 @@ export function buildSignalNotificationMessages({ signal, gk = null, scenario = 
     body: shortBody,
     telegramHtml: htmlLines.join('\n')
   };
+}
+
+/**
+ * Notification-First Telegram Formatter for ALL Trade Lifecycle Events (Entry, T1, T2, T3, SL, Trail SL, Exits, Hero-Zero 2x/4x)
+ * Shows Instrument + Price in Line 1, Trade Strength + Strategy in Line 2, and Actionable Levels / Net P&L in Line 3!
+ */
+export function buildTradeEventNotificationMessages({
+  eventKind = 'ENTRY',
+  trade = {},
+  price = null,
+  spotPrice = null,
+  reason = '',
+  bookedQty = 0,
+  bookedPnl = 0,
+  todayNet = null,
+  overallEquity = null,
+  activeCount = null,
+  maxOpen = 3,
+  tradesToday = null,
+  maxDailyTrades = 15,
+  mode = 'PAPER'
+}) {
+  const inst = escHtml(trade.instrument || 'INSTRUMENT');
+  const stratShort = formatStrategyShortName(trade.strategyId, trade.entryTimeframe || '');
+  const strengthTxt = formatTradeStrengthBadge(trade.signalTier || (trade.isHeroZero ? 'STRONG' : 'NORMAL'), trade.signalStrength || '');
+  const tmStr = fmtISTTimeShort(Date.now(), true);
+  const pxVal = Number.isFinite(Number(price)) ? Number(price) : Number(trade.exitPrice ?? trade.lastMarkedPrice ?? trade.originalEntry ?? 0);
+  const entryVal = Number(trade.originalEntry || 0);
+  const netVal = Number(trade.netPnL ?? trade.realizedPnL ?? 0);
+  const chgVal = Number(trade.charges || 0);
+  const fmtSignedRs = (v) => `${Number(v) >= 0 ? '+' : '-'}₹${Math.abs(Math.round(Number(v) || 0)).toLocaleString('en-IN')}`;
+  const pctMove = (entryVal > 0 && Number.isFinite(pxVal)) ? `${pxVal >= entryVal ? '+' : ''}${(((pxVal - entryVal) / entryVal) * 100).toFixed(1)}%` : '';
+  const st = trade.spotTracking;
+  const spotSL = st?.currentSpotSL ?? trade.currentSL;
+  const spotT1 = st?.spotTargets?.t1 ?? trade.targets?.t1;
+  const spotT2 = st?.spotTargets?.t2 ?? trade.targets?.t2;
+  const spotT3 = st?.spotTargets?.t3 ?? trade.targets?.t3;
+  const equityFooter = (Number.isFinite(todayNet) && Number.isFinite(overallEquity))
+    ? `Today Net: <code>${fmtSignedRs(todayNet)}</code> · Equity: <code>₹${Math.round(overallEquity).toLocaleString('en-IN')}</code>`
+    : (Number.isFinite(todayNet) ? `Today Net: <code>${fmtSignedRs(todayNet)}</code>` : '');
+
+  let title = '', body = '', lines = [];
+
+  if (eventKind === 'ENTRY_SPREAD') {
+    const isCr = Boolean(trade.spreadMeta?.isCredit);
+    const maxP = Math.round(trade.spreadMeta?.maxProfitTotal || 0);
+    const legsTxt = (trade.legs || []).map((l) => `${l.side} ${l.strike}${l.optionType} @ ₹${Number(l.entryPrice).toFixed(1)}`).join(' + ');
+    title = `✅ ENTERED SPREAD · ${trade.instrument}`;
+    body = `${strengthTxt} · ${stratShort} · Net ${isCr ? 'Cr' : 'Dr'} ₹${entryVal.toFixed(2)} | Spot SL ${spotSL}`;
+    lines = [
+      `✅ <b>ENTERED SPREAD · ${inst}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · Net ${isCr ? 'Cr' : 'Dr'} ₹${entryVal.toFixed(2)}`,
+      `📦 <b>Qty ${trade.executedQuantity} (${trade.lots || 1}L) · 🛑 Spot SL ${spotSL} · MaxP ₹${maxP.toLocaleString('en-IN')}</b>`,
+      `────────────────────`,
+      `Legs: <code>${escHtml(legsTxt)}</code>`,
+      `Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>${activeCount != null ? ` · Active: <code>${activeCount}/${maxOpen}</code>` : ''}${tradesToday != null ? ` · Today: <code>${tradesToday}/${maxDailyTrades}</code>` : ''}`
+    ];
+  } else if (eventKind === 'ENTRY') {
+    const sideLbl = trade.direction === 'SHORT' ? 'SELL' : 'BUY';
+    title = `✅ ENTERED ${sideLbl} · ${trade.instrument} @ ₹${entryVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · Qty ${trade.executedQuantity} (${trade.lots || 1}L) | Spot SL ${spotSL} | T1 ${spotT1}`;
+    lines = [
+      `✅ <b>ENTERED ${sideLbl} · ${inst} @ ₹${entryVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · Qty ${trade.executedQuantity} (${trade.lots || 1}L)`,
+      `🛑 <b>${st ? 'Spot SL' : 'SL'} ${spotSL} | 🎯 T1 ${spotT1} / T2 ${spotT2}</b>`,
+      `────────────────────`,
+      `Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code> · Exit: <code>${escHtml(trade.exitRule || 'PARTIAL_T1_TRAIL')}</code>`,
+      `T3: <code>${spotT3}</code>${activeCount != null ? ` · Active: <code>${activeCount}/${maxOpen}</code>` : ''}${tradesToday != null ? ` · Today: <code>${tradesToday}/${maxDailyTrades}</code>` : ''}`
+    ];
+  } else if (eventKind === 'HZ_2X') {
+    title = `⚡ HERO-ZERO 2× FREE-ROLL · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ⚡ Hero-Zero · Booked 50% · Runner 100% Risk-Free`;
+    lines = [
+      `⚡ <b>HERO-ZERO 2× FREE-ROLL · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>⚡ Hero-Zero</code> · Booked 50% (${fmtSignedRs(bookedPnl)})`,
+      `🛡️ <b>SL → Cost (₹${entryVal.toFixed(2)}) · Next 4× (₹${(entryVal * 4).toFixed(1)}) · Risk-Free</b>`,
+      `────────────────────`,
+      `Peak: <code>₹${Number(trade.peakOptPrice || pxVal).toFixed(2)}</code> · Running: <code>${trade.remainingQuantity} Qty</code> · <code>${tmStr} IST</code>`
+    ];
+  } else if (eventKind === 'HZ_4X') {
+    title = `🚀 HERO-ZERO 4× HIT · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ⚡ Hero-Zero · Partial booked · Trailing runner`;
+    lines = [
+      `🚀 <b>HERO-ZERO 4× HIT · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>⚡ Hero-Zero</code> · Partial Booked (${fmtSignedRs(bookedPnl)})`,
+      `🛡️ <b>SL Locked @ 2.5× (₹${(entryVal * 2.5).toFixed(1)}) · Trailing Runner</b>`,
+      `────────────────────`,
+      `Running: <code>${trade.remainingQuantity} Qty</code> · <code>${tmStr} IST</code>`
+    ];
+  } else if (eventKind === 'T1_PARTIAL') {
+    title = `🎯 T1 HIT (50% BOOKED) · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · Booked ${fmtSignedRs(bookedPnl)} (${bookedQty} Qty) · SL → Cost (${spotSL})`;
+    lines = [
+      `🎯 <b>T1 HIT (50% BOOKED) · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · Booked ${fmtSignedRs(bookedPnl)} (${bookedQty} Qty)`,
+      `🛡️ <b>SL → Cost (${spotSL}) · Next T2 ${spotT2}</b>`,
+      `────────────────────`,
+      `Running: <code>${trade.remainingQuantity} Qty</code>${Number.isFinite(spotPrice) ? ` · Spot: <code>${Number(spotPrice).toFixed(1)}</code>` : ''} · <code>${tmStr} IST</code>`
+    ];
+  } else if (eventKind === 'T1_TRAIL') {
+    title = `🎯 T1 HIT · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · SL Trailed → Cost (${spotSL}) · Next T2 ${spotT2}`;
+    lines = [
+      `🎯 <b>T1 HIT · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · 🛡️ SL → Cost (${spotSL})`,
+      `📈 <b>Running ${trade.remainingQuantity} Qty → Next T2 ${spotT2}</b>`,
+      `────────────────────`,
+      `${Number.isFinite(spotPrice) ? `Spot: <code>${Number(spotPrice).toFixed(1)}</code> · ` : ''}Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>`
+    ];
+  } else if (eventKind === 'T2') {
+    title = `🚀 T2 HIT · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · SL Trailed → T1 (${spotSL}) · Final T3 ${spotT3}`;
+    lines = [
+      `🚀 <b>T2 HIT · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · 🛡️ SL → T1 (${spotSL})`,
+      `📈 <b>Running ${trade.remainingQuantity} Qty → Final T3 ${spotT3}</b>`,
+      `────────────────────`,
+      `${Number.isFinite(spotPrice) ? `Spot: <code>${Number(spotPrice).toFixed(1)}</code> · ` : ''}Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>`
+    ];
+  } else {
+    // CLOSED / EXIT events: T1_BOOKED, T3, SL_HIT, TRAIL_SL, OPPOSITE, EOD, TIME_STOP, MANUAL, SPREAD_EXIT
+    const rUp = String(reason || eventKind || 'EXIT').toUpperCase();
+    let hdrIcon = '✋', hdrLbl = 'MANUAL EXIT';
+    if (rUp.includes('T3')) { hdrIcon = '🏆'; hdrLbl = 'T3 TARGET HIT'; }
+    else if (rUp.includes('T1_BOOKED')) { hdrIcon = '🎯'; hdrLbl = 'T1 FULL BOOKED'; }
+    else if (rUp.includes('HZ_TRAIL') || rUp.includes('FREE_ROLL')) { hdrIcon = '⚡'; hdrLbl = 'HERO-ZERO PROFIT EXIT'; }
+    else if (rUp.includes('TRAILING_SL')) { hdrIcon = '🛡️'; hdrLbl = 'TRAIL SL EXIT'; }
+    else if (rUp.includes('SL')) { hdrIcon = '🛑'; hdrLbl = 'SL HIT'; }
+    else if (rUp.includes('OPPOSITE') || rUp.includes('REVERSAL')) { hdrIcon = '🔄'; hdrLbl = 'OPPOSITE SIGNAL EXIT'; }
+    else if (rUp.includes('EOD') || rUp.includes('1515')) { hdrIcon = '🕒'; hdrLbl = 'EOD 15:15 EXIT'; }
+    else if (rUp.includes('TIME_STOP')) { hdrIcon = '⏱️'; hdrLbl = '0-DTE TIME-STOP EXIT'; }
+    else if (rUp.includes('SPREAD')) { hdrIcon = netVal >= 0 ? '🏆' : '🛑'; hdrLbl = 'SPREAD CLOSED'; }
+
+    const pnlBadge = `${fmtSignedRs(netVal)}${pctMove ? ` (${pctMove})` : ''}`;
+    title = `${hdrIcon} ${hdrLbl} · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · Net ${pnlBadge} (Qty ${trade.executedQuantity})`;
+    lines = [
+      `${hdrIcon} <b>${hdrLbl} · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · Net <b>${pnlBadge}</b>`,
+      `────────────────────`,
+      `Entry: <code>₹${entryVal.toFixed(2)}</code> → Exit: <code>₹${pxVal.toFixed(2)}</code> · Qty: <code>${trade.executedQuantity}</code>${chgVal > 0 ? ` · Chg: <code>-₹${Math.round(chgVal)}</code>` : ''}`
+    ];
+    if (Number.isFinite(spotPrice) && st) {
+      lines.push(`Spot: <code>${Number(spotPrice).toFixed(1)}</code> (SL <code>${spotSL}</code>) · <code>${tmStr} IST</code>`);
+    } else {
+      lines.push(`Reason: <code>${escHtml(rUp)}</code> · Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>`);
+    }
+    if (equityFooter) lines.push(equityFooter);
+  }
+
+  return { title, body, telegramHtml: lines.join('\n') };
 }
 
 /**

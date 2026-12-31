@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.2.2)
+// js/app.js — Institutional Workstation Controller (v4.3.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -8,7 +8,7 @@ import { SoundEngine } from './sound-engine.js';
 import { AppSecurityLock } from './security-lock.js';
 import { DEFAULT_STRATEGY_CONFIG, SL_MODELS, evaluateSupertrendStrategy, evaluateORB930Strategy, evaluateVwapPriceActionStrategy, evaluateHeroZeroExpirySignal, evaluateSignalsPredictionVsActual, evaluateWhatIfExitComparison, estimateHistoricalOptionSetupForSignal, computeChartIndicators } from './strategy-supertrend.js';
 import { UpstoxV3WebSocketClient } from './upstox-ws.js';
-import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, renderChartWithLevelsPNGBlob, buildChartTelegramCaption, buildSignalNotificationMessages } from './levels-poster.js';
+import { renderLevelsPosterPNGBlob, buildLevelsTelegramCaption, renderChartWithLevelsPNGBlob, buildChartTelegramCaption, buildSignalNotificationMessages, formatStrategyShortName, formatTradeStrengthBadge } from './levels-poster.js';
 import { runMultiModelBacktest, runStructureComparisonBacktest, renderBacktestCurvesCanvas, buildBacktestCSV } from './backtest-engine.js';
 import {
   DEFAULT_SPREAD_CONFIG,
@@ -347,7 +347,8 @@ const _wsPendingSpotSyms = new Set();
 
 function collectDesiredWsInstrumentKeys() {
   const keys = [];
-  const syms = Array.from(new Set([...getScopedFastFetchSymbols(), ...MARKET_OVERVIEW_SYMBOLS]));
+  // Strictly Trade List (+ open trade underlyings) so non-TradeList instruments never tick unnecessarily!
+  const syms = getScopedFastFetchSymbols();
   for (const s of syms) {
     const inst = getInstrumentBySymbol(s);
     if (inst?.upstoxKey) keys.push(inst.upstoxKey);
@@ -457,7 +458,7 @@ const upstoxWS = new UpstoxV3WebSocketClient({
       const want1mRoll = (state.engines.orb930 !== false) || Boolean(uiPrefs.heroZeroEnabled);
       if ((is5mRoll || want1mRoll) && lastBoundaryMinuteKey !== wKey) {
         lastBoundaryMinuteKey = wKey;
-        setTimeout(() => runCandleBoundarySync(), 1800);
+        setTimeout(() => runCandleBoundarySync(), 1200);
       }
     }
 
@@ -746,7 +747,7 @@ updateMarketClock();
 setInterval(updateMarketClock, 1000);
 
 // ---------- Navigation & Modals ----------
-const PAGES = ['dashboard', 'scanner', 'options', 'signals', 'trades', 'history', 'analytics', 'backtest', 'strategies', 'demo', 'paper', 'settings'];
+const PAGES = ['dashboard', 'scanner', 'options', 'signals', 'trades', 'history', 'ledger', 'analytics', 'backtest', 'strategies', 'demo', 'paper', 'settings'];
 
 function navigateTo(page) {
   if (!PAGES.includes(page)) return;
@@ -1684,7 +1685,10 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
     for (const dec of plan.decisions) {
       if (dec.structureType === 'SPREAD' && dec.spreadPlan) {
         const spRes = await ex.executeSpreadPlan(dec.spreadPlan, inst, {
-          budgetSharePct: dec.budgetSharePct || 100, signalId: sig.id, reason: dec.reason
+          budgetSharePct: dec.budgetSharePct || 100, signalId: sig.id,
+          signalStrategyId: sig.strategyId || 'SUPERTREND_PRO_V2',
+          signalTier: sig.tier || 'NORMAL', signalStrength: sig.quality?.label || '',
+          reason: dec.reason
         });
         if (!spRes.ok && spRes.reason && !spRes.reason.includes('already')) {
           ex._log('WARN', 'AUTO_SPREAD_SKIP', `Auto-Spread skipped ${inst.symbol}: ${spRes.reason}`);
@@ -2054,14 +2058,13 @@ function syncMainChart(resetView = false) {
  * Eliminates fetching 14+ unused symbols every second so Worker latency drops below 250ms!
  */
 function getScopedFastFetchSymbols() {
+  // Strictly scope live ticking to Trade List (+ any active open position underlying for live SL/Target tracking)
   const openUnderlyings = activeTM().getOpenTrades().map((t) => t.underlying || t.instrument).filter((s) => Boolean(getInstrumentBySymbol(s)));
   const combined = Array.from(new Set([
     ...(uiPrefs.tradingInstruments || []),
-    ...(state.watchlist || []),
-    state.activeSymbol,
     ...openUnderlyings
   ])).filter((s) => Boolean(getInstrumentBySymbol(s)));
-  return combined.length ? combined : ['NIFTY', 'SENSEX'];
+  return combined.length ? combined : ['NIFTY'];
 }
 
 function renderLiveTicker() {
@@ -2518,7 +2521,12 @@ function patchLivePositionsAndKPIsDOM() {
       if (clsName) el.classList.add(clsName);
     }
   };
+  const overallClosedNetP = closedTrades.reduce((s, t) => s + (Number(t.netPnL ?? t.realizedPnL) || 0), 0);
+  const overallLiveP = overallClosedNetP + unrealised;
+  const startCapP = Number(ex.riskCfg.availableCapital) || 200000;
   patchKpi('today_net', fmtINR(todayNet, true), todayNet >= 0 ? 'bull' : 'bear');
+  patchKpi('overall_net', fmtINR(overallLiveP, true), overallLiveP >= 0 ? 'bull' : 'bear');
+  patchKpi('current_equity', fmtINR(startCapP + overallLiveP), overallLiveP >= 0 ? 'bull' : 'bear');
   patchKpi('realised', fmtINR(realisedToday, true), realisedToday >= 0 ? 'bull' : 'bear');
   patchKpi('unrealised', fmtINR(unrealised, true), unrealised >= 0 ? 'bull' : 'bear');
   patchKpi('risk_used', fmtINR(dailyLossUsed), dailyLossUsed > 0 ? 'warn' : '');
@@ -2762,12 +2770,22 @@ function renderDashboard() {
     `Mode: ${state.workspaceMode} · Active: ${state.activeSymbol} (${state.activeTimeframe}) · Feed: ${isDemoActive() ? 'DEMO SIMULATION' : state.dataSource}${(!isDemoActive() && state.lastUpstoxCandleError && String(state.dataSource || '').includes('DELAYED')) ? ' [' + state.lastUpstoxCandleError.slice(0, 48) + ']' : ''} · Store: ${tm.persistenceSource}` +
     (state.lastEvalTime ? ` · Updated ${fmtISTTime(state.lastEvalTime)} IST` : '');
 
+  ex._ensureTodayStats();
+  const overallClosedNet = closedTrades.reduce((s, t) => s + (Number(t.netPnL ?? t.realizedPnL) || 0), 0);
+  const overallNetLive = overallClosedNet + unrealised;
+  const startCapital = Number(ex.riskCfg.availableCapital) || 200000;
+  const currentEquity = startCapital + overallNetLive;
+  const totalWinsAll = closedTrades.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) > 0).length;
+  const totalLossesAll = closedTrades.filter((t) => (t.netPnL ?? t.realizedPnL ?? 0) < 0).length;
+
   const kpis = [
-    { key: 'today_net', primary: true, lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: `Cap ${fmtINR(ex.riskCfg.availableCapital)}` },
+    { key: 'today_net', primary: true, lbl: "Today's Net P&L", val: fmtINR(todayNet, true), cls: todayNet >= 0 ? 'bull' : 'bear', sub: `Real ${fmtINR(realisedToday, true)} · MTM ${fmtINR(unrealised, true)}` },
+    { key: 'overall_net', primary: true, lbl: 'Overall Net P&L', val: fmtINR(overallNetLive, true), cls: overallNetLive >= 0 ? 'bull' : 'bear', sub: `${closedTrades.length} closed (${totalWinsAll}W/${totalLossesAll}L) · Tap P&L Ledger` },
+    { key: 'current_equity', primary: true, lbl: 'Current Equity', val: fmtINR(currentEquity), cls: overallNetLive >= 0 ? 'bull' : 'bear', sub: `Start ${fmtINR(startCapital)} (${((overallNetLive / Math.max(1, startCapital)) * 100).toFixed(2)}%)` },
     { key: 'active_pos', primary: true, lbl: 'Active Trades', val: `${openTrades.length} / ${ex.riskCfg.maxOpenPositions}`, cls: openTrades.length ? 'bull' : '', sub: `Today: ${ex.dailyStats.tradesToday}/${ex.riskCfg.maxDailyTrades} · ${ex.riskCfg.quantityMode}` },
-    { key: 'realised', primary: true, lbl: 'Realised P&L', val: fmtINR(realisedToday, true), cls: realisedToday >= 0 ? 'bull' : 'bear', sub: `${todayClosed.length} closed (${winsToday}W/${lossesToday}L)` },
-    { key: 'unrealised', primary: true, lbl: 'Unrealised P&L', val: fmtINR(unrealised, true), cls: unrealised >= 0 ? 'bull' : 'bear', sub: `${openTrades.length} open live MTM` },
-    { key: 'capital', primary: false, lbl: 'Available Capital', val: fmtINR(ex.riskCfg.availableCapital), sub: `Margin ${fmtINR(ex.riskCfg.availableMargin)}` },
+    { key: 'realised', primary: false, lbl: "Today's Realised", val: fmtINR(realisedToday, true), cls: realisedToday >= 0 ? 'bull' : 'bear', sub: `${todayClosed.length} closed (${winsToday}W/${lossesToday}L)` },
+    { key: 'unrealised', primary: false, lbl: 'Unrealised P&L', val: fmtINR(unrealised, true), cls: unrealised >= 0 ? 'bull' : 'bear', sub: `${openTrades.length} open live MTM` },
+    { key: 'capital', primary: false, lbl: 'Starting Capital', val: fmtINR(startCapital), sub: `Margin ${fmtINR(ex.riskCfg.availableMargin)}` },
     { key: 'trades_today', primary: false, lbl: 'Total Trades Today', val: `${ex.dailyStats.tradesToday} / ${ex.riskCfg.maxDailyTrades}`, sub: `Limit: ${ex.riskCfg.maxDailyTrades}/day` },
     { key: 'wins_today', primary: false, lbl: 'Winning Trades', val: String(winsToday), cls: 'bull', sub: 'Closed profitable today' },
     { key: 'losses_today', primary: false, lbl: 'Losing Trades', val: String(lossesToday), cls: lossesToday > 0 ? 'bear' : '', sub: 'Closed loss today' },
@@ -5656,6 +5674,242 @@ function getFilteredHistoryTrades() {
   });
 }
 
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.3.0) ----------
+function getFilteredLedgerDays(summary) {
+  const period = document.getElementById('led-period-filter')?.value || 'ALL';
+  const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const curMonth = todayIso.slice(0, 7);
+  const cutoffMs = period === '7D' ? (Date.now() - 7 * 86400000) : period === '30D' ? (Date.now() - 30 * 86400000) : 0;
+  return summary.daysDesc.filter((d) => {
+    if (period === 'THIS_MONTH') return d.date.startsWith(curMonth);
+    if (cutoffMs > 0) return Date.parse(`${d.date}T12:00:00Z`) >= cutoffMs;
+    return true;
+  });
+}
+
+function renderTradeLedgerDayDrill(dayObj) {
+  const titleEl = document.getElementById('ledger-drill-title');
+  const badgeEl = document.getElementById('ledger-drill-badge');
+  const box = document.getElementById('ledger-day-drill');
+  if (!box) return;
+  if (!dayObj) {
+    if (titleEl) titleEl.textContent = 'Day Trade Breakdown';
+    if (badgeEl) { badgeEl.textContent = 'Select a day'; badgeEl.className = 'badge b-neutral num'; }
+    box.innerHTML = '<div class="muted" style="font-size:12px;padding:18px 8px;text-align:center;">Tap any trading day on the calendar or ledger table to inspect every trade, strategy, strength, and net P&amp;L.</div>';
+    return;
+  }
+  if (titleEl) titleEl.textContent = `Trades on ${dayObj.date}`;
+  if (badgeEl) {
+    badgeEl.textContent = `${fmtINR(dayObj.net, true)} · ${dayObj.wins}W/${dayObj.losses}L`;
+    badgeEl.className = `badge num ${dayObj.net >= 0 ? 'b-bull' : 'b-bear'}`;
+  }
+  box.innerHTML = dayObj.trades.map((t) => {
+    const net = Number(t.netPnL ?? t.realizedPnL ?? 0) || 0;
+    const strat = formatStrategyShortName(t.strategyId, t.entryTimeframe || '');
+    const strg = formatTradeStrengthBadge(t.signalTier || (t.isHeroZero ? 'STRONG' : 'NORMAL'), t.signalStrength || '');
+    const tmStr = t.timestamps?.openedAt ? fmtISTTime(t.timestamps.openedAt).slice(0, 5) : '--';
+    return `
+      <div class="ledger-drill-item">
+        <div class="row">
+          <div>
+            <strong>${t.instrument}</strong>
+            <span class="badge b-neutral" style="font-size:9.5px;margin-left:4px;">${strat}</span>
+            <span style="font-size:10px;margin-left:4px;">${strg}</span>
+          </div>
+          <strong class="num ${net >= 0 ? 'bull' : 'bear'}">${fmtINR(net, true)}</strong>
+        </div>
+        <div class="row muted num" style="font-size:10.5px;margin-top:3px;">
+          <span>${tmStr} IST · Qty ${t.executedQuantity} · ₹${Number(t.originalEntry).toFixed(1)} → ₹${Number(t.exitPrice ?? t.lastMarkedPrice ?? t.originalEntry).toFixed(1)}</span>
+          <span>${t.exitReason || 'CLOSED'}${t.charges ? ` · Chg -₹${Math.round(t.charges)}` : ''}</span>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderTradeLedger() {
+  const tm = activeTM();
+  const ex = activeExec();
+  const stratFilter = document.getElementById('led-strat-filter')?.value || 'ALL';
+  const startCap = Number(ex.riskCfg?.availableCapital) || 200000;
+  const summary = tm.getDailyLedgerSummary(startCap, { strategyFilter: stratFilter });
+  const todayStats = tm.getTodayAuthoritativeStats();
+  const openTrades = tm.getOpenTrades();
+  const liveMtm = openTrades.reduce((s, t) => s + tm.calcUnrealizedPnL(t, getTradeMarkPrice(t)), 0);
+
+  const subEl = document.getElementById('ledger-sub-meta');
+  if (subEl) {
+    subEl.textContent = `Mode: ${state.workspaceMode} · ${summary.tradingDays} trading day(s) recorded · Starting Cap ${fmtINR(startCap)} → Current Equity ${fmtINR(summary.currentEquity + liveMtm)}`;
+  }
+
+  // 1. Summary KPI Strip
+  const kpiBox = document.getElementById('ledger-kpi-strip');
+  if (kpiBox) {
+    const cards = [
+      { lbl: 'Starting Capital', val: fmtINR(startCap), cls: '', sub: `Mode: ${state.workspaceMode}` },
+      { lbl: 'Current Equity', val: fmtINR(summary.currentEquity + liveMtm), cls: (summary.overallNet + liveMtm) >= 0 ? 'bull' : 'bear', sub: `ROI ${(((summary.overallNet + liveMtm) / Math.max(1, startCap)) * 100).toFixed(2)}%` },
+      { lbl: 'Overall Net P&L', val: fmtINR(summary.overallNet, true), cls: summary.overallNet >= 0 ? 'bull' : 'bear', sub: `Gross ${fmtINR(summary.overallGross, true)} · Chg -₹${Math.round(summary.overallCharges)}` },
+      { lbl: "Today's Net P&L", val: fmtINR(todayStats.realizedPnL + liveMtm, true), cls: (todayStats.realizedPnL + liveMtm) >= 0 ? 'bull' : 'bear', sub: `Today: ${todayStats.normalTradesToday}/${ex.riskCfg?.maxDailyTrades || 15} trades` },
+      { lbl: 'Green / Red Days', val: `${summary.greenDays}G / ${summary.redDays}R`, cls: summary.greenDays >= summary.redDays ? 'bull' : 'bear', sub: `${summary.totalWins}W / ${summary.totalLosses}L (${summary.winPct}%)` },
+      { lbl: 'Best Trading Day', val: summary.bestDay ? fmtINR(summary.bestDay.net, true) : '--', cls: 'bull', sub: summary.bestDay?.date || 'No closed days yet' },
+      { lbl: 'Worst Trading Day', val: summary.worstDay ? fmtINR(summary.worstDay.net, true) : '--', cls: summary.worstDay && summary.worstDay.net < 0 ? 'bear' : '', sub: summary.worstDay?.date || '--' },
+      { lbl: 'Day Profit Factor', val: String(summary.dayProfitFactor), cls: summary.dayProfitFactor >= 1.5 ? 'bull' : summary.dayProfitFactor >= 1 ? 'warn' : 'bear', sub: `${summary.totalTrades} closed trades` }
+    ];
+    kpiBox.innerHTML = cards.map((c) => `
+      <div class="kpi-card">
+        <div class="kpi-lbl">${c.lbl}</div>
+        <div class="kpi-val num ${c.cls}">${c.val}</div>
+        <div class="kpi-sub">${c.sub}</div>
+      </div>`).join('');
+  }
+
+  // 2. Monthly P&L Calendar Heatmap
+  const monthKey = state.ledgerMonthDate || new Date(Date.now() + 19800000).toISOString().slice(0, 7);
+  const [yrStr, moStr] = monthKey.split('-');
+  const yr = Number(yrStr) || 2026;
+  const moIdx = Math.max(0, Math.min(11, (Number(moStr) || 1) - 1));
+  const mNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const lblEl = document.getElementById('led-cal-month-lbl');
+  if (lblEl) lblEl.textContent = `${mNames[moIdx]} ${yr}`;
+
+  const calGrid = document.getElementById('ledger-cal-grid');
+  if (calGrid) {
+    const firstUtc = new Date(Date.UTC(yr, moIdx, 1));
+    const startPad = (firstUtc.getUTCDay() + 6) % 7; // Mon=0 .. Sun=6
+    const daysInMonth = new Date(Date.UTC(yr, moIdx + 1, 0)).getUTCDate();
+    const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    const cells = [];
+    for (let p = 0; p < startPad; p++) cells.push('<div class="ledger-cal-cell is-empty"></div>');
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${yr}-${String(moIdx + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const dayRec = summary.byDateMap.get(iso);
+      let cls = '';
+      if (dayRec) {
+        if (dayRec.net >= 2500) cls = 'is-green-strong';
+        else if (dayRec.net > 0) cls = 'is-green';
+        else if (dayRec.net <= -2500) cls = 'is-red-strong';
+        else if (dayRec.net < 0) cls = 'is-red';
+      }
+      if (iso === todayIso) cls += ' is-today';
+      if (iso === state.ledgerSelectedDay) cls += ' is-selected';
+      const pnlCompact = dayRec
+        ? `${dayRec.net >= 0 ? '+' : '-'}₹${Math.abs(Math.round(dayRec.net)) >= 1000 ? (Math.abs(dayRec.net) / 1000).toFixed(1) + 'k' : Math.abs(Math.round(dayRec.net))}`
+        : '';
+      cells.push(`
+        <button class="ledger-cal-cell ${cls}" data-led-day="${iso}" title="${dayRec ? `${iso}: ${fmtINR(dayRec.net, true)} (${dayRec.count} trades)` : iso}">
+          <div class="cal-day-top">
+            <span class="cal-day-num num">${d}</span>
+            ${dayRec ? `<span class="cal-day-cnt num">${dayRec.count}T</span>` : ''}
+          </div>
+          <div class="cal-day-pnl num ${dayRec ? (dayRec.net >= 0 ? 'bull' : 'bear') : 'muted'}">${pnlCompact || '·'}</div>
+        </button>`);
+    }
+    calGrid.innerHTML = cells.join('');
+    calGrid.querySelectorAll('[data-led-day]').forEach((b) => {
+      b.onclick = () => {
+        state.ledgerSelectedDay = b.dataset.ledDay;
+        renderTradeLedger();
+      };
+    });
+  }
+
+  // Default selected day to most recent trading day if none picked yet
+  if (!state.ledgerSelectedDay && summary.daysDesc.length) {
+    state.ledgerSelectedDay = summary.daysDesc[0].date;
+  }
+  renderTradeLedgerDayDrill(summary.byDateMap.get(state.ledgerSelectedDay) || null);
+
+  // 3. Cumulative Strategy Breakdown Strip
+  const stStrip = document.getElementById('ledger-strat-strip');
+  if (stStrip) {
+    stStrip.innerHTML = summary.byStrategy.length
+      ? summary.byStrategy.map((s) => `<span class="badge ${s.net >= 0 ? 'b-bull' : 'b-bear'} num" style="font-size:11px;padding:5px 8px;">${formatStrategyShortName(s.strategyId)}: ${fmtINR(s.net, true)} (${s.wins}W/${s.losses}L)</span>`).join('')
+      : '<span class="muted" style="font-size:11.5px;">No closed trades yet.</span>';
+  }
+
+  // 4. Day-by-Day Running Capital Ledger Table
+  const filtDays = getFilteredLedgerDays(summary);
+  const cntBadge = document.getElementById('ledger-days-count');
+  if (cntBadge) cntBadge.textContent = `${filtDays.length} trading day(s)`;
+
+  const tbody = document.getElementById('ledger-days-tbody');
+  if (tbody) {
+    tbody.innerHTML = filtDays.length
+      ? filtDays.map((d) => `
+          <tr>
+            <td class="num"><strong>${d.date}</strong></td>
+            <td class="num">${d.count}</td>
+            <td class="num"><span class="bull">${d.wins}W</span> / <span class="bear">${d.losses}L</span></td>
+            <td class="num">${d.winPct}%</td>
+            <td class="num ${d.gross >= 0 ? 'bull' : 'bear'}">${fmtINR(d.gross, true)}</td>
+            <td class="num muted">-₹${Math.round(d.charges).toLocaleString('en-IN')}</td>
+            <td class="num ${d.net >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(d.net, true)}</td>
+            <td class="num" style="font-weight:700;">${fmtINR(d.closingEquity)}</td>
+            <td><button class="btn btn-sm btn-ghost" data-led-view="${d.date}">Inspect</button></td>
+          </tr>`).join('')
+      : '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">No closed trades in this period yet. As trades close across days, your daily P&amp;L and running equity persist here automatically.</td></tr>';
+    tbody.querySelectorAll('[data-led-view]').forEach((b) => {
+      b.onclick = () => {
+        state.ledgerSelectedDay = b.dataset.ledView;
+        state.ledgerMonthDate = b.dataset.ledView.slice(0, 7);
+        renderTradeLedger();
+      };
+    });
+  }
+}
+
+function shiftLedgerMonth(delta) {
+  const cur = state.ledgerMonthDate || new Date(Date.now() + 19800000).toISOString().slice(0, 7);
+  const [y, m] = cur.split('-').map(Number);
+  const dt = new Date(Date.UTC(y || 2026, (m || 1) - 1 + delta, 1));
+  state.ledgerMonthDate = dt.toISOString().slice(0, 7);
+  renderTradeLedger();
+}
+
+document.getElementById('btn-dash-open-ledger')?.addEventListener('click', () => navigateTo('ledger'));
+document.getElementById('btn-led-prev-m')?.addEventListener('click', () => shiftLedgerMonth(-1));
+document.getElementById('btn-led-next-m')?.addEventListener('click', () => shiftLedgerMonth(1));
+document.getElementById('btn-led-today-m')?.addEventListener('click', () => {
+  state.ledgerMonthDate = new Date(Date.now() + 19800000).toISOString().slice(0, 7);
+  renderTradeLedger();
+});
+document.getElementById('led-period-filter')?.addEventListener('change', () => renderTradeLedger());
+document.getElementById('led-strat-filter')?.addEventListener('change', () => renderTradeLedger());
+
+document.getElementById('btn-led-export-csv')?.addEventListener('click', () => {
+  const tm = activeTM();
+  const ex = activeExec();
+  const strat = document.getElementById('led-strat-filter')?.value || 'ALL';
+  const sum = tm.getDailyLedgerSummary(Number(ex.riskCfg?.availableCapital) || 200000, { strategyFilter: strat });
+  const rows = getFilteredLedgerDays(sum);
+  if (!rows.length) { showToast({ type: 'NEW_SIGNAL', title: 'Empty Ledger', body: 'No closed trading days to export.' }); return; }
+  const hdr = 'Date,Trades,Wins,Losses,WinPct,GrossINR,ChargesINR,NetINR,ClosingEquityINR';
+  const csv = [hdr, ...rows.map((r) => `${r.date},${r.count},${r.wins},${r.losses},${r.winPct},${r.gross},${r.charges},${r.net},${r.closingEquity}`)].join('\n');
+  downloadFile(csv, `pnl-ledger-${state.workspaceMode.toLowerCase()}-${new Date(Date.now() + 19800000).toISOString().slice(0, 10)}.csv`, 'text/csv');
+});
+
+document.getElementById('btn-led-export-json')?.addEventListener('click', () => {
+  const tm = activeTM();
+  const ex = activeExec();
+  const strat = document.getElementById('led-strat-filter')?.value || 'ALL';
+  const sum = tm.getDailyLedgerSummary(Number(ex.riskCfg?.availableCapital) || 200000, { strategyFilter: strat });
+  const out = { exportedAt: new Date().toISOString(), mode: state.workspaceMode, strategyFilter: strat, startingCapital: sum.startingCapital, currentEquity: sum.currentEquity, overallNet: sum.overallNet, days: getFilteredLedgerDays(sum) };
+  downloadFile(JSON.stringify(out, null, 2), `pnl-ledger-${state.workspaceMode.toLowerCase()}.json`, 'application/json');
+});
+
+document.getElementById('btn-led-print-a4')?.addEventListener('click', () => {
+  const tm = activeTM();
+  const ex = activeExec();
+  const strat = document.getElementById('led-strat-filter')?.value || 'ALL';
+  const sum = tm.getDailyLedgerSummary(Number(ex.riskCfg?.availableCapital) || 200000, { strategyFilter: strat });
+  const rows = getFilteredLedgerDays(sum);
+  const win = window.open('', '_blank');
+  if (!win) { alert('Allow pop-ups to print the A4 P&L Ledger.'); return; }
+  const trs = rows.map((r) => `<tr><td>${r.date}</td><td>${r.count}</td><td>${r.wins}W / ${r.losses}L</td><td>${r.winPct}%</td><td>${fmtINR(r.gross, true)}</td><td>-₹${Math.round(r.charges)}</td><td style="font-weight:700;color:${r.net >= 0 ? '#047857' : '#B91C1C'}">${fmtINR(r.net, true)}</td><td style="font-weight:700">${fmtINR(r.closingEquity)}</td></tr>`).join('');
+  win.document.write(`<!DOCTYPE html><html><head><title>P&L Ledger — ${state.workspaceMode}</title><style>@page{size:A4;margin:10mm;}body{font-family:Inter,Arial,sans-serif;color:#0F172A;font-size:11.5px;margin:0;}h2{margin:0 0 4px;}table{width:100%;border-collapse:collapse;margin-top:10px;}th,td{border:1px solid #CBD5E1;padding:6px 8px;text-align:right;}th:first-child,td:first-child{text-align:left;}th{background:#F1F5F9;font-size:10.5px;text-transform:uppercase;}.meta{color:#475569;margin-bottom:8px;font-family:"JetBrains Mono",monospace;}</style></head><body><h2>Supertrend Pro — Trade Manager P&amp;L Ledger (${state.workspaceMode})</h2><div class="meta">Starting Capital: ${fmtINR(sum.startingCapital)} · Current Equity: ${fmtINR(sum.currentEquity)} · Overall Net: ${fmtINR(sum.overallNet, true)} · Days: ${sum.greenDays}G / ${sum.redDays}R · Strategy: ${strat}</div><table><thead><tr><th>Date</th><th>Trades</th><th>W/L</th><th>Win %</th><th>Gross</th><th>Charges</th><th>Net P&amp;L</th><th>Closing Equity</th></tr></thead><tbody>${trs || '<tr><td colspan="8" style="text-align:center;">No closed days</td></tr>'}</tbody></table><script>window.onload=function(){window.print();};<\/script></body></html>`);
+  win.document.close();
+});
+
 function renderHistory() {
   const list = getFilteredHistoryTrades();
   const tbody = document.getElementById('history-tbody');
@@ -6655,7 +6909,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.2.2)',
+    'Complete Operations & User Manual (v4.3.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6665,7 +6919,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.2.2.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.3.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6688,6 +6942,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
     <div class="more-tile-grid">
       <button class="more-tile" data-more-go="scanner"><span>Market Scanner</span><span>⌕</span></button>
       <button class="more-tile" data-more-go="history"><span>Trade History</span><span>→</span></button>
+      <button class="more-tile" data-more-go="ledger"><span>Trade Manager (P&amp;L)</span><span>📅</span></button>
       <button class="more-tile" data-more-go="analytics"><span>Analytics</span><span>→</span></button>
       <button class="more-tile" data-more-go="backtest"><span>SL Backtester (12)</span><span>★</span></button>
       <button class="more-tile" data-more-go="strategies"><span>Strategy Centre</span><span>→</span></button>
@@ -8037,7 +8292,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.2.2 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.3.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
@@ -8120,6 +8375,7 @@ function renderCurrentPage() {
     case 'signals': renderSignals(); if (!isDemoActive() && !state.optionChainsBySymbol.has(state.activeSymbol)) { getOrFetchOptionChain(state.activeSymbol, { forceRefresh: false }).then(() => { if (state.activePage === 'signals') renderSignals(); }).catch(() => {}); } break;
     case 'trades': renderOpenTrades(); break;
     case 'history': renderHistory(); break;
+    case 'ledger': renderTradeLedger(); break;
     case 'analytics': renderAnalytics(); break;
     case 'backtest': renderBacktestPage(); break;
     case 'strategies': renderStrategyCentre(); break;

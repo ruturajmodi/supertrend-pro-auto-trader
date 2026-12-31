@@ -11,6 +11,7 @@ import {
   estimateTransactionCosts,
   estimateSpreadTransactionCosts
 } from './quantity-risk.js';
+import { buildTradeEventNotificationMessages } from './levels-poster.js';
 
 const EXEC_STATE_KEY = 'st_pro_exec_state_v3';
 
@@ -249,6 +250,16 @@ export class UnifiedExecutionEngine {
   _ensureTodayStats() {
     const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
     if (this.dailyStats.date !== today) this.dailyStats = this._freshDailyStats();
+    if (this.tradeManager && typeof this.tradeManager.getTodayAuthoritativeStats === 'function') {
+      const auth = this.tradeManager.getTodayAuthoritativeStats();
+      this.dailyStats.date = auth.date;
+      this.dailyStats.tradesToday = auth.normalTradesToday;
+      this.dailyStats.realizedPnL = auth.realizedPnL;
+      this.dailyStats.totalCharges = auth.totalCharges;
+      this.dailyStats.wins = auth.wins;
+      this.dailyStats.losses = auth.losses;
+      this.dailyStats.overallRealizedNet = auth.overallRealizedNet;
+    }
   }
 
   get activeAdapter() {
@@ -256,11 +267,30 @@ export class UnifiedExecutionEngine {
     return this.executionMode === 'LIVE' ? this.liveAdapter : this.paperAdapter;
   }
 
-  _emitNotification(type, title, body, eventId = null) {
+  _emitNotification(type, title, body, eventId = null, telegramHtml = '') {
     if (!this.onNotify) return;
     try {
-      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body, localOnly: this.isDemoIsolated });
+      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body, telegramHtml, localOnly: this.isDemoIsolated });
     } catch (_) {}
+  }
+
+  _emitFormattedTradeEvent(type, eventKind, trade, extra = {}, eventId = null) {
+    this._ensureTodayStats();
+    const startCap = Number(this.riskCfg?.availableCapital) || 200000;
+    const overallNet = Number(this.dailyStats?.overallRealizedNet || 0);
+    const fmt = buildTradeEventNotificationMessages({
+      eventKind,
+      trade,
+      todayNet: this.dailyStats?.realizedPnL ?? 0,
+      overallEquity: Number((startCap + overallNet).toFixed(2)),
+      activeCount: this.tradeManager.getOpenTrades().length,
+      maxOpen: this.riskCfg?.maxOpenPositions || 3,
+      tradesToday: this.dailyStats?.tradesToday ?? 0,
+      maxDailyTrades: this.riskCfg?.maxDailyTrades || 15,
+      mode: this.executionMode,
+      ...extra
+    });
+    this._emitNotification(type, fmt.title, fmt.body, eventId || `${eventKind}_${trade.tradeId}`, fmt.telegramHtml);
   }
 
   _log(level, action, message, meta = {}) {
@@ -374,19 +404,20 @@ export class UnifiedExecutionEngine {
   evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp, tickOpts = {}) {
     const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp, tickOpts);
     if (!res.ok) return res;
+    const lpPart = res.trade?._lastPartial || {};
     if (res.actions?.includes('HZ_2X_FREE_ROLL')) {
-      this._emitNotification('T1', `⚡ Hero-Zero 2× Free-Roll: ${res.trade.instrument}`, `Booked 50% @ ₹${optionLtp} — Runner 100% Risk-Free!`, `HZ2X_${tradeId}`);
+      this._emitFormattedTradeEvent('T1', 'HZ_2X', res.trade, { price: optionLtp, spotPrice, bookedQty: lpPart.qty || 0, bookedPnl: lpPart.pnl || 0 }, `HZ2X_${tradeId}`);
     }
     if (res.actions?.includes('HZ_4X_PARTIAL')) {
-      this._emitNotification('T2', `⚡ Hero-Zero 4× Hit: ${res.trade.instrument}`, `Booked partial @ ₹${optionLtp} — Runner trailing!`, `HZ4X_${tradeId}`);
+      this._emitFormattedTradeEvent('T2', 'HZ_4X', res.trade, { price: optionLtp, spotPrice, bookedQty: lpPart.qty || 0, bookedPnl: lpPart.pnl || 0 }, `HZ4X_${tradeId}`);
     }
     if (res.actions?.includes('T1_PARTIAL_BOOK_50')) {
-      this._emitNotification('T1', `T1 50% Booked + Trail: ${res.trade.instrument}`, `Booked 50% @ ₹${optionLtp} · Remaining trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1P_${tradeId}`);
+      this._emitFormattedTradeEvent('T1', 'T1_PARTIAL', res.trade, { price: optionLtp, spotPrice, bookedQty: lpPart.qty || 0, bookedPnl: lpPart.pnl || 0 }, `T1P_${tradeId}`);
     } else if (res.actions?.includes('T1_REACHED_SL_TO_COST')) {
-      this._emitNotification('T1', `Spot T1 Hit: ${res.trade.instrument}`, `Spot SL trailed to Cost (${res.trade.spotTracking?.currentSpotSL})`, `T1_${tradeId}`);
+      this._emitFormattedTradeEvent('T1', 'T1_TRAIL', res.trade, { price: optionLtp, spotPrice }, `T1_${tradeId}`);
     }
     if (res.actions?.includes('T2_REACHED_SL_TO_T1')) {
-      this._emitNotification('T2', `Spot T2 Hit: ${res.trade.instrument}`, `Spot SL trailed to T1 (${res.trade.spotTracking?.currentSpotSL})`, `T2_${tradeId}`);
+      this._emitFormattedTradeEvent('T2', 'T2', res.trade, { price: optionLtp, spotPrice }, `T2_${tradeId}`);
     }
     if (res.action === 'CLOSED' && res.trade) {
       const t = res.trade;
@@ -407,7 +438,7 @@ export class UnifiedExecutionEngine {
       this.saveConfig();
 
       const evtType = /(T3|T1_BOOKED|HZ_TRAIL|FREE_ROLL)/i.test(String(res.reason || '')) ? 'T3' : 'SL_HIT';
-      this._emitNotification(evtType, `${res.reason}: ${t.instrument}`, `Exited Option @ ${t.exitPrice} | Net P&L: ₹${t.netPnL}`, `CLOSE_${tradeId}`);
+      this._emitFormattedTradeEvent(evtType, 'CLOSED', t, { price: t.exitPrice, spotPrice, reason: res.reason }, `CLOSE_${tradeId}`);
     }
     return res;
   }
@@ -751,7 +782,7 @@ export class UnifiedExecutionEngine {
     this.tradeManager.persist();
     this.saveConfig();
     this._log('INFO', 'ORDER_FILLED', `[${this.executionMode}] Filled ${ord.side} ${ord.symbol} x${ord.filledQty} @ ${ord.fillPrice}`);
-    this._emitNotification('ENTRY', `Entry Filled [${this.executionMode}]: ${ord.symbol}`, `${ord.side} x${ord.filledQty} @ ${ord.fillPrice} | SL ${contract.slPrice}`, `ENTRY_${ord.orderId}`);
+    this._emitFormattedTradeEvent('ENTRY', 'ENTRY', opened.trade, { price: ord.fillPrice }, `ENTRY_${ord.orderId}`);
     return { ok: true, action: 'EXECUTED', trade: opened.trade, order: ord };
   }
 

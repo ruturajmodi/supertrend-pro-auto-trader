@@ -437,7 +437,7 @@ assert.ok(atrSig && atrSig.riskReward.startsWith('1:2'), 'ORB ATR SL mode must a
 
 // 29. Verify v4.0.0 New-Line Telegram Format
 const nlMsg = buildSignalNotificationMessages({ signal: wickSig, mode: 'PAPER' });
-assert.ok(nlMsg.telegramHtml.includes('Strategy:') && nlMsg.telegramHtml.includes('📍 SPOT LEVELS') && nlMsg.telegramHtml.includes('\nEntry:'), 'Telegram signal must use clean new-line format');
+assert.ok(nlMsg.telegramHtml.includes('ORB 1m') && nlMsg.telegramHtml.includes('📍') && (nlMsg.telegramHtml.includes('STRONG') || nlMsg.telegramHtml.includes('NORMAL')), 'v4.3.0 Telegram signal must show Strategy + Strength in notification-first format');
 
 // 30. Verify v4.2.0 2027 SENSEX Lot Size (25), Hero-Zero Strike Selector & Upstox V3 Protobuf Frame Decoder
 const sensexInstV41 = getInstrumentBySymbol('SENSEX');
@@ -475,7 +475,20 @@ assert.equal(badTrade.remainingQuantity, 65, 'Healed remainingQuantity must reco
 const liveUpnl = tm.calcUnrealizedPnL(badTrade, 132.9);
 assert.equal(liveUpnl, 650, 'calcUnrealizedPnL must compute real ₹650 P&L on healed trade');
 
-console.log('ALL v4.2.2 REDESIGN TESTS PASSED');
+// 33. Verify v4.3.0 Trade Manager Daily P&L Ledger + Authoritative Daily Limit Stats + Notification-First Trade Lifecycle Alerts
+const ledSum = tm.getDailyLedgerSummary(200000);
+assert.ok(ledSum && Number.isFinite(ledSum.currentEquity) && Array.isArray(ledSum.daysDesc), 'getDailyLedgerSummary must compute persistent running equity & daily rows');
+const authSt = tm.getTodayAuthoritativeStats();
+assert.ok(authSt && Number.isFinite(authSt.normalTradesToday), 'getTodayAuthoritativeStats must compute authoritative today trade count');
+const entMsg = buildTradeEventNotificationMessages({
+  eventKind: 'ENTRY',
+  trade: { instrument: 'NIFTY29DEC2625300CE', strategyId: 'ORB_930_935', signalTier: 'STRONG', signalStrength: '6/6', direction: 'LONG', originalEntry: 128.4, executedQuantity: 130, lots: 2, spotTracking: { currentSpotSL: 25288, spotTargets: { t1: 25355.5, t2: 25378, t3: 25400.5 } } },
+  mode: 'PAPER'
+});
+assert.ok(entMsg.telegramHtml.includes('STRONG (6/6)') && entMsg.telegramHtml.includes('ORB 1m') && entMsg.telegramHtml.includes('ENTERED BUY'), 'Entry alert must display Trade Strength & Strategy in top lines');
+
+console.log('ALL v4.3.0 REDESIGN TESTS PASSED');
+
 
 
 

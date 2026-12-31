@@ -70,6 +70,124 @@ export class CentralTradeManager {
     }
   }
 
+  getTodayAuthoritativeStats(nowMs = Date.now()) {
+    const todayIST = new Date(nowMs + 19800000).toISOString().slice(0, 10);
+    let tradesToday = 0, normalTradesToday = 0, realizedPnL = 0, totalCharges = 0, wins = 0, losses = 0;
+    let overallRealizedNet = 0, overallGross = 0, overallCharges = 0;
+
+    for (const t of this.trades) {
+      const openDay = t.timestamps?.openedAt ? new Date(t.timestamps.openedAt + 19800000).toISOString().slice(0, 10) : '';
+      const closeDay = t.timestamps?.closedAt ? new Date(t.timestamps.closedAt + 19800000).toISOString().slice(0, 10) : '';
+      if (openDay === todayIST) {
+        tradesToday++;
+        if (!t.isHeroZero) normalTradesToday++;
+      }
+      if (t.status === 'CLOSED') {
+        const net = Number(t.netPnL ?? t.realizedPnL ?? 0) || 0;
+        const gross = Number(t.realizedPnL ?? net) || 0;
+        const chg = Number(t.charges || 0) || 0;
+        overallRealizedNet += net;
+        overallGross += gross;
+        overallCharges += chg;
+        if (closeDay === todayIST) {
+          realizedPnL += net;
+          totalCharges += chg;
+          if (net > 0) wins++;
+          else if (net < 0) losses++;
+        }
+      }
+    }
+    return {
+      date: todayIST,
+      tradesToday,
+      normalTradesToday,
+      realizedPnL: Number(realizedPnL.toFixed(2)),
+      totalCharges: Number(totalCharges.toFixed(2)),
+      wins,
+      losses,
+      overallRealizedNet: Number(overallRealizedNet.toFixed(2)),
+      overallGross: Number(overallGross.toFixed(2)),
+      overallCharges: Number(overallCharges.toFixed(2))
+    };
+  }
+
+  getDailyLedgerSummary(startingCapital = 200000, { strategyFilter = 'ALL' } = {}) {
+    const startCap = Math.max(1000, Number(startingCapital) || 200000);
+    const closed = this.getClosedTrades().filter((t) => {
+      if (strategyFilter === 'ALL') return true;
+      return String(t.strategyId || 'SUPERTREND_PRO_V2').toUpperCase() === strategyFilter;
+    });
+
+    const byDate = new Map();
+    const byStrategy = new Map();
+    for (const t of closed) {
+      const ts = t.timestamps?.closedAt || t.timestamps?.openedAt || Date.now();
+      const dk = new Date(ts + 19800000).toISOString().slice(0, 10);
+      if (!byDate.has(dk)) {
+        byDate.set(dk, { date: dk, trades: [], count: 0, wins: 0, losses: 0, gross: 0, charges: 0, net: 0 });
+      }
+      const row = byDate.get(dk);
+      const net = Number(t.netPnL ?? t.realizedPnL ?? 0) || 0;
+      const gross = Number(t.realizedPnL ?? net) || 0;
+      const chg = Number(t.charges || 0) || 0;
+      row.trades.push(t);
+      row.count++;
+      if (net > 0) row.wins++; else if (net < 0) row.losses++;
+      row.gross += gross;
+      row.charges += chg;
+      row.net += net;
+
+      const sKey = String(t.strategyId || 'SUPERTREND_PRO_V2');
+      if (!byStrategy.has(sKey)) byStrategy.set(sKey, { strategyId: sKey, count: 0, wins: 0, losses: 0, net: 0 });
+      const stAgg = byStrategy.get(sKey);
+      stAgg.count++;
+      if (net > 0) stAgg.wins++; else if (net < 0) stAgg.losses++;
+      stAgg.net += net;
+    }
+
+    const ascDays = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+    let runningCap = startCap;
+    let greenDays = 0, redDays = 0, bestDay = null, worstDay = null;
+    let winSum = 0, lossSum = 0, totGross = 0, totChg = 0, totNet = 0, totWins = 0, totLosses = 0;
+
+    for (const d of ascDays) {
+      d.gross = Number(d.gross.toFixed(2));
+      d.charges = Number(d.charges.toFixed(2));
+      d.net = Number(d.net.toFixed(2));
+      d.winPct = d.count ? Number(((d.wins / d.count) * 100).toFixed(1)) : 0;
+      runningCap = Number((runningCap + d.net).toFixed(2));
+      d.closingEquity = runningCap;
+      if (d.net > 0) { greenDays++; winSum += d.net; }
+      else if (d.net < 0) { redDays++; lossSum += Math.abs(d.net); }
+      if (!bestDay || d.net > bestDay.net) bestDay = { date: d.date, net: d.net };
+      if (!worstDay || d.net < worstDay.net) worstDay = { date: d.date, net: d.net };
+      totGross += d.gross; totChg += d.charges; totNet += d.net;
+      totWins += d.wins; totLosses += d.losses;
+    }
+
+    return {
+      startingCapital: startCap,
+      currentEquity: runningCap,
+      overallGross: Number(totGross.toFixed(2)),
+      overallCharges: Number(totChg.toFixed(2)),
+      overallNet: Number(totNet.toFixed(2)),
+      totalTrades: closed.length,
+      totalWins: totWins,
+      totalLosses: totLosses,
+      winPct: closed.length ? Number(((totWins / closed.length) * 100).toFixed(1)) : 0,
+      tradingDays: ascDays.length,
+      greenDays,
+      redDays,
+      bestDay,
+      worstDay,
+      dayProfitFactor: lossSum > 0 ? Number((winSum / lossSum).toFixed(2)) : (winSum > 0 ? 99.9 : 0),
+      daysAsc: ascDays,
+      daysDesc: [...ascDays].reverse(),
+      byDateMap: byDate,
+      byStrategy: Array.from(byStrategy.values()).map((x) => ({ ...x, net: Number(x.net.toFixed(2)) })).sort((a, b) => b.net - a.net)
+    };
+  }
+
   getOpenTrades() {
     return this.trades.filter((t) => t.status === 'OPEN' || t.status === 'REVERSAL_PENDING');
   }
@@ -106,6 +224,10 @@ export class CentralTradeManager {
     const trade = {
       tradeId: `TRD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
       strategyId: signal.strategyId || 'SUPERTREND_PRO_V2',
+      signalTier: signal.tier || 'NORMAL',
+      signalStrength: signal.quality?.label || '',
+      signalSetup: signal.setup || '',
+      entryTimeframe: signal.entryTimeframe || '',
       executionMode: this.modeTag,
       structureType: signal.structureType || 'SINGLE_OPT',
       instrument: signal.instrument,
@@ -352,6 +474,7 @@ export class CentralTradeManager {
     });
     trade.timestamps.updatedAt = Date.now();
     this._log(reason, trade.tradeId, `Booked partial ${qty} qty of ${trade.instrument} @ ₹${exitPrice} (Realized ${pnl >= 0 ? '+' : ''}₹${pnl})`, { trade, qty, pnl });
+    trade._lastPartial = { qty, pnl, price: Number(exitPrice.toFixed(2)), reason };
     return pnl;
   }
 
@@ -471,7 +594,9 @@ export class CentralTradeManager {
 
     const trade = {
       tradeId: `SPD_${now}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-      strategyId: meta.strategyId || `SPREAD_${spreadPlan.presetType}`,
+      strategyId: meta.signalStrategyId || meta.strategyId || `SPREAD_${spreadPlan.presetType}`,
+      signalTier: meta.signalTier || 'NORMAL',
+      signalStrength: meta.signalStrength || '',
       executionMode: this.modeTag,
       structureType: 'SPREAD',
       instrument: spreadPlan.displaySymbol,
