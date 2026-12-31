@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.6.0)
+// js/app.js — Institutional Workstation Controller (v4.6.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -401,7 +401,6 @@ const upstoxWS = new UpstoxV3WebSocketClient({
       state.lastQuoteSource = 'UPSTOX WS V3';
       state.lastLatencyMs = 45;
       patchHeaderLatencyPill();
-  renderExpiryCtsVwapPill();
     }
   },
   onTicks: (feeds, currentTs) => {
@@ -782,7 +781,6 @@ function updateMarketClock() {
   const nowAllowed = isAutoPollPermittedNow();
   if (lastMarketOpenFlag !== null && lastMarketOpenFlag !== nowAllowed) {
     configurePolling();
-  if (state.conn.upstox.state === 'connected') refreshGlobalBrief(false).catch(() => {});
   }
   lastMarketOpenFlag = nowAllowed;
 }
@@ -1120,6 +1118,7 @@ function patchHeaderLatencyPill() {
 }
 
 function syncAutomationControlsUI() {
+  const r = execEngine.riskCfg || {};
   const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
 
@@ -2078,7 +2077,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.0 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.1 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -2142,7 +2141,6 @@ function syncSplitChart(resetView = false) {
     precision: inst?.precision ?? 2, resetView,
     isMarketOpen: Boolean(isDemoActive() || getIndianMarketStatus().isOpen)
   });
-  if (splitChartCtrl?.active) syncSplitChart(false);
 }
 
 async function toggleSplitChartView(forceState = null) {
@@ -2221,6 +2219,7 @@ function syncMainChart(resetView = false) {
     resetView,
     isMarketOpen: Boolean(isDemoActive() || getIndianMarketStatus().isOpen)
   });
+  if (splitChartCtrl?.active) syncSplitChart(false);
 }
 
 // ---------- Global Live Ticker Strip ----------
@@ -2483,6 +2482,7 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
   patchLivePositionsAndKPIsDOM();
   // 5. Patch ONLY the 2 latency/status spans (zero full-settings DOM thrash!)
   patchHeaderLatencyPill();
+  renderExpiryCtsVwapPill();
   const stTxt = document.getElementById('auto-poll-status');
   if (stTxt && Number.isFinite(state.lastLatencyMs)) stTxt.textContent = `${state.lastQuoteSource || 'Live'} · ${state.lastLatencyMs}ms`;
 }
@@ -5871,7 +5871,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.0) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.1) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5884,7 +5884,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.0 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.1 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -7160,7 +7160,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.6.0)',
+    'Complete Operations & User Manual (v4.6.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7170,7 +7170,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8172,7 +8172,7 @@ function updateChartScheduleBadge() {
 
 
 
-// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.0) ----------
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.1) ----------
 function renderExpiryCtsVwapPill() {
   const pill = document.getElementById('dash-ctsvwap-pill');
   if (!pill) return;
@@ -8773,7 +8773,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
@@ -9155,6 +9155,12 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
   await runLiveQuoteTick({ manual: true });
   fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(true); }).catch(() => {});
   configurePolling();
+  if (state.conn.upstox.state === 'connected') refreshGlobalBrief(false).catch(() => {});
   splashCtrl.setProgress(100, 'Workstation Ready');
   setTimeout(() => splashCtrl.hide(), 520);
+}).catch((bootErr) => {
+  console.error('[ST Pro Boot Error]', bootErr);
+  splashCtrl.setProgress(100, `Boot Warning: ${bootErr?.message || 'Recovered'}`);
+  try { renderAll(); } catch (_) {}
+  setTimeout(() => splashCtrl.hide(), 800);
 });

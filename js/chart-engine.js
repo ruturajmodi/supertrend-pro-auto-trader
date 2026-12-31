@@ -788,7 +788,7 @@ export class WorkstationChart {
       minP = this.manualMinP;
       maxP = this.manualMaxP;
     }
-    this._lastBounds = { minP, maxP, priceH };
+    this._lastBounds = { minP, maxP, priceH, padTop };
 
     const yOf = (p) => padTop + ((maxP - p) / (maxP - minP)) * priceH;
     const totalSlots = Math.max(slice.length, slice.length + emptyRightSlots);

@@ -333,7 +333,7 @@ export function simulateSLModel({
  */
 
 function collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, strategyFilter = 'SUPERTREND_PRO_V2') {
-  const stRes = collectSignalsForBacktest(instrument, bars5m, htf, evalCfg, options.strategyFilter || 'SUPERTREND_PRO_V2');
+  const stRes = evaluateSupertrendStrategy(instrument, bars5m, htf, evalCfg);
   const sf = String(strategyFilter || 'SUPERTREND_PRO_V2').toUpperCase();
   if (sf === 'SUPERTREND_PRO_V2') return { signals: stRes.signals, series: stRes.series };
   if (sf === 'ORB_930_935') return { signals: evaluateORB930Strategy(instrument, bars5m, evalCfg).signals, series: stRes.series };
