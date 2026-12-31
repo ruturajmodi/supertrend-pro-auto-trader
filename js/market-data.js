@@ -538,7 +538,7 @@ export function parseTradingViewCSV(csvText) {
   return { source: 'CSV_VALIDATION', bars };
 }
 
-export export function getISTIntradayBucketStart(tsMs, tfMinutes = 5) {
+export function getISTIntradayBucketStart(tsMs, tfMinutes = 5) {
   const IST_OFFSET = 19800000;
   const ist = new Date(tsMs + IST_OFFSET);
   const dayStartUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET;

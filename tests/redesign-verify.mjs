@@ -461,7 +461,7 @@ assert.equal(clean5m[0].time, t0915, 'First bucket must anchor cleanly at 09:15:
 assert.equal(clean5m[0].high, 25115, 'Merged 09:15 bar must preserve real high/low wicks');
 assert.equal(clean5m[1].time, t0915 + 300000, 'Second bucket must snap cleanly to 09:20:00 IST');
 
-// 32. Verify v4.2.1 TradeManager Auto-Healing for Corrupted Cloud `null` Entry/Qty Trades
+// 32. Verify v4.2.2 TradeManager Auto-Healing for Corrupted Cloud `null` Entry/Qty Trades
 const badTrade = {
   tradeId: 'TRD_BAD_NULL', instrument: 'NIFTY_25100PE', underlying: 'NIFTY',
   direction: 'LONG', status: 'OPEN', originalEntry: null, averagePrice: null,
@@ -475,7 +475,7 @@ assert.equal(badTrade.remainingQuantity, 65, 'Healed remainingQuantity must reco
 const liveUpnl = tm.calcUnrealizedPnL(badTrade, 132.9);
 assert.equal(liveUpnl, 650, 'calcUnrealizedPnL must compute real ₹650 P&L on healed trade');
 
-console.log('ALL v4.2.1 REDESIGN TESTS PASSED');
+console.log('ALL v4.2.2 REDESIGN TESTS PASSED');
 
 
 

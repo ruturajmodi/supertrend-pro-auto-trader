@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.2.1" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.2.1" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.2.2" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.2.2" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.2.1) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.2.2) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.2.1</div>
+        <div class="splash-sub">AUTO TRADER · v4.2.2</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -63,7 +63,7 @@
       window.addEventListener('error', function (ev) {
         if (window.__ST_PRO_BOOTED) return;
         var st = document.getElementById('splash-status-text');
-        if (st) st.textContent = 'Boot Error: ' + (ev.message || 'Module load failed — tap to dismiss & reload');
+        var srcLoc = ev.filename ? (' (' + ev.filename.split('/').pop() + ':' + (ev.lineno || 0) + ')') : ''; if (st) st.textContent = 'Boot Error: ' + (ev.message || 'Module load failed') + srcLoc;
       });
       setTimeout(function () {
         if (!window.__ST_PRO_BOOTED) {
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.2.1</span>
+          <span class="num">v4.2.2</span>
         </div>
       </div>
     </aside>
@@ -1975,6 +1975,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.2.1"></script>
+  <script type="module" src="./js/app.js?v=4.2.2"></script>
 </body>
 </html>

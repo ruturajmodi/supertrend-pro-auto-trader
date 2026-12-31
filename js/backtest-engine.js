@@ -10,6 +10,8 @@ import {
   DEFAULT_STRATEGY_CONFIG,
   SL_MODELS,
   evaluateSupertrendStrategy,
+  evaluateORB930Strategy,
+  evaluateVwapPriceActionStrategy,
   computeStopLossForModel
 } from './strategy-supertrend.js';
 import { resampleToHTF } from './market-data.js';

@@ -8,7 +8,8 @@ import {
   calculateSpreadLots,
   checkRiskControls,
   applySpreadAndSlippage,
-  estimateTransactionCosts
+  estimateTransactionCosts,
+  estimateSpreadTransactionCosts
 } from './quantity-risk.js';
 
 const EXEC_STATE_KEY = 'st_pro_exec_state_v3';
