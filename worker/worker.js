@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.6.1):
+// Cloudflare Worker (Production v4.6.2):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -3530,7 +3530,7 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 }
 
 
-/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.1 — Zero Overhead on Cron/Live Ticks!) ---------- */
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.2 — Zero Overhead on Cron/Live Ticks!) ---------- */
 async function handleTelegramWebhook(env, update) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
@@ -3778,7 +3778,7 @@ async function handleTelegramWebhook(env, update) {
     return res;
   }
   await sendTelegram(env, chatId, [
-    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.1)</b>`,
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.2)</b>`,
     `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
     `/open — Live Open Positions (with Book Now buttons)`,
     `/pause · /resume — Pause or Resume Auto-Trading`,
@@ -3808,7 +3808,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.6.1',
+        version: '4.6.2',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

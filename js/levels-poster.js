@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.6.1)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.6.2)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1138,13 +1138,15 @@ export function renderChartWithLevelsCanvas({
   }
   ctx.textAlign = 'center'; ctx.fillStyle = '#94A3B8'; ctx.font = '700 10px "JetBrains Mono", monospace';
   ctx.fillText('SUPERTREND PRO WORKSTATION  ·  CLEAN LEVELS ENGINE  ·  AUTO TELEGRAM BRIEFING', W / 2, H - 14);
-  return canvas;
+  return { canvas, analysis };
 }
 
 export function renderChartWithLevelsPNGBlob(params) {
   return new Promise((resolve, reject) => {
     try {
-      const { canvas, analysis } = renderChartWithLevelsCanvas(params);
+      const rendered = renderChartWithLevelsCanvas(params);
+      const canvas = rendered?.canvas || rendered;
+      const analysis = rendered?.analysis || null;
       canvas.toBlob((blob) => {
         if (blob) resolve({ blob, analysis });
         else reject(new Error('Chart PNG export failed.'));

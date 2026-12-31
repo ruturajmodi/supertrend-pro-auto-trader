@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.6.1)
+// js/app.js — Institutional Workstation Controller (v4.6.2)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -2077,7 +2077,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.1 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.2 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -5871,7 +5871,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.1) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.2) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5884,7 +5884,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.1 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.2 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -7160,7 +7160,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.6.1)',
+    'Complete Operations & User Manual (v4.6.2)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7170,7 +7170,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.2.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8172,7 +8172,7 @@ function updateChartScheduleBadge() {
 
 
 
-// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.1) ----------
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.2) ----------
 function renderExpiryCtsVwapPill() {
   const pill = document.getElementById('dash-ctsvwap-pill');
   if (!pill) return;
@@ -8773,7 +8773,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.2 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
