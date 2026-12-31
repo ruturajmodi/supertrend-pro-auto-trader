@@ -503,7 +503,24 @@ const plockChk = checkRiskControls({
 });
 assert.equal(plockChk.ok, false, 'Daily Profit Shield must block fresh entries once peak profit drops to floor');
 
-console.log('ALL v4.4.0 REDESIGN TESTS PASSED');
+// 35. Verify v4.5.0 Trade Journal Tags/Notes Persistence & Time-of-Day/Strength Heatmaps
+assert.ok(JOURNAL_RULE_TAGS.length >= 6, 'Trade Journal must expose predefined rule tags');
+const jSample = [
+  { status: 'CLOSED', netPnL: 2400, signalTier: 'STRONG', timestamps: { openedAt: Date.UTC(2026, 11, 31, 4, 15, 0) }, journal: { tags: ['FOLLOWED_PLAN'] } },
+  { status: 'CLOSED', netPnL: -900, signalTier: 'NORMAL', timestamps: { openedAt: Date.UTC(2026, 11, 31, 7, 10, 0) }, journal: { tags: ['EXPIRY_CHOP'] } }
+];
+const jBreak = computeJournalBreakdowns(jSample);
+assert.equal(jBreak.byTimeWindow[0].net, 2400, '09:15-10:30 IST window must capture ₹2,400 opening profit');
+assert.equal(jBreak.byStrength.find((x) => x.id === 'STRONG').winPct, 100, 'STRONG bucket must reflect 100% win rate');
+const firstT = tm.trades[0];
+if (firstT) {
+  const jRes = tm.updateTradeJournal(firstT.tradeId, { tags: ['FOLLOWED_PLAN', 'PERFECT_RETEST'], note: 'Clean ORB retest' });
+  assert.equal(jRes.ok, true, 'updateTradeJournal must persist tags & notes onto trade');
+  assert.equal(firstT.journal.tags.length, 2, 'Trade must store deduplicated tags');
+}
+
+console.log('ALL v4.5.0 REDESIGN TESTS PASSED');
+
 
 
 

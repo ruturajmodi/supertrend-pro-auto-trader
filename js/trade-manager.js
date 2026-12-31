@@ -70,6 +70,18 @@ export class CentralTradeManager {
     }
   }
 
+  updateTradeJournal(tradeId, { tags = [], note = '' } = {}) {
+    const trade = this.trades.find((t) => t.tradeId === tradeId);
+    if (!trade) return { ok: false, reason: 'Trade not found.' };
+    const cleanTags = Array.isArray(tags) ? Array.from(new Set(tags.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 8) : [];
+    const cleanNote = String(note || '').trim().slice(0, 500);
+    trade.journal = { tags: cleanTags, note: cleanNote, updatedAt: Date.now() };
+    trade.timestamps = { ...(trade.timestamps || {}), updatedAt: Date.now() };
+    this._log('JOURNAL_UPDATED', trade.tradeId, `Updated journal tags (${cleanTags.length}) & note for ${trade.instrument}.`, { trade });
+    this.persist();
+    return { ok: true, trade };
+  }
+
   getTodayAuthoritativeStats(nowMs = Date.now()) {
     const todayIST = new Date(nowMs + 19800000).toISOString().slice(0, 10);
     let tradesToday = 0, normalTradesToday = 0, realizedPnL = 0, totalCharges = 0, wins = 0, losses = 0;

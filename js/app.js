@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.4.0)
+// js/app.js — Institutional Workstation Controller (v4.5.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -506,6 +506,36 @@ const mainChart = new WorkstationChart(
   document.getElementById('chart-legend')
 );
 mainChart.setIndicatorRecomputer((bars) => computeChartIndicators(bars, getActiveStrategyConfig()));
+mainChart.setTradeLevelDragHandler(({ tradeId, field, lbl, newPrice, isSpot }) => {
+  const tm = activeTM();
+  const trade = tm.trades.find((t) => t.tradeId === tradeId);
+  if (!trade || trade.status === 'CLOSED' || !Number.isFinite(newPrice)) return;
+  const payload = {};
+  if (field === 'rangeLowerSL') {
+    payload.rangeLowerSL = newPrice;
+    payload.rangeUpperSL = trade.spotTracking?.rangeUpperSL;
+  } else if (field === 'rangeUpperSL') {
+    payload.rangeLowerSL = trade.spotTracking?.rangeLowerSL;
+    payload.rangeUpperSL = newPrice;
+  } else {
+    payload[field] = newPrice;
+  }
+  payload.currentSpot = state.marketQuotes.get(trade.underlying)?.ltp ?? state.ltp;
+  payload.currentOptLtp = getTradeMarkPrice(trade);
+  const res = tm.modifyTradeLevels(tradeId, payload);
+  if (!res.ok) {
+    showToast({ type: 'SL_HIT', title: `Cannot Move ${lbl}`, body: res.reason || 'Invalid price level.' });
+    syncMainChart(false);
+    return;
+  }
+  showToast({
+    type: 'SL_TO_COST',
+    title: `${lbl} Updated on Chart`,
+    body: `${trade.instrument} · ${isSpot ? 'Spot' : 'Opt'} ${lbl} → ${newPrice.toFixed(1)}`
+  });
+  renderAll();
+  syncMainChart(false);
+});
 
 function isDemoActive() { return state.workspaceMode === 'DEMO'; }
 function isLiveActive() { return state.workspaceMode === 'LIVE'; }
@@ -2032,6 +2062,97 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.5.0 — 0KB Initial Boot Cost!) ----------
+let _splitCtrlPromise = null;
+let splitChartCtrl = null;
+
+async function ensureSplitChartController() {
+  if (splitChartCtrl) return splitChartCtrl;
+  if (!_splitCtrlPromise) {
+    _splitCtrlPromise = import('./split-chart.js').then(({ SplitChartController }) => {
+      splitChartCtrl = new SplitChartController({
+        containerEl: document.getElementById('split-chart-pane'),
+        canvasEl: document.getElementById('split-chart-canvas'),
+        legendEl: document.getElementById('split-chart-legend'),
+        symSelectEl: document.getElementById('split-chart-sym'),
+        tfGroupEl: document.getElementById('split-chart-tf-group'),
+        recomputeIndicatorsFn: (bars) => computeChartIndicators(bars, getActiveStrategyConfig()),
+        onRequestData: async (sym, tf, reset) => {
+          if (!isDemoActive() && !state.barsBySymbol.has(sym)) {
+            try { await fetchInstrumentData(sym, true, false); } catch (_) {}
+          }
+          syncSplitChart(reset);
+        }
+      });
+      splitChartCtrl.populateSymbols(INSTRUMENT_MASTER.filter((i) => i.category === 'INDEX' || i.category === 'STOCK'), state.activeSymbol);
+      return splitChartCtrl;
+    });
+  }
+  return _splitCtrlPromise;
+}
+
+function syncSplitChart(resetView = false) {
+  if (!splitChartCtrl || !splitChartCtrl.active) return;
+  const sym = splitChartCtrl.symbol || state.activeSymbol;
+  const tf = splitChartCtrl.timeframe || '1m';
+  const cfg = getActiveStrategyConfig();
+  const inst = getInstrumentBySymbol(sym);
+  const trades = activeTM().trades;
+  let bars = [], series = null, cleanLevels = [], orbRange = null, signals = [];
+
+  if (isDemoActive()) {
+    const vis = demoEngine.getVisibleBars();
+    bars = tf === '15m' ? resampleToHTF(vis, 15) : tf === '60m' ? resampleToHTF(vis, 60) : tf === '1d' ? resampleToDaily(vis) : vis;
+    series = computeChartIndicators(bars, cfg);
+    cleanLevels = demoEngine.cleanLevels?.levels || [];
+    signals = demoEngine.lastResult?.signals || [];
+  } else {
+    const cache = state.barsBySymbol.get(sym);
+    const snap = state.scannerRows.get(sym);
+    if (cache) {
+      bars = tf === '1m' ? (cache.bars1m?.length ? cache.bars1m : cache.bars5m)
+        : tf === '5m' ? cache.bars5m
+        : tf === '15m' ? cache.bars15m
+        : tf === '60m' ? cache.bars60m
+        : cache.bars1d;
+      series = bars?.length ? computeChartIndicators(bars, cfg) : null;
+    }
+    cleanLevels = snap?.cleanLevels?.levels || (sym === state.activeSymbol ? (state.cleanLevels?.levels || []) : []);
+    orbRange = snap?.orbRange || (sym === state.activeSymbol ? state.orbRange : null);
+    signals = snap?.signals || (sym === state.activeSymbol ? state.signals : []);
+  }
+  splitChartCtrl.syncData({
+    symbol: sym, timeframe: tf, bars: bars || [], series, cleanLevels, orbRange, signals, trades,
+    precision: inst?.precision ?? 2, resetView,
+    isMarketOpen: Boolean(isDemoActive() || getIndianMarketStatus().isOpen)
+  });
+  if (splitChartCtrl?.active) syncSplitChart(false);
+}
+
+async function toggleSplitChartView(forceState = null) {
+  const wrap = document.getElementById('chart-split-wrap');
+  const btn = document.getElementById('btn-chart-split');
+  if (!wrap) return;
+  const nextOn = forceState !== null ? Boolean(forceState) : !wrap.classList.contains('is-split');
+  if (nextOn) {
+    const ctrl = await ensureSplitChartController();
+    const defaultTf = state.activeTimeframe === '1m' ? '5m' : '1m';
+    wrap.classList.add('is-split');
+    btn?.classList.add('is-active');
+    ctrl.setActive(true, { symbol: state.activeSymbol, timeframe: defaultTf, overlays: uiPrefs.chartOverlays, chartType: uiPrefs.chartType });
+    syncSplitChart(true);
+    setTimeout(() => mainChart.render(), 45);
+  } else {
+    wrap.classList.remove('is-split');
+    btn?.classList.remove('is-active');
+    if (splitChartCtrl) splitChartCtrl.setActive(false);
+    setTimeout(() => mainChart.render(), 45);
+  }
+}
+
+document.getElementById('btn-chart-split')?.addEventListener('click', () => toggleSplitChartView());
+document.getElementById('btn-split-close')?.addEventListener('click', () => toggleSplitChartView(false));
+
 function syncMainChart(resetView = false) {
   let sym = state.activeSymbol;
   let bars = [];
@@ -2300,6 +2421,10 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
       const mktLiveNow = getIndianMarketStatus().isOpen;
       if (mktLiveNow) updateCachedBarsWithLiveTick(state.activeSymbol, actQ.ltp);
       mainChart.updateLiveTick(actQ.ltp, Date.now(), mktLiveNow);
+      if (splitChartCtrl?.active) {
+        const spQ = state.marketQuotes.get(splitChartCtrl.symbol);
+        if (spQ && Number.isFinite(spQ.ltp)) splitChartCtrl.handleLiveTick(splitChartCtrl.symbol, spQ.ltp, mktLiveNow);
+      }
       const clPx = document.getElementById('cl-live-px-val');
       const clTm = document.getElementById('cl-live-tm-val');
       const clDiv = document.getElementById('cl-live-div-px');
@@ -5708,7 +5833,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.4.0) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.5.0) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5718,6 +5843,36 @@ function getFilteredLedgerDays(summary) {
     if (period === 'THIS_MONTH') return d.date.startsWith(curMonth);
     if (cutoffMs > 0) return Date.parse(`${d.date}T12:00:00Z`) >= cutoffMs;
     return true;
+  });
+}
+
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.5.0 — Loads ONLY on Trade Manager Page!) ----------
+let _tradeJournalMod = null;
+async function loadTradeJournalModule() {
+  if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
+  return _tradeJournalMod;
+}
+
+function openTradeJournalModal(trade) {
+  if (!trade || !_tradeJournalMod) return;
+  const bodyHtml = _tradeJournalMod.buildJournalEditorModalHTML(trade);
+  openModal(
+    `Trade Journal — ${trade.instrument}`,
+    bodyHtml,
+    `<button id="btn-j-save" class="btn btn-sm btn-bull">Save to D1</button><button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Cancel</button>`
+  );
+  const tagGroup = document.getElementById('j-tag-group');
+  tagGroup?.querySelectorAll('[data-jtag-toggle]').forEach((b) => {
+    b.onclick = () => b.classList.toggle('on');
+  });
+  document.getElementById('btn-j-save')?.addEventListener('click', () => {
+    const selectedTags = Array.from(document.querySelectorAll('#j-tag-group [data-jtag-toggle].on')).map((el) => el.dataset.jtagToggle);
+    const noteText = document.getElementById('j-note-input')?.value || '';
+    const res = activeTM().updateTradeJournal(trade.tradeId, { tags: selectedTags, note: noteText });
+    if (!res.ok) { alert(res.reason || 'Failed to save note.'); return; }
+    closeModal('modal-generic');
+    showToast({ type: 'NEW_SIGNAL', title: 'Trade Journal Saved', body: `${trade.instrument} · ${selectedTags.length} tag(s) synced to D1.` });
+    renderTradeLedger();
   });
 }
 
@@ -5756,8 +5911,15 @@ function renderTradeLedgerDayDrill(dayObj) {
           <span>${tmStr} IST · Qty ${t.executedQuantity} · ₹${Number(t.originalEntry).toFixed(1)} → ₹${Number(t.exitPrice ?? t.lastMarkedPrice ?? t.originalEntry).toFixed(1)}</span>
           <span>${t.exitReason || 'CLOSED'}${t.charges ? ` · Chg -₹${Math.round(t.charges)}` : ''}</span>
         </div>
+        ${_tradeJournalMod ? _tradeJournalMod.renderTradeJournalBadgesHTML(t) : ''}
       </div>`;
   }).join('');
+  box.querySelectorAll('[data-journal-edit]').forEach((btn) => {
+    btn.onclick = () => {
+      const tr = dayObj.trades.find((x) => x.tradeId === btn.dataset.journalEdit);
+      if (tr) openTradeJournalModal(tr);
+    };
+  });
 }
 
 function renderTradeLedger() {
@@ -5769,6 +5931,23 @@ function renderTradeLedger() {
   const todayStats = tm.getTodayAuthoritativeStats();
   const openTrades = tm.getOpenTrades();
   const liveMtm = openTrades.reduce((s, t) => s + tm.calcUnrealizedPnL(t, getTradeMarkPrice(t)), 0);
+
+  const eqBadge = document.getElementById('ledger-eq-badge');
+  if (eqBadge) {
+    eqBadge.textContent = `${fmtINR(summary.currentEquity + liveMtm)} (${summary.overallNet >= 0 ? '+' : ''}${((summary.overallNet / Math.max(1, startCap)) * 100).toFixed(1)}%)`;
+    eqBadge.className = `badge num ${summary.overallNet >= 0 ? 'b-bull' : 'b-bear'}`;
+  }
+  loadTradeJournalModule().then((jMod) => {
+    if (state.activePage !== 'ledger') return;
+    const eqCanvas = document.getElementById('ledger-equity-canvas');
+    if (eqCanvas) jMod.renderLedgerEquityDrawdownCanvas(eqCanvas, summary);
+    const hmBox = document.getElementById('ledger-journal-heatmaps');
+    if (hmBox) {
+      const filteredClosed = tm.getClosedTrades().filter((t) => stratFilter === 'ALL' || String(t.strategyId || 'SUPERTREND_PRO_V2').toUpperCase() === stratFilter);
+      hmBox.innerHTML = jMod.renderJournalHeatmapsHTML(jMod.computeJournalBreakdowns(filteredClosed));
+    }
+    renderTradeLedgerDayDrill(summary.byDateMap.get(state.ledgerSelectedDay) || null);
+  }).catch(() => {});
 
   const subEl = document.getElementById('ledger-sub-meta');
   if (subEl) {
@@ -6943,7 +7122,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.4.0)',
+    'Complete Operations & User Manual (v4.5.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6953,7 +7132,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.4.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.5.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8388,7 +8567,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.4.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.5.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

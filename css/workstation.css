@@ -2797,3 +2797,69 @@ body.mobile-focus-mode #btn-focus-mode {
   color: var(--accent, #1D4ED8);
   border-color: var(--accent, #1D4ED8);
 }
+
+/* ==================== DESKTOP DUAL-CHART SPLIT VIEW (v4.5.0) ==================== */
+.chart-split-wrap {
+  display: block;
+}
+.chart-split-wrap.is-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  align-items: start;
+}
+.chart-pane-primary, .chart-pane-secondary {
+  min-width: 0;
+}
+.chart-pane-secondary {
+  border-left: 1px solid var(--border-subtle);
+  padding-left: 10px;
+}
+.split-pane-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+#btn-chart-split.is-active {
+  background: var(--accent-soft, rgba(29, 78, 216, 0.12));
+  color: var(--accent, #1D4ED8);
+  border-color: var(--accent, #1D4ED8);
+}
+@media (max-width: 960px) {
+  .split-desktop-only { display: none !important; }
+  .chart-split-wrap.is-split { grid-template-columns: 1fr; }
+  .chart-pane-secondary { border-left: none; padding-left: 0; border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+}
+
+/* ==================== TRADE MANAGER JOURNAL HEATMAP (v4.5.0) ==================== */
+.j-heat-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.j-heat-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.j-heat-tile {
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  padding: 7px 8px;
+}
+.j-heat-tile.is-bull {
+  background: rgba(16, 185, 129, 0.10);
+  border-color: rgba(16, 185, 129, 0.36);
+}
+.j-heat-tile.is-bear {
+  background: rgba(239, 68, 68, 0.09);
+  border-color: rgba(239, 68, 68, 0.34);
+}
+@media (max-width: 640px) {
+  .j-heat-grid-4 { grid-template-columns: repeat(2, 1fr); }
+  .j-heat-grid-3 { grid-template-columns: repeat(3, 1fr); }
+}

@@ -25,6 +25,9 @@ export class WorkstationChart {
     this.chartType = 'candles';
     this.marketOpen = false;
     this._liveCandleCache = new Map(); // `${symbol}|${timeframe}` -> Map<bucketTs, bar>
+    this._tradeDragHandles = []; // [{ tradeId, field, lbl, color, isSpot, x, y, w, h, origVal }]
+    this._activeTradeDrag = null; // { tradeId, field, lbl, color, isSpot, previewPrice }
+    this._onTradeLevelDragCommit = null;
 
     this.overlays = {
       supertrend: true,
@@ -91,6 +94,22 @@ export class WorkstationChart {
 
   setIndicatorRecomputer(fn) {
     this._recomputeIndicators = typeof fn === 'function' ? fn : null;
+  }
+
+  setTradeLevelDragHandler(fn) {
+    this._onTradeLevelDragCommit = typeof fn === 'function' ? fn : null;
+  }
+
+  _hitTradeHandle(x, y, isTouch = false) {
+    if (!this._tradeDragHandles?.length) return null;
+    const pad = isTouch ? 12 : 6;
+    for (let i = this._tradeDragHandles.length - 1; i >= 0; i--) {
+      const h = this._tradeDragHandles[i];
+      if (x >= h.x - pad && x <= h.x + h.w + pad && y >= h.y - pad && y <= h.y + h.h + pad) {
+        return h;
+      }
+    }
+    return null;
   }
 
   _getLiveCacheMap(symbol = this.symbol, timeframe = this.timeframe) {
@@ -419,6 +438,16 @@ export class WorkstationChart {
     const rect = this.canvas.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
+    const hitHandle = this._hitTradeHandle(x, y, isTouch);
+    if (hitHandle && typeof this._onTradeLevelDragCommit === 'function') {
+      this.dragMode = 'trade_level';
+      this._activeTradeDrag = { ...hitHandle, previewPrice: hitHandle.origVal };
+      this.dragStartX = clientX;
+      this.dragStartY = clientY;
+      this.canvas.style.cursor = 'ns-resize';
+      this.render();
+      return;
+    }
     this.dragMode = this._hitZone(x, y, rect, isTouch);
     this.dragStartX = clientX;
     this.dragStartY = clientY;
@@ -439,6 +468,17 @@ export class WorkstationChart {
     const dy = clientY - this.dragStartY;
     const plotW = Math.max(100, rect.width - 92);
 
+    if (this.dragMode === 'trade_level' && this._activeTradeDrag && this._lastBounds && this._lastBounds.priceH > 20) {
+      const yNow = clientY - rect.top;
+      const bnd = this._lastBounds;
+      const ratio = Math.max(-0.08, Math.min(1.08, (yNow - bnd.padTop) / bnd.priceH));
+      const rawPx = bnd.maxP - ratio * (bnd.maxP - bnd.minP);
+      const step = this.precision === 0 ? 1 : 0.05;
+      this._activeTradeDrag.previewPrice = Number((Math.round(rawPx / step) * step).toFixed(this.precision));
+      this.crosshair = { x: clientX - rect.left, y: yNow };
+      this.scheduleRender();
+      return;
+    }
     if (this.dragMode === 'pan') {
       this.rightOffset = this.dragStartOffset + Math.round(dx * (this.visibleCount / plotW));
       this._clampOffset();
@@ -471,6 +511,17 @@ export class WorkstationChart {
   }
 
   _endDrag() {
+    if (this.dragMode === 'trade_level' && this._activeTradeDrag) {
+      const committed = { ...this._activeTradeDrag };
+      this._activeTradeDrag = null;
+      this.dragMode = null;
+      this.canvas.style.cursor = 'crosshair';
+      if (typeof this._onTradeLevelDragCommit === 'function' && Number.isFinite(committed.previewPrice) && Math.abs(committed.previewPrice - committed.origVal) >= 0.05) {
+        this._onTradeLevelDragCommit({ ...committed, newPrice: committed.previewPrice });
+      }
+      this.render();
+      return;
+    }
     if (this.dragMode) {
       this.dragMode = null;
       this.canvas.style.cursor = 'crosshair';
@@ -522,7 +573,8 @@ export class WorkstationChart {
       const y = e.clientY - rect.top;
       const z = this._hitZone(x, y, rect, false);
       this.hoverZone = z;
-      c.style.cursor = z === 'yscale' ? 'ns-resize' : z === 'xscale' ? 'ew-resize' : 'crosshair';
+      const overHandle = Boolean(this._onTradeLevelDragCommit && this._hitTradeHandle(x, y, false));
+      c.style.cursor = overHandle ? 'ns-resize' : (z === 'yscale' ? 'ns-resize' : z === 'xscale' ? 'ew-resize' : 'crosshair');
       this.crosshair = { x, y };
       this.render();
     });
@@ -870,6 +922,7 @@ export class WorkstationChart {
     }
 
     // Active Trade Entry / SL / T1-T3 lines (Spot-Anchored for Index Options & Spreads!)
+    this._tradeDragHandles = [];
     if (this.overlays.trades && this.trades.length) {
       const matchingTrades = this.trades.filter((t) => t.status !== 'CLOSED' && (t.instrument === this.symbol || t.underlying === this.symbol));
       matchingTrades.slice(0, 2).forEach((activeTrade, tIdx) => {
@@ -882,50 +935,81 @@ export class WorkstationChart {
           const st = activeTrade.spotTracking;
           if (isSp && activeTrade.spreadMeta?.bias === 'NEUTRAL') {
             lines = [
-              { lbl: 'IC SPOT', val: st.spotEntry, color: th.accent },
-              { lbl: 'IC LOW SL', val: st.rangeLowerSL, color: th.bear },
-              { lbl: 'IC HIGH SL', val: st.rangeUpperSL, color: th.bear }
+              { lbl: 'IC SPOT', val: st.spotEntry, color: th.accent, field: null },
+              { lbl: 'IC LOW SL', val: st.rangeLowerSL, color: th.bear, field: 'rangeLowerSL' },
+              { lbl: 'IC HIGH SL', val: st.rangeUpperSL, color: th.bear, field: 'rangeUpperSL' }
             ];
           } else {
             lines = [
-              { lbl: `${tagPrefix}ENTRY`, val: st.spotEntry, color: th.accent },
-              { lbl: `${tagPrefix}SL`, val: st.currentSpotSL, color: th.bear },
-              { lbl: `${tagPrefix}T1`, val: st.spotTargets?.t1, color: th.bull },
-              { lbl: `${tagPrefix}T2`, val: st.spotTargets?.t2, color: th.bull },
-              { lbl: `${tagPrefix}T3`, val: st.spotTargets?.t3, color: th.bull }
+              { lbl: `${tagPrefix}ENTRY`, val: st.spotEntry, color: th.accent, field: null },
+              { lbl: `${tagPrefix}SL`, val: st.currentSpotSL, color: th.bear, field: 'spotSL' },
+              { lbl: `${tagPrefix}T1`, val: st.spotTargets?.t1, color: th.bull, field: 'spotT1' },
+              { lbl: `${tagPrefix}T2`, val: st.spotTargets?.t2, color: th.bull, field: 'spotT2' },
+              { lbl: `${tagPrefix}T3`, val: st.spotTargets?.t3, color: th.bull, field: 'spotT3' }
             ];
           }
         } else {
           lines = [
-            { lbl: 'ENTRY', val: activeTrade.originalEntry, color: th.accent },
-            { lbl: 'SL', val: activeTrade.currentSL, color: th.bear },
-            { lbl: 'T1', val: activeTrade.targets?.t1, color: th.bull },
-            { lbl: 'T2', val: activeTrade.targets?.t2, color: th.bull },
-            { lbl: 'T3', val: activeTrade.targets?.t3, color: th.bull }
+            { lbl: 'ENTRY', val: activeTrade.originalEntry, color: th.accent, field: null },
+            { lbl: 'SL', val: activeTrade.currentSL, color: th.bear, field: 'optSL' },
+            { lbl: 'T1', val: activeTrade.targets?.t1, color: th.bull, field: 'optT1' },
+            { lbl: 'T2', val: activeTrade.targets?.t2, color: th.bull, field: 'optT2' },
+            { lbl: 'T3', val: activeTrade.targets?.t3, color: th.bull, field: 'optT3' }
           ];
         }
 
-        const pillOffsetX = tIdx * 66;
+        const pillOffsetX = tIdx * 82;
         lines.forEach((ln) => {
-          if (!Number.isFinite(ln.val) || ln.val < minP || ln.val > maxP) return;
-          const y = Math.round(yOf(ln.val)) + 0.5;
+          const isBeingDragged = Boolean(
+            this._activeTradeDrag &&
+            this._activeTradeDrag.tradeId === activeTrade.tradeId &&
+            this._activeTradeDrag.field === ln.field
+          );
+          const drawVal = isBeingDragged ? this._activeTradeDrag.previewPrice : ln.val;
+          if (!Number.isFinite(drawVal) || drawVal < minP || drawVal > maxP) return;
+          const y = Math.round(yOf(drawVal)) + 0.5;
+          const canDrag = Boolean(ln.field && typeof this._onTradeLevelDragCommit === 'function');
           ctx.save();
           ctx.strokeStyle = ln.color;
-          ctx.lineWidth = ln.lbl.includes('SL') || ln.lbl.includes('ENTRY') ? 1.5 : 1;
-          ctx.setLineDash(ln.lbl.includes('ENTRY') || ln.lbl.includes('SPOT') ? [] : [5, 3]);
+          ctx.lineWidth = isBeingDragged ? 2.4 : (ln.lbl.includes('SL') || ln.lbl.includes('ENTRY') ? 1.5 : 1);
+          ctx.setLineDash(isBeingDragged ? [3, 2] : (ln.lbl.includes('ENTRY') || ln.lbl.includes('SPOT') ? [] : [5, 3]));
           ctx.beginPath();
           ctx.moveTo(padLeft, y);
           ctx.lineTo(padLeft + plotW, y);
           ctx.stroke();
           ctx.setLineDash([]);
-          const pillW = Math.max(48, ln.lbl.length * 6.5 + 10);
-          ctx.fillStyle = ln.color;
-          ctx.fillRect(padLeft + 4 + pillOffsetX, y - 8, pillW, 15);
-          ctx.fillStyle = '#FFFFFF';
+
+          const dispTxt = canDrag ? `⋮ ${ln.lbl} ${drawVal.toFixed(this.precision === 0 ? 0 : 1)}` : ln.lbl;
           ctx.font = '700 9.5px "JetBrains Mono", monospace';
+          const pillW = Math.max(54, ctx.measureText(dispTxt).width + 12);
+          const pillX = padLeft + 4 + pillOffsetX;
+          const pillY = y - 8;
+          ctx.fillStyle = ln.color;
+          ctx.fillRect(pillX, pillY, pillW, 16);
+          if (isBeingDragged) {
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(pillX, pillY, pillW, 16);
+          }
+          ctx.fillStyle = '#FFFFFF';
           ctx.textAlign = 'left';
-          ctx.fillText(ln.lbl, padLeft + 8 + pillOffsetX, y + 3);
+          ctx.fillText(dispTxt, pillX + 5, y + 3);
           ctx.restore();
+
+          if (canDrag) {
+            this._tradeDragHandles.push({
+              tradeId: activeTrade.tradeId,
+              field: ln.field,
+              lbl: ln.lbl,
+              color: ln.color,
+              isSpot: Boolean(useSpot),
+              origVal: ln.val,
+              x: pillX,
+              y: pillY,
+              w: pillW,
+              h: 16
+            });
+          }
         });
       });
     }

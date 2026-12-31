@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.4.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.4.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.5.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.5.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.4.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.5.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.4.0</div>
+        <div class="splash-sub">AUTO TRADER · v4.5.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -215,7 +215,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.4.0</span>
+          <span class="num">v4.5.0</span>
         </div>
       </div>
     </aside>
@@ -324,6 +324,7 @@
                 </select>
               </div>
               <div class="flex">
+                <button class="btn btn-sm btn-ghost split-desktop-only" id="btn-chart-split" title="Desktop Dual-Chart Split View (e.g. 1m ORB + 5m Supertrend)">Split 2×</button>
                 <button class="btn btn-sm btn-ghost" id="btn-chart-yplus" title="Stretch Y-Axis (Taller Candles)">Y+</button>
                 <button class="btn btn-sm btn-ghost" id="btn-chart-yminus" title="Compress Y-Axis">Y−</button>
                 <button class="btn btn-sm btn-ghost" id="btn-chart-autoy" title="Auto-Scale Price Axis">Auto Y</button>
@@ -352,9 +353,32 @@
               <button class="chip-toggle on" data-ov="volume">Vol</button>
             </div>
 
-            <div id="chart-legend" class="chart-legend">Awaiting data...</div>
-            <div class="chart-stage" id="chart-stage">
-              <canvas id="main-chart-canvas"></canvas>
+            <div id="chart-split-wrap" class="chart-split-wrap">
+              <div class="chart-pane-primary">
+                <div id="chart-legend" class="chart-legend">Awaiting data...</div>
+                <div class="chart-stage" id="chart-stage">
+                  <canvas id="main-chart-canvas"></canvas>
+                </div>
+              </div>
+              <div id="split-chart-pane" class="chart-pane-secondary hidden">
+                <div class="split-pane-hdr">
+                  <div class="flex" style="gap:6px;">
+                    <select id="split-chart-sym" class="sel sel-sm num" style="font-weight:700;"></select>
+                    <div class="flex" id="split-chart-tf-group" style="gap:3px;">
+                      <button class="chip-toggle on" data-split-tf="1m">1m</button>
+                      <button class="chip-toggle" data-split-tf="5m">5m</button>
+                      <button class="chip-toggle" data-split-tf="15m">15m</button>
+                      <button class="chip-toggle" data-split-tf="60m">60m</button>
+                      <button class="chip-toggle" data-split-tf="1d">1D</button>
+                    </div>
+                  </div>
+                  <button id="btn-split-close" class="btn btn-sm btn-ghost" title="Close Split View">✕</button>
+                </div>
+                <div id="split-chart-legend" class="chart-legend">Split View ready...</div>
+                <div class="chart-stage" id="split-chart-stage">
+                  <canvas id="split-chart-canvas"></canvas>
+                </div>
+              </div>
             </div>
             <div id="chart-resize-handle" class="chart-resize-handle" title="Drag vertically to resize chart height"></div>
             <div id="dash-rejection" class="muted" style="font-size:11.5px;margin-top:6px;"></div>
@@ -930,6 +954,25 @@
         </div>
 
         <div id="ledger-kpi-strip" class="kpi-strip" style="margin-bottom:12px;"></div>
+
+        <div class="grid-2" style="gap:12px;margin-bottom:12px;align-items:stretch;">
+          <div class="panel" style="margin:0;">
+            <div class="panel-hdr">
+              <span class="panel-title">Cumulative Equity Curve &amp; Max Drawdown</span>
+              <span id="ledger-eq-badge" class="badge b-neutral num">--</span>
+            </div>
+            <div style="position:relative;width:100%;height:215px;">
+              <canvas id="ledger-equity-canvas" style="width:100%;height:100%;display:block;"></canvas>
+            </div>
+          </div>
+          <div class="panel" style="margin:0;">
+            <div class="panel-hdr">
+              <span class="panel-title">Time-of-Day &amp; Strength Performance Heatmap</span>
+              <span class="badge b-accent" style="font-size:10px;">v4.5.0 Pro Journal</span>
+            </div>
+            <div id="ledger-journal-heatmaps"></div>
+          </div>
+        </div>
 
         <div class="grid-2" style="gap:12px;margin-bottom:12px;align-items:start;">
           <!-- Monthly P&L Calendar Heatmap -->
@@ -1651,7 +1694,7 @@
               <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--bull);">
                 <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
                   <strong style="font-size:12px;">🛡️ Smart Risk &amp; Execution Protection Guards (Browser + Cloud 24×7)</strong>
-                  <span class="badge b-bull" style="font-size:10px;">v4.4.0 · 0ms Overhead</span>
+                  <span class="badge b-bull" style="font-size:10px;">v4.5.0 · 0ms Overhead</span>
                 </div>
                 <div class="grid-3" style="gap:8px;margin-bottom:8px;">
                   <div style="display:flex;align-items:flex-end;">
@@ -2136,6 +2179,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.4.0"></script>
+  <script type="module" src="./js/app.js?v=4.5.0"></script>
 </body>
 </html>
