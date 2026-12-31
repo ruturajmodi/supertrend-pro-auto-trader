@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.5.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.5.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.6.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.6.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.5.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.6.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.5.0</div>
+        <div class="splash-sub">AUTO TRADER · v4.6.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -215,7 +215,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.5.0</span>
+          <span class="num">v4.6.0</span>
         </div>
       </div>
     </aside>
@@ -300,6 +300,18 @@
         </div>
 
         <!-- Market Overview Strip (NIFTY 50, BANKNIFTY, FINNIFTY, India VIX, SENSEX) -->
+        <!-- Compact Institutional Pre-Market Brief (GIFT NIFTY Gap / Brent / VIX) & 15:00-15:45 Expiry ctsVwap Tracker -->
+        <div id="dash-global-brief-bar" class="global-brief-bar">
+          <div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;" id="dash-global-brief-items">
+            <span class="badge b-neutral" style="font-size:10px;">GIFT NIFTY Brief</span>
+            <span class="muted" style="font-size:11px;">Tap Refresh for Pre-Market GIFT NIFTY Gap, Brent &amp; India VIX (0ms live tick overhead)</span>
+          </div>
+          <div class="flex" style="gap:6px;align-items:center;">
+            <span id="dash-ctsvwap-pill" class="badge b-warn num hidden" style="font-size:10.5px;"></span>
+            <button id="btn-refresh-global-brief" class="btn btn-sm btn-ghost" style="padding:3px 9px;font-size:11px;">↻ Brief</button>
+          </div>
+        </div>
+
         <div class="market-strip" id="dash-market-overview"></div>
 
         <!-- Main Adjustable Broker Chart + Right Side Panels -->
@@ -968,7 +980,7 @@
           <div class="panel" style="margin:0;">
             <div class="panel-hdr">
               <span class="panel-title">Time-of-Day &amp; Strength Performance Heatmap</span>
-              <span class="badge b-accent" style="font-size:10px;">v4.5.0 Pro Journal</span>
+              <span class="badge b-accent" style="font-size:10px;">v4.6.0 Pro Journal</span>
             </div>
             <div id="ledger-journal-heatmaps"></div>
           </div>
@@ -1120,7 +1132,7 @@
               <label class="field-lbl">Index Spot Instrument</label>
               <select id="bt-symbol" class="sel">
                 <option value="NIFTY">NIFTY (Lot 65)</option>
-                <option value="SENSEX">SENSEX (Lot 20)</option>
+                <option value="SENSEX">SENSEX (Lot 25)</option>
                 <option value="BANKNIFTY">BANKNIFTY (Lot 30)</option>
                 <option value="FINNIFTY">FINNIFTY (Lot 60)</option>
                 <option value="MIDCPNIFTY">MIDCPNIFTY (Lot 120)</option>
@@ -1266,6 +1278,73 @@
                 </tbody>
               </table>
             </div>
+          </div>
+        </div>
+
+        <!-- REAL EXPIRED OPTION HISTORICAL BACKTESTER (Upstox V2 Expired Instruments API · Lazy-Loaded!) -->
+        <div class="panel" style="margin-top:12px;border-left:3px solid var(--accent);">
+          <div class="panel-hdr" style="flex-wrap:wrap;gap:6px;">
+            <div>
+              <span class="panel-title">Real Expired Option Backtester (Actual Historical Option Premiums)</span>
+              <span class="badge b-accent" style="font-size:10px;margin-left:6px;">Upstox Plus API · Lazy Module</span>
+            </div>
+            <div class="flex" style="gap:6px;">
+              <button id="btn-exp-load-expiries" class="btn btn-sm btn-ghost">Load Past Expiries</button>
+              <button id="btn-exp-run" class="btn btn-sm btn-bull">Run Real Option Backtest</button>
+            </div>
+          </div>
+          <div class="grid-4" style="gap:8px;margin-bottom:8px;">
+            <div>
+              <label class="field-lbl">Index Underlying</label>
+              <select id="exp-bt-symbol" class="sel sel-sm">
+                <option value="NIFTY">NIFTY (Lot 65)</option>
+                <option value="SENSEX">SENSEX (Lot 25)</option>
+                <option value="BANKNIFTY">BANKNIFTY (Lot 30)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Expired Contract Expiry</label>
+              <select id="exp-bt-expiry" class="sel sel-sm num">
+                <option value="">Click "Load Past Expiries" first</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Strategy Engine</label>
+              <select id="exp-bt-strategy" class="sel sel-sm">
+                <option value="SUPERTREND_PRO_V2">Supertrend Pro V2 (5m)</option>
+                <option value="ORB_930_935">09:30–09:35 ORB</option>
+                <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+                <option value="HERO_ZERO_EXPIRY">⚡ Hero-Zero 0-DTE</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl">Exit Rule &amp; Lots</label>
+              <div class="flex" style="gap:4px;">
+                <select id="exp-bt-exit" class="sel sel-sm" style="flex:1;">
+                  <option value="PARTIAL_T1_TRAIL">50% T1 + Trail</option>
+                  <option value="BOOK_T1">Book 100% T1</option>
+                  <option value="FULL_TRAIL">Full Trail</option>
+                </select>
+                <input id="exp-bt-lots" type="number" min="1" max="10" value="2" class="inp inp-sm num" style="width:52px;" title="Lots" />
+              </div>
+            </div>
+          </div>
+          <div id="exp-bt-status" class="muted" style="font-size:11.5px;margin-bottom:8px;">
+            Backtests real traded expired ATM CE/PE option OHLC candles from Upstox V2 Expired Instruments API (no Black-Scholes approximation).
+          </div>
+          <div id="exp-bt-kpis" class="kpi-strip" style="margin-bottom:8px;"></div>
+          <div class="table-wrap" style="max-height:260px;overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Entry (IST)</th><th>Dir</th><th>Expired Contract</th><th>Qty</th>
+                  <th>Opt Entry</th><th>Opt Exit</th><th>Pts</th><th>Reason</th><th>Charges</th><th>Real Net ₹</th>
+                </tr>
+              </thead>
+              <tbody id="exp-bt-tbody">
+                <tr><td colspan="10" class="muted">Select a past expiry and click "Run Real Option Backtest".</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -1694,7 +1773,7 @@
               <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--bull);">
                 <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
                   <strong style="font-size:12px;">🛡️ Smart Risk &amp; Execution Protection Guards (Browser + Cloud 24×7)</strong>
-                  <span class="badge b-bull" style="font-size:10px;">v4.5.0 · 0ms Overhead</span>
+                  <span class="badge b-bull" style="font-size:10px;">v4.6.0 · 0ms Overhead</span>
                 </div>
                 <div class="grid-3" style="gap:8px;margin-bottom:8px;">
                   <div style="display:flex;align-items:flex-end;">
@@ -2179,6 +2258,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.5.0"></script>
+  <script type="module" src="./js/app.js?v=4.6.0"></script>
 </body>
 </html>

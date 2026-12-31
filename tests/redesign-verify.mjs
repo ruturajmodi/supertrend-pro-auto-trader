@@ -519,7 +519,18 @@ if (firstT) {
   assert.equal(firstT.journal.tags.length, 2, 'Trade must store deduplicated tags');
 }
 
-console.log('ALL v4.5.0 REDESIGN TESTS PASSED');
+// 36. Verify v4.6.0 On-Demand 5-Level Depth Ladder Renderer & Full Depth Protobuf Decoding
+const depthHtml = renderDepthLadderHTML({
+  source: 'WS FULL', tbq: 45000, tsq: 35000, atp: 124.5, oi: 240000,
+  levels: [
+    { bidP: 128.1, bidQ: 650, askP: 128.4, askQ: 520 },
+    { bidP: 128.0, bidQ: 1300, askP: 128.6, askQ: 910 }
+  ]
+});
+assert.ok(depthHtml.includes('Spread ₹0.30') && depthHtml.includes('Buy 56%') && depthHtml.includes('ATP ₹124.50'), '5-Level depth ladder must render spread %, buy/sell pressure & ATP cleanly');
+
+console.log('ALL v4.6.0 REDESIGN TESTS PASSED');
+
 
 
 

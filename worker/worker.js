@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.5.0):
+// Cloudflare Worker (Production v4.6.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -139,6 +139,47 @@ async function getUpstoxToken(env) {
 }
 
 const UPSTOX_CANDLE_CACHE = new Map(); // cacheKey -> { ts, payload }
+
+let _GLOBAL_BRIEF_CACHE = null; // { ts, data }
+async function fetchUpstoxGlobalBrief(env, force = false) {
+  if (!force && _GLOBAL_BRIEF_CACHE && (Date.now() - _GLOBAL_BRIEF_CACHE.ts) < 60000) {
+    return { ..._GLOBAL_BRIEF_CACHE.data, cached: true };
+  }
+  const token = await getUpstoxToken(env);
+  if (!token) return { ok: false, error: 'Upstox token not configured.' };
+  const keys = ['GLOBAL_INDEX|SGX NIFTY', 'NSE_INDEX|Nifty 50', 'NSE_INDEX|India VIX', 'GLOBAL_INDICATOR|BZUSD'];
+  const batch = await fetchUpstoxBatchLtp(env, keys).catch(() => null);
+  if (!batch) return { ok: false, error: 'Upstox Global/Index batch LTP unavailable.' };
+
+  const gift = batch['GLOBAL_INDEX|SGX NIFTY'] || null;
+  const nifty = batch['NSE_INDEX|Nifty 50'] || null;
+  const vix = batch['NSE_INDEX|India VIX'] || null;
+  const brent = batch['GLOBAL_INDICATOR|BZUSD'] || null;
+
+  const niftyRef = Number(nifty?.prevClose || nifty?.ltp || 0);
+  const giftLtp = Number(gift?.ltp || 0);
+  const gapPts = (giftLtp > 0 && niftyRef > 0) ? Number((giftLtp - niftyRef).toFixed(1)) : null;
+  const gapPct = (gapPts !== null && niftyRef > 0) ? Number(((gapPts / niftyRef) * 100).toFixed(2)) : null;
+  const gapTag = gapPts === null ? 'UNAVAILABLE'
+    : gapPts >= 45 ? 'GAP UP'
+    : gapPts <= -45 ? 'GAP DOWN'
+    : 'FLAT OPEN';
+
+  const data = {
+    ok: true,
+    giftNifty: gift ? { ltp: gift.ltp, prevClose: gift.prevClose, change: gift.change, changePct: gift.changePct } : null,
+    niftySpot: nifty ? { ltp: nifty.ltp, prevClose: nifty.prevClose, change: nifty.change, changePct: nifty.changePct } : null,
+    indiaVix: vix ? { ltp: vix.ltp, changePct: vix.changePct } : null,
+    brentOil: brent ? { ltp: brent.ltp, changePct: brent.changePct } : null,
+    gapPts,
+    gapPct,
+    gapTag,
+    timestamp: Date.now()
+  };
+  _GLOBAL_BRIEF_CACHE = { ts: Date.now(), data };
+  return data;
+}
+
 
 function upstoxHeaders(token) {
   return {
@@ -2378,6 +2419,10 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     try {
       const upTok = await getUpstoxToken(env);
       const futMap = upTok ? await resolveUpstoxNearFuturesMap(env, false).catch(() => null) : null;
+      const gBrief = upTok ? await fetchUpstoxGlobalBrief(env, true).catch(() => null) : null;
+      const giftLine = gBrief?.ok && gBrief.giftNifty
+        ? `GIFT NIFTY: <code>${gBrief.giftNifty.ltp.toFixed(1)} (${gBrief.gapPts >= 0 ? '+' : ''}${gBrief.gapPts} pts · ${gBrief.gapTag})</code>${gBrief.indiaVix ? ` · VIX <code>${gBrief.indiaVix.ltp.toFixed(2)}</code>` : ''}`
+        : '';
       const futKeys = futMap?.contracts ? Object.values(futMap.contracts).map((c) => c.tradingSymbol).slice(0, 4).join(', ') : 'Not cached';
       const symsTxt = (cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']).join(', ');
       const activeStrats = [
@@ -2394,6 +2439,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         `⚙️ <b>Exit: ${cloudCfg.exitRule || 'PARTIAL_T1_TRAIL'} · Limit: ${maxO} Open / ${maxD} Day</b>`,
         `────────────────────`,
         `Strategies: <code>${activeStrats || 'ST V2'}</code>`,
+        ...(giftLine ? [giftLine] : []),
         `Futures: <code>${futKeys}</code>`,
         `Worker: <code>v4.3.0 (D1 OK)</code> · <code>08:50 IST</code> (<code>${dateKey}</code>)`
       ].join('\n');
@@ -3484,7 +3530,7 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 }
 
 
-/* ---------- 2-Way Telegram Bot Webhook Engine (v4.5.0 — Zero Overhead on Cron/Live Ticks!) ---------- */
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.0 — Zero Overhead on Cron/Live Ticks!) ---------- */
 async function handleTelegramWebhook(env, update) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
@@ -3732,7 +3778,7 @@ async function handleTelegramWebhook(env, update) {
     return res;
   }
   await sendTelegram(env, chatId, [
-    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.5.0)</b>`,
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.0)</b>`,
     `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
     `/open — Live Open Positions (with Book Now buttons)`,
     `/pause · /resume — Pause or Resume Auto-Trading`,
@@ -3762,7 +3808,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.5.0',
+        version: '4.6.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -3975,6 +4021,113 @@ export default {
           return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || d?.message || `Upstox WS Authorize HTTP ${r.status}` }), { status: r.status || 502, headers: cors });
         }
         return new Response(JSON.stringify({ ok: true, authorizedRedirectUri: uri, timestamp: Date.now() }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
+
+    if (u.pathname === '/api/upstox/depth' && request.method === 'GET') {
+      const tok = await getUpstoxToken(env);
+      const ikey = (u.searchParams.get('instrument_key') || '').trim();
+      if (!tok) return new Response(JSON.stringify({ ok: false, error: 'Upstox token not configured.' }), { status: 503, headers: cors });
+      if (!ikey) return new Response(JSON.stringify({ ok: false, error: 'Missing instrument_key.' }), { status: 400, headers: cors });
+      try {
+        let r = await fetch(`${UPSTOX_BASE}/v3/market-quote/quotes?instrument_key=${encodeURIComponent(ikey)}`, { headers: upstoxHeaders(tok) });
+        if (!r.ok) {
+          r = await fetch(`${UPSTOX_BASE}/v2/market-quote/quotes?instrument_key=${encodeURIComponent(ikey)}`, { headers: upstoxHeaders(tok) });
+        }
+        const d = await r.json().catch(() => ({}));
+        const firstVal = Object.values(d?.data || {})[0];
+        if (!r.ok || d?.status !== 'success' || !firstVal) {
+          return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || `Depth HTTP ${r.status}` }), { status: 200, headers: cors });
+        }
+        const buys = Array.isArray(firstVal.depth?.buy) ? firstVal.depth.buy : [];
+        const sells = Array.isArray(firstVal.depth?.sell) ? firstVal.depth.sell : [];
+        const levels = [];
+        for (let i = 0; i < 5; i++) {
+          levels.push({
+            bidP: Number(buys[i]?.price) || 0,
+            bidQ: Number(buys[i]?.quantity) || 0,
+            askP: Number(sells[i]?.price) || 0,
+            askQ: Number(sells[i]?.quantity) || 0
+          });
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          ltp: Number(firstVal.last_price) || 0,
+          atp: Number(firstVal.average_price) || 0,
+          oi: Number(firstVal.oi) || 0,
+          tbq: Number(firstVal.total_buy_quantity) || 0,
+          tsq: Number(firstVal.total_sell_quantity) || 0,
+          ctsVwap: Number(firstVal.cts_vwap || firstVal.ctsVwap) || null,
+          levels,
+          timestamp: Date.now()
+        }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
+
+    if (u.pathname === '/api/upstox/global-brief' && request.method === 'GET') {
+      const force = u.searchParams.get('force') === '1';
+      const out = await fetchUpstoxGlobalBrief(env, force);
+      return new Response(JSON.stringify(out), { status: out.ok ? 200 : 503, headers: cors });
+    }
+
+    if (u.pathname === '/api/upstox/expired/expiries' && request.method === 'GET') {
+      const tok = await getUpstoxToken(env);
+      const ikey = (u.searchParams.get('instrument_key') || 'NSE_INDEX|Nifty 50').trim();
+      if (!tok) return new Response(JSON.stringify({ ok: false, error: 'Upstox token not configured.' }), { status: 503, headers: cors });
+      try {
+        const r = await fetch(`${UPSTOX_BASE}/v2/expired-instruments/expiries?instrument_key=${encodeURIComponent(ikey)}`, { headers: upstoxHeaders(tok) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d?.status !== 'success') {
+          return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || `Expired Expiries HTTP ${r.status} (Requires Upstox Plus plan)` }), { status: 200, headers: cors });
+        }
+        const expiries = (Array.isArray(d.data) ? d.data : []).sort().reverse();
+        return new Response(JSON.stringify({ ok: true, expiries }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
+
+    if (u.pathname === '/api/upstox/expired/contracts' && request.method === 'GET') {
+      const tok = await getUpstoxToken(env);
+      const ikey = (u.searchParams.get('instrument_key') || 'NSE_INDEX|Nifty 50').trim();
+      const expDate = (u.searchParams.get('expiry_date') || '').trim();
+      if (!tok) return new Response(JSON.stringify({ ok: false, error: 'Upstox token not configured.' }), { status: 503, headers: cors });
+      if (!expDate) return new Response(JSON.stringify({ ok: false, error: 'Missing expiry_date (YYYY-MM-DD).' }), { status: 400, headers: cors });
+      try {
+        const r = await fetch(`${UPSTOX_BASE}/v2/expired-instruments/option/contract?instrument_key=${encodeURIComponent(ikey)}&expiry_date=${encodeURIComponent(expDate)}`, { headers: upstoxHeaders(tok) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d?.status !== 'success') {
+          return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || `Expired Contracts HTTP ${r.status}` }), { status: 200, headers: cors });
+        }
+        return new Response(JSON.stringify({ ok: true, contracts: Array.isArray(d.data) ? d.data : [] }), { status: 200, headers: cors });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
+      }
+    }
+
+    if (u.pathname === '/api/upstox/expired/candles' && request.method === 'GET') {
+      const tok = await getUpstoxToken(env);
+      const expKey = (u.searchParams.get('expired_key') || '').trim();
+      const interval = (u.searchParams.get('interval') || '1minute').trim();
+      const toDate = (u.searchParams.get('to') || '').trim();
+      const fromDate = (u.searchParams.get('from') || '').trim();
+      if (!tok) return new Response(JSON.stringify({ ok: false, error: 'Upstox token not configured.' }), { status: 503, headers: cors });
+      if (!expKey || !toDate || !fromDate) return new Response(JSON.stringify({ ok: false, error: 'Missing expired_key / from / to.' }), { status: 400, headers: cors });
+      try {
+        const r = await fetch(`${UPSTOX_BASE}/v2/expired-instruments/historical-candle/${encodeURIComponent(expKey)}/${encodeURIComponent(interval)}/${encodeURIComponent(toDate)}/${encodeURIComponent(fromDate)}`, { headers: upstoxHeaders(tok) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d?.status !== 'success' || !Array.isArray(d?.data?.candles)) {
+          return new Response(JSON.stringify({ ok: false, error: d?.errors?.[0]?.message || `Expired Candles HTTP ${r.status}` }), { status: 200, headers: cors });
+        }
+        const bars = d.data.candles
+          .map((row) => ({ time: Date.parse(row[0]), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, oi: Number(row[6]) || 0 }))
+          .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+          .sort((a, b) => a.time - b.time);
+        return new Response(JSON.stringify({ ok: true, bars }), { status: 200, headers: cors });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 502, headers: cors });
       }

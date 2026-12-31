@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.5.0)
+// js/app.js — Institutional Workstation Controller (v4.6.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -179,6 +179,11 @@ const state = {
   marketQuotes: new Map(), // symbol -> { ltp, prevClose, change, changePct, volume, updatedAt, source, tickDir }
   scannerRows: new Map(),  // symbol -> evaluated snapshot
   barsBySymbol: new Map(), // symbol -> { bars5m, bars15m, bars60m, bars1d, fetchedAt, source }
+  ctsVwapBySymbol: new Map(),
+  globalBrief: null,
+  lastUpstoxCandleError: null,
+  ledgerMonthDate: new Date(Date.now() + 19800000).toISOString().slice(0, 7),
+  ledgerSelectedDay: null,
 
   lastResult: null,
   cleanLevels: null,
@@ -396,6 +401,7 @@ const upstoxWS = new UpstoxV3WebSocketClient({
       state.lastQuoteSource = 'UPSTOX WS V3';
       state.lastLatencyMs = 45;
       patchHeaderLatencyPill();
+  renderExpiryCtsVwapPill();
     }
   },
   onTicks: (feeds, currentTs) => {
@@ -419,9 +425,13 @@ const upstoxWS = new UpstoxV3WebSocketClient({
         const change = Number((ltp - prevClose).toFixed(2));
         const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
         const tickDir = Number.isFinite(prev?.ltp) ? (ltp > prev.ltp ? 'up' : ltp < prev.ltp ? 'dn' : null) : null;
+        if (Number.isFinite(ltpc?.ctsVwap) && ltpc.ctsVwap > 0) {
+          state.ctsVwapBySymbol.set(spotSym, { ctsVwap: ltpc.ctsVwap, updatedAt: now });
+        }
         state.marketQuotes.set(spotSym, {
           ...(prev || {}),
           symbol: spotSym, ltp, prevClose, change, changePct, tickDir,
+          ctsVwap: (Number.isFinite(ltpc?.ctsVwap) && ltpc.ctsVwap > 0) ? ltpc.ctsVwap : prev?.ctsVwap,
           updatedAt: now, source: 'UPSTOX WS V3'
         });
         _wsPendingSpotSyms.add(spotSym);
@@ -772,6 +782,7 @@ function updateMarketClock() {
   const nowAllowed = isAutoPollPermittedNow();
   if (lastMarketOpenFlag !== null && lastMarketOpenFlag !== nowAllowed) {
     configurePolling();
+  if (state.conn.upstox.state === 'connected') refreshGlobalBrief(false).catch(() => {});
   }
   lastMarketOpenFlag = nowAllowed;
 }
@@ -815,8 +826,13 @@ function openModal(title, bodyHtml, footerHtml = '') {
   bindModalCloseButtons();
 }
 
+let _activeModalCleanup = null;
 function closeModal(id) {
   document.getElementById(id)?.classList.add('hidden');
+  if (id === 'modal-generic' && typeof _activeModalCleanup === 'function') {
+    try { _activeModalCleanup(); } catch (_) {}
+    _activeModalCleanup = null;
+  }
 }
 
 function bindModalCloseButtons() {
@@ -2062,7 +2078,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.5.0 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.0 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -4685,6 +4701,8 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
         })()}
       </div>
 
+      ${leg.symbolToken && !isDemoActive() ? `<div id="tk-depth-container" class="ticket-depth-box"><div class="muted" style="font-size:11px;text-align:center;">Loading 5-Level Bid/Ask Market Depth…</div></div>` : ''}
+
       <div>
         <label class="field-lbl">Quantity / Lots (1 Lot = ${inst.lotSize} qty)</label>
         <div class="ticket-lot-pills" id="tk-lot-pills">
@@ -4725,6 +4743,26 @@ function openBrokerOptionOrderTicket({ inst, leg, chain, signal = null, directio
       <button class="btn btn-sm btn-bull" id="btn-tk-submit">Place ${modeLabel} Order (BUY ${leg.optionType})</button>
     `
   );
+
+  // Lazy-mount On-Demand 5-Level Bid/Ask Market Depth (subscribes `full` mode ONLY while this modal is open!)
+  if (leg.symbolToken && !isDemoActive() && state.workerUrl) {
+    if (typeof _activeModalCleanup === 'function') { try { _activeModalCleanup(); } catch (_) {} _activeModalCleanup = null; }
+    import('./order-depth.js').then(({ mountOrderTicketDepth }) => {
+      const box = document.getElementById('tk-depth-container');
+      if (!box) return;
+      _activeModalCleanup = mountOrderTicketDepth({
+        containerEl: box,
+        instrumentKey: leg.symbolToken,
+        workerUrl: state.workerUrl,
+        apiSecret: state.workerApiKey,
+        upstoxWS,
+        onSelectPrice: (px) => {
+          const inp = document.getElementById('tk-opt-px');
+          if (inp) { inp.value = px.toFixed(2); computePreview(); }
+        }
+      });
+    }).catch(() => {});
+  }
 
   const computePreview = () => {
     const optPx = Number(document.getElementById('tk-opt-px').value) || leg.ltp;
@@ -5833,7 +5871,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.5.0) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.0) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5846,7 +5884,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.5.0 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.0 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -7122,7 +7160,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.5.0)',
+    'Complete Operations & User Manual (v4.6.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7132,7 +7170,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.5.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8134,6 +8172,174 @@ function updateChartScheduleBadge() {
 
 
 
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.0) ----------
+function renderExpiryCtsVwapPill() {
+  const pill = document.getElementById('dash-ctsvwap-pill');
+  if (!pill) return;
+  const nowMs = Date.now();
+  const ist = new Date(nowMs + 19800000);
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const sym = state.activeSymbol || 'NIFTY';
+  const ctsRec = state.ctsVwapBySymbol.get(sym);
+  const spotLtp = state.marketQuotes.get(sym)?.ltp;
+  const isExp = isSymbolExpiryToday(sym, state.optionChainsBySymbol.get(sym), nowMs);
+  // Show during 15:00-15:45 IST on expiry day (or anytime live ctsVwap is actively streaming)
+  if (ctsRec && Number.isFinite(ctsRec.ctsVwap) && ctsRec.ctsVwap > 0 && (isExp || (mins >= 900 && mins <= 945))) {
+    const drift = Number.isFinite(spotLtp) ? (spotLtp - ctsRec.ctsVwap) : 0;
+    pill.textContent = `0-DTE CTS VWAP ${ctsRec.ctsVwap.toFixed(1)} (${drift >= 0 ? '+' : ''}${drift.toFixed(1)} pts)`;
+    pill.className = `badge num ${Math.abs(drift) >= 15 ? 'b-warn' : 'b-accent'}`;
+  } else {
+    pill.classList.add('hidden');
+  }
+}
+
+function renderGlobalBriefBar(data = state.globalBrief) {
+  const box = document.getElementById('dash-global-brief-items');
+  if (!box) return;
+  renderExpiryCtsVwapPill();
+  if (!data || !data.ok) return;
+  const parts = [];
+  if (data.giftNifty && Number.isFinite(data.giftNifty.ltp)) {
+    const gapCls = data.gapTag === 'GAP UP' ? 'b-bull' : data.gapTag === 'GAP DOWN' ? 'b-bear' : 'b-neutral';
+    const gapStr = data.gapPts != null ? ` ${data.gapPts >= 0 ? '+' : ''}${data.gapPts} pts (${data.gapPct >= 0 ? '+' : ''}${data.gapPct}%)` : '';
+    parts.push(`<span class="badge ${gapCls} num" style="font-size:10.5px;">GIFT NIFTY ${data.giftNifty.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })} · ${data.gapTag}${gapStr}</span>`);
+  }
+  if (data.indiaVix && Number.isFinite(data.indiaVix.ltp)) {
+    parts.push(`<span class="badge b-neutral num" style="font-size:10.5px;">India VIX ${data.indiaVix.ltp.toFixed(2)}</span>`);
+  }
+  if (data.brentOil && Number.isFinite(data.brentOil.ltp)) {
+    parts.push(`<span class="badge b-neutral num" style="font-size:10.5px;">Brent $${data.brentOil.ltp.toFixed(2)}</span>`);
+  }
+  if (parts.length) {
+    parts.push(`<span class="muted num" style="font-size:10px;">${fmtISTTime(data.timestamp || Date.now()).slice(0, 5)} IST</span>`);
+    box.innerHTML = parts.join('');
+  }
+}
+
+async function refreshGlobalBrief(force = false) {
+  if (!state.workerUrl || isDemoActive()) return null;
+  const btn = document.getElementById('btn-refresh-global-brief');
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    const headers = state.workerApiKey ? { 'X-API-Key': state.workerApiKey } : {};
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/upstox/global-brief${force ? '?force=1' : ''}`, { headers, cache: 'no-store' });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      state.globalBrief = d;
+      renderGlobalBriefBar(d);
+      return d;
+    }
+    const box = document.getElementById('dash-global-brief-items');
+    if (box && force) box.innerHTML = `<span class="muted" style="font-size:11px;">Brief unavailable: ${d.error || `HTTP ${res.status}`}</span>`;
+  } catch (err) {
+    const box = document.getElementById('dash-global-brief-items');
+    if (box && force) box.innerHTML = `<span class="muted" style="font-size:11px;">Brief failed: ${err.message}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Brief'; }
+  }
+  return null;
+}
+
+document.getElementById('btn-refresh-global-brief')?.addEventListener('click', () => refreshGlobalBrief(true));
+
+// ---------- Lazy-Loaded Real Expired Option Backtester (Upstox Plus API · 0KB Boot Cost!) ----------
+let _expiredBtMod = null;
+async function loadExpiredBacktestModule() {
+  if (!_expiredBtMod) _expiredBtMod = await import('./expired-backtest.js');
+  return _expiredBtMod;
+}
+
+document.getElementById('btn-exp-load-expiries')?.addEventListener('click', async () => {
+  const statusEl = document.getElementById('exp-bt-status');
+  const selEl = document.getElementById('exp-bt-expiry');
+  const sym = document.getElementById('exp-bt-symbol')?.value || 'NIFTY';
+  const inst = getInstrumentBySymbol(sym);
+  if (!state.workerUrl || !inst?.upstoxKey) {
+    if (statusEl) statusEl.textContent = 'Configure Cloudflare Worker + Upstox token in Settings first.';
+    return;
+  }
+  if (statusEl) statusEl.textContent = `Loading expired ${sym} expiries from Upstox V2…`;
+  try {
+    const mod = await loadExpiredBacktestModule();
+    const list = await mod.fetchExpiredExpiries({ workerUrl: state.workerUrl, instrumentKey: inst.upstoxKey, apiSecret: state.workerApiKey });
+    if (!list.length) {
+      if (statusEl) statusEl.innerHTML = '<span class="warn">No past expiries returned. Note: Upstox Expired Instruments API requires an Upstox Plus plan.</span>';
+      return;
+    }
+    if (selEl) {
+      selEl.innerHTML = list.slice(0, 24).map((d) => `<option value="${d}">${d}</option>`).join('');
+    }
+    if (statusEl) statusEl.innerHTML = `<span class="bull">Loaded ${list.length} past ${sym} expiry date(s). Select an expiry and click <strong>Run Real Option Backtest</strong>.</span>`;
+  } catch (err) {
+    if (statusEl) statusEl.innerHTML = `<span class="bear">${err.message}</span>`;
+  }
+});
+
+document.getElementById('btn-exp-run')?.addEventListener('click', async () => {
+  const statusEl = document.getElementById('exp-bt-status');
+  const kpiEl = document.getElementById('exp-bt-kpis');
+  const tbody = document.getElementById('exp-bt-tbody');
+  const btn = document.getElementById('btn-exp-run');
+  const sym = document.getElementById('exp-bt-symbol')?.value || 'NIFTY';
+  const expDate = document.getElementById('exp-bt-expiry')?.value || '';
+  const stratId = document.getElementById('exp-bt-strategy')?.value || 'SUPERTREND_PRO_V2';
+  const exitRule = document.getElementById('exp-bt-exit')?.value || 'PARTIAL_T1_TRAIL';
+  const lots = Math.max(1, Number(document.getElementById('exp-bt-lots')?.value) || 2);
+  const inst = getInstrumentBySymbol(sym);
+
+  if (!expDate) {
+    if (statusEl) statusEl.innerHTML = '<span class="warn">Click <strong>Load Past Expiries</strong> first to choose an expired contract date.</span>';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Running…'; }
+  try {
+    const mod = await loadExpiredBacktestModule();
+    const res = await mod.runRealExpiredOptionBacktest({
+      workerUrl: state.workerUrl,
+      apiSecret: state.workerApiKey,
+      instrument: inst,
+      expiryDate: expDate,
+      strategyId: stratId,
+      exitRule,
+      lots,
+      riskCfg: activeExec().riskCfg,
+      strategyCfg: getActiveStrategyConfig(),
+      onProgress: (m) => { if (statusEl) statusEl.textContent = m; }
+    });
+    const s = res.summary;
+    if (statusEl) statusEl.innerHTML = `<span class="bull"><strong>Completed Real Option Backtest</strong> · ${sym} (${expDate}) · ${s.total} trade(s) on actual expired Upstox option OHLC candles.</span>`;
+    if (kpiEl) {
+      kpiEl.innerHTML = [
+        { lbl: 'Real Net P&L', val: fmtINR(s.netINR, true), cls: s.netINR >= 0 ? 'bull' : 'bear', sub: `Gross ${fmtINR(s.grossINR, true)} · Chg -₹${Math.round(s.chargesINR)}` },
+        { lbl: 'Win Rate', val: `${s.winPct}%`, cls: s.winPct >= 50 ? 'bull' : 'warn', sub: `${s.wins}W / ${s.losses}L (${s.total} trades)` },
+        { lbl: 'Profit Factor', val: String(s.profitFactor), cls: s.profitFactor >= 1.5 ? 'bull' : 'warn', sub: `${stratId} · ${exitRule}` },
+        { lbl: 'Max Drawdown', val: `-₹${Math.round(s.maxDrawdownINR).toLocaleString('en-IN')}`, cls: s.maxDrawdownINR > 0 ? 'bear' : 'bull', sub: `${lots} lot(s) actual option fills` }
+      ].map((c) => `<div class="kpi-card"><div class="kpi-lbl">${c.lbl}</div><div class="kpi-val num ${c.cls}">${c.val}</div><div class="kpi-sub">${c.sub}</div></div>`).join('');
+    }
+    if (tbody) {
+      tbody.innerHTML = res.trades.length
+        ? res.trades.map((t) => `
+            <tr>
+              <td class="num">${new Date(t.entryTime + 19800000).toISOString().slice(5, 16).replace('T', ' ')}</td>
+              <td><span class="badge ${t.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${t.direction}</span></td>
+              <td class="num"><strong>${t.contract}</strong></td>
+              <td class="num">${t.qty}</td>
+              <td class="num">₹${t.optEntry.toFixed(2)}</td>
+              <td class="num">₹${t.optExit.toFixed(2)}</td>
+              <td class="num ${t.optPts >= 0 ? 'bull' : 'bear'}">${t.optPts >= 0 ? '+' : ''}${t.optPts.toFixed(2)}</td>
+              <td><span class="badge b-neutral">${t.reason}</span></td>
+              <td class="num muted">-₹${Math.round(t.chargesINR)}</td>
+              <td class="num ${t.netINR >= 0 ? 'bull' : 'bear'}" style="font-weight:800;">${fmtINR(t.netINR, true)}</td>
+            </tr>`).join('')
+        : '<tr><td colspan="10" class="muted">No confirmed signals found in the final 5 sessions of that expiry.</td></tr>';
+    }
+  } catch (err) {
+    if (statusEl) statusEl.innerHTML = `<span class="bear">${err.message}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Run Real Option Backtest'; }
+  }
+});
+
 document.getElementById('btn-focus-mode')?.addEventListener('click', () => {
   uiPrefs.mobileFocusMode = !uiPrefs.mobileFocusMode;
   saveUIPrefs();
@@ -8567,7 +8773,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.5.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

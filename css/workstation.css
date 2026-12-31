@@ -2863,3 +2863,86 @@ body.mobile-focus-mode #btn-focus-mode {
   .j-heat-grid-4 { grid-template-columns: repeat(2, 1fr); }
   .j-heat-grid-3 { grid-template-columns: repeat(3, 1fr); }
 }
+
+/* ==================== GLOBAL BRIEF BAR & EXPIRY CTSVWAP (v4.6.0) ==================== */
+.global-brief-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+body.mobile-focus-mode .global-brief-bar {
+  display: none !important;
+}
+
+/* ==================== ON-DEMAND 5-LEVEL ORDER TICKET DEPTH LADDER (v4.6.0) ==================== */
+.ticket-depth-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  padding: 7px 8px;
+  margin: 8px 0;
+}
+.depth-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.depth-cols-hdr {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.depth-cols-hdr span:nth-child(2),
+.depth-cols-hdr span:nth-child(4) { text-align: right; }
+.depth-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-top: 2px;
+}
+.depth-cell {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  background: var(--bg-card, #FFFFFF);
+}
+.depth-cell:hover {
+  outline: 1px solid var(--accent);
+}
+.depth-cell > span { position: relative; z-index: 1; }
+.depth-bg-bar {
+  position: absolute;
+  top: 0; bottom: 0;
+  z-index: 0 !important;
+  pointer-events: none;
+}
+.depth-bg-bar.is-bid { right: 0; background: rgba(16, 185, 129, 0.14); }
+.depth-bg-bar.is-ask { left: 0; background: rgba(239, 68, 68, 0.13); }
+.depth-pressure { margin-top: 6px; }
+.depth-pbar {
+  display: flex;
+  height: 5px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--border-subtle);
+}
+.depth-pbar .is-buy { background: var(--bull, #059669); }
+.depth-pbar .is-sell { background: var(--bear, #DC2626); }
