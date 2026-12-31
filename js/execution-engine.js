@@ -9,7 +9,8 @@ import {
   checkRiskControls,
   applySpreadAndSlippage,
   estimateTransactionCosts,
-  estimateSpreadTransactionCosts
+  estimateSpreadTransactionCosts,
+  evaluateSpreadAndLimitGuard
 } from './quantity-risk.js';
 import { buildTradeEventNotificationMessages } from './levels-poster.js';
 
@@ -259,6 +260,9 @@ export class UnifiedExecutionEngine {
       this.dailyStats.wins = auth.wins;
       this.dailyStats.losses = auth.losses;
       this.dailyStats.overallRealizedNet = auth.overallRealizedNet;
+      this.dailyStats.peakTodayNet = Math.max(Number(this.dailyStats.peakTodayNet || 0), auth.peakTodayNet);
+      this.dailyStats.consecutiveLossesToday = auth.consecutiveLossesToday;
+      this.dailyStats.lastLossClosedAt = auth.lastLossClosedAt;
     }
   }
 
@@ -267,10 +271,10 @@ export class UnifiedExecutionEngine {
     return this.executionMode === 'LIVE' ? this.liveAdapter : this.paperAdapter;
   }
 
-  _emitNotification(type, title, body, eventId = null, telegramHtml = '') {
+  _emitNotification(type, title, body, eventId = null, telegramHtml = '', replyMarkup = null) {
     if (!this.onNotify) return;
     try {
-      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body, telegramHtml, localOnly: this.isDemoIsolated });
+      this.onNotify({ eventId: eventId || `${type}_${Date.now()}`, type, title, body, telegramHtml, replyMarkup, localOnly: this.isDemoIsolated });
     } catch (_) {}
   }
 
@@ -290,7 +294,15 @@ export class UnifiedExecutionEngine {
       mode: this.executionMode,
       ...extra
     });
-    this._emitNotification(type, fmt.title, fmt.body, eventId || `${eventKind}_${trade.tradeId}`, fmt.telegramHtml);
+    let replyMarkup = null;
+    if (trade?.tradeId && trade.status !== 'CLOSED') {
+      if (eventKind === 'ENTRY' || eventKind === 'ENTRY_SPREAD') {
+        replyMarkup = { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${trade.tradeId}` }, { text: '🛡️ SL → Cost', callback_data: `slbe:${trade.tradeId}` }]] };
+      } else if (['T1_PARTIAL', 'T1_TRAIL', 'T2', 'T3_MANUAL', 'HZ_2X', 'HZ_4X'].includes(eventKind)) {
+        replyMarkup = { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${trade.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${trade.tradeId}` }]] };
+      }
+    }
+    this._emitNotification(type, fmt.title, fmt.body, eventId || `${eventKind}_${trade.tradeId}`, fmt.telegramHtml, replyMarkup);
   }
 
   _log(level, action, message, meta = {}) {
@@ -377,7 +389,7 @@ export class UnifiedExecutionEngine {
     }
     if (res.action === 'CLOSED' && res.trade) {
       const t = res.trade;
-      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg);
+      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg, t.underlying === 'SENSEX' ? 'BSE' : 'NSE');
       t.charges = charges;
       t.netPnL = Number((t.realizedPnL - charges).toFixed(2));
       this._ensureTodayStats();
@@ -401,8 +413,36 @@ export class UnifiedExecutionEngine {
   /**
    * Evaluate live Index Spot + live Option Strike LTP for dual Spot-SL/TP option trades.
    */
+  async checkProfitLockGuard(liveUnrealized = 0, getMarkFn = null) {
+    this._ensureTodayStats();
+    if (!this.riskCfg?.profitLockEnabled) return false;
+    const trig = Number(this.riskCfg.profitLockTriggerINR) || 0;
+    const floor = Number(this.riskCfg.profitLockFloorINR) || 0;
+    if (trig <= 0) return false;
+    const curTotal = Number(((this.dailyStats.realizedPnL || 0) + (Number(liveUnrealized) || 0)).toFixed(2));
+    if (curTotal > (this.dailyStats.peakTodayNet || 0)) this.dailyStats.peakTodayNet = curTotal;
+    if (!this.dailyStats.profitLockedToday && (this.dailyStats.peakTodayNet || 0) >= trig && curTotal <= floor) {
+      this.dailyStats.profitLockedToday = true;
+      this.saveConfig();
+      const openList = this.tradeManager.getOpenTrades();
+      for (const t of openList) {
+        const px = typeof getMarkFn === 'function' ? getMarkFn(t) : (t.lastMarkedPrice || t.originalEntry);
+        if (t.structureType === 'SPREAD') await this.exitSpreadPosition(t.tradeId, 'PROFIT_SHIELD_LOCK');
+        else await this.exitPosition(t.tradeId, px, 'PROFIT_SHIELD_LOCK');
+      }
+      this._emitNotification(
+        'DAILY_LOSS_LIMIT',
+        `🛡️ DAILY PROFIT SHIELD TRIGGERED (+₹${Math.round(curTotal)})`,
+        `Peak ₹${Math.round(this.dailyStats.peakTodayNet)} → Floor ₹${Math.round(floor)} locked. Open positions squared off & entries paused for today.`,
+        `PLOCK_${this.dailyStats.date}`
+      );
+      return true;
+    }
+    return false;
+  }
+
   evaluateSpotAndOptionTick(tradeId, spotPrice, optionLtp, tickOpts = {}) {
-    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp, tickOpts);
+    const res = this.tradeManager.updateSpotAndOptionPrice(tradeId, spotPrice, optionLtp, { manualT3Book: Boolean(this.riskCfg?.manualT3Book), ...tickOpts });
     if (!res.ok) return res;
     const lpPart = res.trade?._lastPartial || {};
     if (res.actions?.includes('HZ_2X_FREE_ROLL')) {
@@ -419,9 +459,12 @@ export class UnifiedExecutionEngine {
     if (res.actions?.includes('T2_REACHED_SL_TO_T1')) {
       this._emitFormattedTradeEvent('T2', 'T2', res.trade, { price: optionLtp, spotPrice }, `T2_${tradeId}`);
     }
+    if (res.actions?.includes('T3_REACHED_MANUAL_BOOK')) {
+      this._emitFormattedTradeEvent('T3', 'T3_MANUAL', res.trade, { price: optionLtp, spotPrice }, `T3M_${tradeId}`);
+    }
     if (res.action === 'CLOSED' && res.trade) {
       const t = res.trade;
-      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg);
+      const charges = estimateTransactionCosts(t.originalEntry, t.exitPrice, t.executedQuantity, this.riskCfg, t.underlying === 'SENSEX' ? 'BSE' : 'NSE');
       t.charges = charges;
       t.netPnL = Number((t.realizedPnL - charges).toFixed(2));
       this._ensureTodayStats();
@@ -705,6 +748,11 @@ export class UnifiedExecutionEngine {
     const effectiveRiskCfg = (meta?.overrideLots && meta.overrideLots >= 1)
       ? { ...this.riskCfg, quantityMode: 'FIXED', globalFixedLots: Math.floor(meta.overrideLots) }
       : this.riskCfg;
+    const spGuard = evaluateSpreadAndLimitGuard(optionQuote, this.riskCfg);
+    if (!spGuard.ok) {
+      this._log('WARN', 'SPREAD_GUARD_BLOCK', `${contract.execInstrument.symbol}: ${spGuard.reason}`);
+      return { ok: false, reason: spGuard.reason };
+    }
     const qtyRes = calculateTradeQuantity({
       instrument: contract.execInstrument,
       entryPrice: contract.entryPrice,

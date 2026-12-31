@@ -1,4 +1,4 @@
-// js/upstox-ws.js — Upstox Market Data Feed V3 WebSocket + Pure-JS Protobuf Decoder (v4.3.0)
+// js/upstox-ws.js — Upstox Market Data Feed V3 WebSocket + Pure-JS Protobuf Decoder (v4.4.0)
 // Connects directly to Upstox V3 wss:// using a 1-time authorized URL fetched from our Cloudflare Worker
 // (keeping the Upstox token strictly hidden inside Worker secrets/D1). Falls back cleanly to HTTP polling on disconnect.
 

@@ -166,7 +166,7 @@ export class NotificationManager {
     }
   }
 
-  async notify({ eventId, type, title, body, telegramHtml = '', data = {}, localOnly = false, forceTelegram = false, chatIdOverride = '' }) {
+  async notify({ eventId, type, title, body, telegramHtml = '', replyMarkup = null, pendingSignal = null, data = {}, localOnly = false, forceTelegram = false, chatIdOverride = '' }) {
     if (!NOTIFICATION_EVENTS.includes(type)) return { ok: false, reason: `Unknown event type: ${type}` };
     if (this.prefs.enabledEvents[type] === false) return { ok: false, skipped: true, reason: 'Event disabled by user.' };
 
@@ -216,6 +216,8 @@ export class NotificationManager {
             title,
             body,
             telegramHtml: telegramHtml || '',
+            replyMarkup,
+            pendingSignal,
             telegram: shouldTg ? { chatId: effectiveChatId } : null,
             email: this.prefs.emailEnabled ? { to: this.prefs.emailTo } : null,
             ntfyTopic: this.prefs.ntfyTopic || ''

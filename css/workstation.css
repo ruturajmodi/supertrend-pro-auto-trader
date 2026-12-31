@@ -2775,3 +2775,25 @@ tbody tr:last-child td { border-bottom: none; }
   .ledger-cal-cell { min-height: 46px; padding: 3px; }
   .cal-day-pnl { font-size: 9.5px; }
 }
+
+/* ==================== MOBILE / COMPACT FOCUS MODE (v4.4.0 — Pure CSS, Zero Reflow Cost) ==================== */
+body.mobile-focus-mode .topbar-status-strip,
+body.mobile-focus-mode .mob-conn-strip,
+body.mobile-focus-mode .dash-actions-wrap,
+body.mobile-focus-mode #dash-feed-meta,
+body.mobile-focus-mode .kpi-secondary {
+  display: none !important;
+}
+body.mobile-focus-mode .topbar {
+  min-height: 44px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+body.mobile-focus-mode .page-header {
+  margin-bottom: 6px;
+}
+body.mobile-focus-mode #btn-focus-mode {
+  background: var(--accent-soft, rgba(29, 78, 216, 0.12));
+  color: var(--accent, #1D4ED8);
+  border-color: var(--accent, #1D4ED8);
+}

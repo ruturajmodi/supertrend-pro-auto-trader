@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.3.0)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.4.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -619,6 +619,16 @@ export function buildTradeEventNotificationMessages({
       `────────────────────`,
       `${Number.isFinite(spotPrice) ? `Spot: <code>${Number(spotPrice).toFixed(1)}</code> · ` : ''}Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>`
     ];
+  } else if (eventKind === 'T3_MANUAL') {
+    title = `🏆 T3 HIT (TAP BOOK NOW) · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
+    body = `${strengthTxt} · ${stratShort} · SL Trailed → T2 (${spotSL}) · Tap Book Now to lock profit`;
+    lines = [
+      `🏆 <b>T3 HIT (MANUAL BOOK) · ${inst} @ ₹${pxVal.toFixed(2)}</b>`,
+      `<b>${escHtml(strengthTxt)}</b> · <code>${escHtml(stratShort)}</code> · 🛡️ SL → T2 (${spotSL})`,
+      `📈 <b>Running ${trade.remainingQuantity} Qty · Tap 💰 Book Now or Ride Breakout</b>`,
+      `────────────────────`,
+      `${Number.isFinite(spotPrice) ? `Spot: <code>${Number(spotPrice).toFixed(1)}</code> · ` : ''}Mode: <code>${escHtml(mode)}</code> · <code>${tmStr} IST</code>`
+    ];
   } else if (eventKind === 'T2') {
     title = `🚀 T2 HIT · ${trade.instrument} @ ₹${pxVal.toFixed(2)}`;
     body = `${strengthTxt} · ${stratShort} · SL Trailed → T1 (${spotSL}) · Final T3 ${spotT3}`;
@@ -754,35 +764,62 @@ export function analyzeSessionLevelReactions(sessionBars = [], levels = [], dail
  * Tall Ultra-HD 1280×1120 Crisp WHITE-Background Candlestick Chart PNG with Drawn Clean Levels:
  * - Extra vertical height (`plotH = 738px`) & bold fonts so every candle, level zone & label is crystal-clear on phone!
  */
+function _calcChartEma(vals = [], len = 8) {
+  const out = [];
+  if (!vals.length) return out;
+  const k = 2 / (len + 1);
+  let prev = vals[0];
+  for (let i = 0; i < vals.length; i++) { prev = vals[i] * k + prev * (1 - k); out.push(prev); }
+  return out;
+}
+
+function _calcChartSessionVwap(bars = []) {
+  const out = []; let cpv = 0, cv = 0, ctp = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    if (Number.isFinite(b.mappedVwap) && b.mappedVwap > 0) { out.push(b.mappedVwap); continue; }
+    const tp = (b.high + b.low + b.close) / 3, v = Number(b.volume) || 0;
+    if (v > 0) { cpv += tp * v; cv += v; }
+    ctp += tp;
+    out.push(cv > 0 ? (cpv / cv) : (ctp / (i + 1)));
+  }
+  return out;
+}
+
+function _resolveRightAxisTags(tags = [], minGap = 30, yMin = 0, yMax = 9999) {
+  const ordered = [...tags].sort((a, b) => a.y - b.y);
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = 1; i < ordered.length; i++) {
+      const diff = ordered[i].y - ordered[i - 1].y;
+      if (diff < minGap) {
+        const shift = (minGap - diff) / 2;
+        ordered[i - 1].y = Math.max(yMin, ordered[i - 1].y - shift);
+        ordered[i].y = Math.min(yMax, ordered[i].y + shift);
+      }
+    }
+  }
+  return ordered;
+}
+
 export function renderChartWithLevelsCanvas({
-  phase = 'PRE',
-  symbol = 'NIFTY',
-  name = 'NIFTY 50',
-  exchange = 'NSE',
-  bars5m = [],
-  levels = [],
-  spot = null,
-  prevClose = null,
-  dailyATR = null,
-  sessionDate = '',
-  precision = 2,
-  mode = 'PAPER'
+  phase = 'PRE', symbol = 'NIFTY', name = 'NIFTY 50', exchange = 'NSE',
+  bars5m = [], levels = [], spot = null, prevClose = null, dailyATR = null,
+  sessionDate = '', precision = 2, mode = 'PAPER'
 }) {
   const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
-  // PORTRAIT LAYOUT (Height > Width) so real captured moves, candle wicks & level bounces are huge on mobile!
-  const W = 960;
-  const H = 1480;
+  const W = 960, H = 1420;
   const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
+  canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext('2d');
 
   const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
   const cleanBars = (bars5m || []).filter((b) => Number.isFinite(b?.open) && Number.isFinite(b?.close));
   const uniqueDays = Array.from(new Set(cleanBars.map((b) => getDayIST(b.time)))).sort();
   const targetDay = uniqueDays.length ? uniqueDays[uniqueDays.length - 1] : '';
   let plotBars = targetDay ? cleanBars.filter((b) => getDayIST(b.time) === targetDay) : cleanBars.slice(-78);
   if (plotBars.length < 8) plotBars = cleanBars.slice(-78);
+  if (plotBars.length > 78) plotBars = plotBars.slice(-78);
 
   const lastBar = plotBars[plotBars.length - 1] || null;
   const firstBar = plotBars[0] || null;
@@ -799,332 +836,309 @@ export function renderChartWithLevelsCanvas({
   const sortedLvls = [...(levels || [])].sort((a, b) => b.price - a.price).slice(0, 6);
   const analysis = isPost ? analyzeSessionLevelReactions(plotBars, sortedLvls, dailyATR) : null;
 
-  // 1. Crisp Pure WHITE Background
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, W, H);
-  drawRoundedRect(ctx, 14, 14, W - 28, H - 28, 22);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fill();
-  ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  const ACCENT = isPost ? '#10B981' : '#0284C7';
+  const ACCENT_DARK = isPost ? '#047857' : '#0369A1';
+  const ACCENT_BG = isPost ? '#DCFCE7' : '#E0F2FE';
 
-  // 2. Clean Header Card (Compact stacked portrait header)
-  const hdrX = 28, hdrY = 26, hdrW = W - 56, hdrH = 128;
-  drawRoundedRect(ctx, hdrX, hdrY, hdrW, hdrH, 16);
-  ctx.fillStyle = '#F8FAFC';
-  ctx.fill();
-  ctx.strokeStyle = isPost ? '#10B981' : '#0284C7';
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, W, H);
+  drawRoundedRect(ctx, 10, 10, W - 20, H - 20, 22);
+  ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 2; ctx.stroke();
+  drawRoundedRect(ctx, 12, 12, W - 24, 10, 6); ctx.fillStyle = ACCENT; ctx.fill();
 
-  const phaseLabel = isPost ? 'POST-MARKET  ·  HOW LEVELS WORKED' : 'PRE-MARKET  ·  DRAWN LEVELS CHART';
-  drawRoundedRect(ctx, hdrX + 18, hdrY + 14, isPost ? 344 : 338, 30, 15);
-  ctx.fillStyle = isPost ? '#DCFCE7' : '#E0F2FE';
-  ctx.fill();
-  ctx.strokeStyle = isPost ? '#10B981' : '#0284C7';
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
-  ctx.fillStyle = isPost ? '#047857' : '#0369A1';
-  ctx.font = '800 13.5px Inter, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(phaseLabel, hdrX + 34, hdrY + 34);
+  const hx = 24, hy = 30, hw = W - 48, hh = 134;
+  drawRoundedRect(ctx, hx, hy, hw, hh, 14);
+  ctx.fillStyle = '#F8FAFC'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1.6; ctx.stroke();
+
+  const pillTxt = isPost ? 'POST-MARKET  |  HOW LEVELS WORKED' : 'PRE-MARKET  |  GAMEPLAN & LEVELS';
+  const pillW = isPost ? 326 : 316;
+  drawRoundedRect(ctx, hx + 16, hy + 14, pillW, 28, 14);
+  ctx.fillStyle = ACCENT_BG; ctx.fill(); ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.1; ctx.stroke();
+  ctx.fillStyle = ACCENT_DARK; ctx.font = '800 13px Inter, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(pillTxt, hx + 30, hy + 33);
 
   const dispDate = sessionDate || targetDay || fmtISTDateShort();
+  ctx.textAlign = 'right'; ctx.fillStyle = '#64748B'; ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
+  ctx.fillText(`${dispDate} · ${fmtISTTimeShort()} IST · ALL ${plotBars.length} (5M)`, hx + hw - 16, hy + 32);
+
+  ctx.textAlign = 'left'; ctx.fillStyle = '#0F172A'; ctx.font = '900 30px Inter, sans-serif';
+  ctx.fillText(name || symbol, hx + 16, hy + 78);
+  const nameW = ctx.measureText(name || symbol).width;
+  ctx.fillStyle = '#64748B'; ctx.font = '700 13px "JetBrains Mono", Consolas, monospace';
+  ctx.fillText(`${exchange} · 5 MIN`, hx + 26 + nameW, hy + 77);
+
   ctx.textAlign = 'right';
-  ctx.fillStyle = '#475569';
-  ctx.font = '700 14.5px "JetBrains Mono", Consolas, monospace';
-  ctx.fillText(`${dispDate} · ${fmtISTTimeShort()} IST · ${mode}`, hdrX + hdrW - 18, hdrY + 34);
+  if (isPost) {
+    ctx.fillStyle = dayChg >= 0 ? '#059669' : '#DC2626'; ctx.font = '800 21px "JetBrains Mono", Consolas, monospace';
+    ctx.fillText(`${fmtPx(dayClose, dec)}  ${dayChg >= 0 ? '+' : ''}${dayChg.toFixed(1)} (${dayChg >= 0 ? '+' : ''}${dayChgPct.toFixed(2)}%)`, hx + hw - 16, hy + 78);
+  } else {
+    ctx.fillStyle = ACCENT_DARK; ctx.font = '800 18px "JetBrains Mono", Consolas, monospace';
+    ctx.fillText(`Prev Close ${fmtPx(refPrev, dec)} · ATR ${dailyATR ? Math.round(dailyATR) : '--'}`, hx + hw - 16, hy + 77);
+  }
 
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#0F172A';
-  ctx.font = '900 32px Inter, sans-serif';
-  ctx.fillText(`${name || symbol} · ${exchange} (5m)`, hdrX + 18, hdrY + 82);
+  const slBufPts = dailyATR ? Math.max(15, Math.round(dailyATR * 0.22)) : 35;
+  const r1Chip = sortedLvls.filter((x) => x.price >= refPrev).slice(-1)[0];
+  const s1Chip = sortedLvls.find((x) => x.price < refPrev);
+  const chips = isPost
+    ? [
+        { t: `O ${fmtPx(dayOpen, 0)}  H ${fmtPx(dayHigh, 0)}  L ${fmtPx(dayLow, 0)}  C ${fmtPx(dayClose, 0)}`, bg: '#F1F5F9', fg: '#0F172A' },
+        { t: `TESTED ${analysis?.testedCount ?? 0}/6`, bg: '#DCFCE7', fg: '#047857' },
+        { t: `BOUNCE ${analysis?.bounceCount ?? 0} · BREAK ${analysis?.breakCount ?? 0} · REJECT ${analysis?.rejectCount ?? 0}`, bg: '#E0F2FE', fg: '#0369A1' }
+      ]
+    : [
+        { t: `${sortedLvls.length} LOCKED LEVELS (L1-L6)`, bg: '#F1F5F9', fg: '#0F172A' },
+        { t: `SL BUF: ±${slBufPts} PTS`, bg: '#FEF3C7', fg: '#B45309' },
+        { t: `WATCH: R1 ${r1Chip ? fmtPx(r1Chip.price, 0) : '--'} / S1 ${s1Chip ? fmtPx(s1Chip.price, 0) : '--'}`, bg: '#E0F2FE', fg: '#0369A1' }
+      ];
+  ctx.textAlign = 'left'; ctx.font = '700 11.5px "JetBrains Mono", Consolas, monospace';
+  let cx = hx + 16;
+  for (const ch of chips) {
+    const tw = ctx.measureText(ch.t).width + 18;
+    if (cx + tw > hx + hw - 10) break;
+    drawRoundedRect(ctx, cx, hy + 96, tw, 24, 7);
+    ctx.fillStyle = ch.bg; ctx.fill(); ctx.fillStyle = ch.fg; ctx.fillText(ch.t, cx + 9, hy + 112);
+    cx += tw + 8;
+  }
 
-  const chgColor = dayChg >= 0 ? '#047857' : '#BE123C';
-  ctx.font = '800 16.5px "JetBrains Mono", Consolas, monospace';
-  const statLine = isPost
-    ? `O ${fmtPx(dayOpen, dec)}  H ${fmtPx(dayHigh, dec)}  L ${fmtPx(dayLow, dec)}  C ${fmtPx(dayClose, dec)}  (${dayChg >= 0 ? '+' : ''}${dayChgPct.toFixed(2)}%)`
-    : `Spot Ref ${fmtPx(refSpot, dec)}  ·  Prev Close ${fmtPx(refPrev, dec)}  ·  Daily ATR ${dailyATR ? Math.round(dailyATR) + ' pts' : '--'}`;
-  ctx.fillStyle = isPost ? chgColor : '#0369A1';
-  ctx.fillText(statLine, hdrX + 18, hdrY + 114);
+  const px = 24, py = hy + hh + 14, axisW = 140, pw = W - 48 - axisW, ph = 930;
+  const volH = 112, priceH = ph - volH - 14;
+  drawRoundedRect(ctx, px, py, pw, ph, 12);
+  ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 1.6; ctx.stroke();
 
-  // 3. TALL PORTRAIT Chart Plot (`plotH = 1020px` — huge vertical clarity!)
-  const plotX = 32, plotY = 170, plotW = W - 196, plotH = 1020;
-  drawRoundedRect(ctx, plotX, plotY, plotW, plotH, 14);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fill();
-  ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-
-  const allPrices = [];
-  plotBars.forEach((b) => { allPrices.push(b.high, b.low); });
-  sortedLvls.forEach((lv) => { allPrices.push(lv.high ?? lv.price, lv.low ?? lv.price); });
-  if (Number.isFinite(refSpot) && refSpot > 0) allPrices.push(refSpot);
-
-  let minP = Math.min(...allPrices), maxP = Math.max(...allPrices);
+  const allP = [];
+  plotBars.forEach((b) => { allP.push(b.high, b.low); });
+  sortedLvls.forEach((lv) => { allP.push(lv.high ?? lv.price, lv.low ?? lv.price); });
+  if (Number.isFinite(refPrev) && refPrev > 0) allP.push(refPrev);
+  let minP = Math.min(...allP), maxP = Math.max(...allP);
   if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) { minP = refSpot - 100; maxP = refSpot + 100; }
   const padP = (maxP - minP) * 0.06;
   minP -= padP; maxP += padP;
-  const yOf = (p) => plotY + ((maxP - p) / (maxP - minP)) * plotH;
+  const yOf = (p) => py + 18 + ((maxP - p) / (maxP - minP)) * (priceH - 26);
+
+  const candleAreaW = isPost ? (pw - 24) : Math.round((pw - 24) * 0.80);
+  const leftPad = 12, nBars = Math.max(1, plotBars.length), stepX = candleAreaW / nBars;
+  const xOf = (i) => px + leftPad + (i + 0.5) * stepX;
 
   ctx.save();
-  drawRoundedRect(ctx, plotX, plotY, plotW, plotH, 14);
+  drawRoundedRect(ctx, px, py, pw, ph, 12);
   ctx.clip();
 
-  // Soft Light Grid Lines
-  ctx.strokeStyle = '#E2E8F0';
-  ctx.lineWidth = 1;
-  for (let g = 1; g <= 9; g++) {
-    const gy = Math.round(plotY + (plotH * g) / 10) + 0.5;
-    ctx.beginPath(); ctx.moveTo(plotX, gy); ctx.lineTo(plotX + plotW, gy); ctx.stroke();
+  ctx.strokeStyle = '#EAF0F8'; ctx.lineWidth = 1;
+  for (let g = 1; g < 9; g++) {
+    const gy = Math.round(py + (priceH * g) / 9) + 0.5;
+    ctx.beginPath(); ctx.moveTo(px, gy); ctx.lineTo(px + pw, gy); ctx.stroke();
+  }
+  const volTop = py + priceH + 6;
+  ctx.strokeStyle = '#D8E0EA'; ctx.beginPath(); ctx.moveTo(px, volTop); ctx.lineTo(px + pw, volTop); ctx.stroke();
+
+  ctx.strokeStyle = '#EEF3F9';
+  const timeTicks = [];
+  for (let i = 0; i < nBars; i++) {
+    const m = getMinIST(plotBars[i].time);
+    if (i === 0 || (m % 60 === 15)) {
+      const vx = Math.round(xOf(i)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(vx, py); ctx.lineTo(vx, py + ph); ctx.stroke();
+      const dIst = new Date(plotBars[i].time + 19800000);
+      timeTicks.push({ x: vx, lbl: `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}` });
+    }
   }
 
-  const candleAreaW = isPost ? (plotW - 22) : Math.round(plotW * 0.77);
+  const splitX = px + leftPad + candleAreaW + 6;
   if (!isPost) {
-    const splitX = plotX + candleAreaW + 8;
-    ctx.fillStyle = '#F0F9FF';
-    ctx.fillRect(splitX, plotY, plotW - (splitX - plotX), plotH);
-    ctx.strokeStyle = '#0284C7';
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([6, 5]);
-    ctx.beginPath(); ctx.moveTo(splitX, plotY); ctx.lineTo(splitX, plotY + plotH); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = '#0369A1';
-    ctx.font = '800 13px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('TODAY LEVELS', splitX + (plotX + plotW - splitX) / 2, plotY + 26);
+    ctx.fillStyle = 'rgba(224, 242, 254, 0.34)'; ctx.fillRect(splitX, py, pw - (splitX - px), ph);
+    ctx.strokeStyle = 'rgba(2, 132, 199, 0.85)'; ctx.lineWidth = 1.8; ctx.setLineDash([7, 5]);
+    ctx.beginPath(); ctx.moveTo(splitX, py); ctx.lineTo(splitX, py + ph); ctx.stroke(); ctx.setLineDash([]);
+    const midZ = (splitX + px + pw) / 2;
+    drawRoundedRect(ctx, splitX + 10, py + 12, (px + pw - splitX) - 20, 24, 6);
+    ctx.fillStyle = '#E0F2FE'; ctx.fill(); ctx.strokeStyle = '#0284C7'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#0369A1'; ctx.font = '800 11px Inter, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('TODAY PLAN', midZ, py + 28);
   }
 
-  // Draw 6 Clean Level Bands & Horizontal Lines
-  const refDivider = isPost ? dayOpen : refSpot;
-  sortedLvls.forEach((lv, idx) => {
-    const isRes = lv.price >= refDivider;
-    const yMid = Math.round(yOf(lv.price)) + 0.5;
-    const yTop = yOf(lv.high ?? (lv.price + 8));
-    const yBot = yOf(lv.low ?? (lv.price - 8));
-    const bandH = Math.max(10, yBot - yTop);
+  if (isPost && plotBars.length >= 6) {
+    const orbIdx = plotBars.findIndex((b) => getMinIST(b.time) === 570);
+    if (orbIdx >= 0) {
+      const ob = plotBars[orbIdx];
+      const ox0 = xOf(orbIdx) - stepX * 0.45, ox1 = xOf(orbIdx) + stepX * 0.45;
+      const yOh = yOf(ob.high), yOl = yOf(ob.low);
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.22)'; ctx.fillRect(ox0, yOh, Math.max(8, ox1 - ox0), Math.max(4, yOl - yOh));
+      ctx.strokeStyle = 'rgba(217, 119, 6, 0.85)'; ctx.lineWidth = 1.2; ctx.strokeRect(ox0, yOh, Math.max(8, ox1 - ox0), Math.max(4, yOl - yOh));
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(217, 119, 6, 0.55)';
+      ctx.beginPath(); ctx.moveTo(ox1, yOh); ctx.lineTo(px + pw - 8, yOh); ctx.moveTo(ox1, yOl); ctx.lineTo(px + pw - 8, yOl); ctx.stroke(); ctx.setLineDash([]);
+      drawRoundedRect(ctx, ox0, yOh - 18, 56, 15, 4); ctx.fillStyle = '#FEF3C7'; ctx.fill();
+      ctx.fillStyle = '#B45309'; ctx.font = '800 9.5px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+      ctx.fillText('ORB 9:30', ox0 + 28, yOh - 7);
+    }
+  }
 
-    ctx.fillStyle = isRes ? 'rgba(220, 38, 38, 0.11)' : 'rgba(5, 150, 105, 0.11)';
-    ctx.fillRect(plotX, yTop, plotW, bandH);
-
-    ctx.strokeStyle = isRes ? '#DC2626' : '#059669';
-    ctx.lineWidth = 2.2;
-    ctx.setLineDash(idx === 0 || idx === 5 ? [] : [9, 5]);
-    ctx.beginPath(); ctx.moveTo(plotX, yMid); ctx.lineTo(plotX + plotW, yMid); ctx.stroke();
-    ctx.setLineDash([]);
-
-    const statRow = analysis?.levelStats?.find((s) => s.id === lv.id);
-    const leftTxt = isPost && statRow && statRow.touches > 0
-      ? `${lv.id} · ${statRow.summaryTag}`
-      : `${lv.id} ${isRes ? 'RES' : 'SUP'} (${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)})`;
-    ctx.font = '800 13.5px "JetBrains Mono", Consolas, monospace';
-    const lw = ctx.measureText(leftTxt).width + 16;
-    const ly = Math.max(plotY + 8, yMid - 26);
-    drawRoundedRect(ctx, plotX + 10, ly, lw, 22, 6);
-    ctx.fillStyle = isRes ? 'rgba(255, 241, 242, 0.95)' : 'rgba(236, 253, 245, 0.95)';
-    ctx.fill();
-    ctx.strokeStyle = isRes ? '#FCA5A5' : '#6EE7B7';
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-    ctx.fillStyle = isRes ? '#B91C1C' : '#047857';
-    ctx.textAlign = 'left';
-    ctx.fillText(leftTxt, plotX + 18, ly + 15.5);
+  const dividerRef = isPost ? dayOpen : refPrev;
+  const axisTags = [];
+  sortedLvls.forEach((lv) => {
+    const isRes = lv.price >= dividerRef;
+    const yMid = yOf(lv.price), yHi = yOf(lv.high ?? (lv.price + 6)), yLo = yOf(lv.low ?? (lv.price - 6));
+    const bandCol = isRes ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.13)';
+    const lineCol = isRes ? 'rgba(220, 38, 38, 0.72)' : 'rgba(5, 150, 105, 0.72)';
+    const tagBg = isRes ? '#FEE2E2' : '#D1FAE5', tagFg = isRes ? '#B91C1C' : '#047857';
+    ctx.fillStyle = bandCol; ctx.fillRect(px, yHi, pw, Math.max(4, yLo - yHi));
+    ctx.strokeStyle = lineCol; ctx.lineWidth = 1.6; ctx.setLineDash([8, 5]);
+    ctx.beginPath(); ctx.moveTo(px, Math.round(yMid) + 0.5); ctx.lineTo(px + pw, Math.round(yMid) + 0.5); ctx.stroke(); ctx.setLineDash([]);
+    const shortId = lv.id || (isRes ? 'R' : 'S');
+    drawRoundedRect(ctx, px + 8, yMid - 10, 34, 20, 5); ctx.fillStyle = tagBg; ctx.fill(); ctx.strokeStyle = lineCol; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = tagFg; ctx.font = '800 10.5px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+    ctx.fillText(shortId, px + 25, yMid + 4);
+    axisTags.push({ y: yMid, origY: yMid, text: `${shortId} ${fmtPx(lv.price, 0)}`, bg: tagBg, fg: tagFg, outline: lineCol });
   });
 
-  // Prev Close reference dashed blue line
-  if (Number.isFinite(refPrev) && refPrev >= minP && refPrev <= maxP) {
-    const ry = Math.round(yOf(refPrev)) + 0.5;
-    ctx.strokeStyle = '#0284C7';
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash([5, 5]);
-    ctx.beginPath(); ctx.moveTo(plotX, ry); ctx.lineTo(plotX + plotW, ry); ctx.stroke();
-    ctx.setLineDash([]);
+  if (!isPost && sortedLvls.length >= 4) {
+    const midZ = (splitX + px + pw) / 2;
+    const resLvls = sortedLvls.filter((x) => x.price >= refPrev), supLvls = sortedLvls.filter((x) => x.price < refPrev);
+    const r1 = resLvls[resLvls.length - 1], r2 = resLvls[resLvls.length - 2], s1 = supLvls[0], s2 = supLvls[1];
+    if (r1 && r2) {
+      const y1 = yOf(r1.price) - 10, y2 = yOf(r2.price) + 18;
+      if (y1 - y2 > 28) {
+        ctx.strokeStyle = '#059669'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(midZ, y1); ctx.lineTo(midZ, y2); ctx.stroke();
+        ctx.fillStyle = '#059669'; ctx.beginPath(); ctx.moveTo(midZ, y2 - 8); ctx.lineTo(midZ - 7, y2 + 4); ctx.lineTo(midZ + 7, y2 + 4); ctx.closePath(); ctx.fill();
+        drawRoundedRect(ctx, midZ - 24, (y1 + y2) / 2 - 10, 48, 20, 6); ctx.fillStyle = '#D1FAE5'; ctx.fill(); ctx.strokeStyle = '#059669'; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = '#047857'; ctx.font = '800 10px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('BUY CE', midZ, (y1 + y2) / 2 + 3.5);
+      }
+    }
+    if (s1 && s2) {
+      const y1 = yOf(s1.price) + 10, y2 = yOf(s2.price) - 18;
+      if (y2 - y1 > 28) {
+        ctx.strokeStyle = '#DC2626'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(midZ, y1); ctx.lineTo(midZ, y2); ctx.stroke();
+        ctx.fillStyle = '#DC2626'; ctx.beginPath(); ctx.moveTo(midZ, y2 + 8); ctx.lineTo(midZ - 7, y2 - 4); ctx.lineTo(midZ + 7, y2 - 4); ctx.closePath(); ctx.fill();
+        drawRoundedRect(ctx, midZ - 24, (y1 + y2) / 2 - 10, 48, 20, 6); ctx.fillStyle = '#FEE2E2'; ctx.fill(); ctx.strokeStyle = '#DC2626'; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = '#B91C1C'; ctx.font = '800 10px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('BUY PE', midZ, (y1 + y2) / 2 + 3.5);
+      }
+    }
   }
 
-  // Draw Tall Crisp 5-Minute Candlesticks
-  const nBars = Math.max(1, plotBars.length);
-  const stepX = (candleAreaW - 18) / Math.max(nBars, 12);
-  const bodyW = Math.max(4, Math.min(11, Math.floor(stepX * 0.70)));
-  const xOf = (idx) => plotX + 12 + idx * stepX + stepX * 0.5;
-
-  for (let i = 0; i < plotBars.length; i++) {
-    const b = plotBars[i];
-    const cx = Math.round(xOf(i)) + 0.5;
-    const isUp = b.close >= b.open;
-    const col = isUp ? '#059669' : '#DC2626';
-    const yH = yOf(b.high), yL = yOf(b.low);
-    const yO = yOf(b.open), yC = yOf(b.close);
-    const topY = Math.min(yO, yC);
-    const hBody = Math.max(2.5, Math.abs(yC - yO));
-
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath(); ctx.moveTo(cx, yH); ctx.lineTo(cx, yL); ctx.stroke();
-
-    ctx.fillStyle = col;
-    ctx.fillRect(Math.round(cx - bodyW / 2), Math.round(topY), bodyW, Math.max(2.5, Math.round(hBody)));
+  if (Number.isFinite(refPrev) && refPrev > 0) {
+    const yPdc = yOf(refPrev);
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.72)'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(px, yPdc); ctx.lineTo(px + pw, yPdc); ctx.stroke(); ctx.setLineDash([]);
+    if (!isPost) axisTags.push({ y: yPdc, origY: yPdc, text: `PDC ${fmtPx(refPrev, 1)}`, bg: '#F1F5F9', fg: '#0F172A', outline: '#94A3B8' });
+  }
+  if (isPost) {
+    const yCls = yOf(dayClose);
+    axisTags.push({ y: yCls, origY: yCls, text: `CLS ${fmtPx(dayClose, 0)}`, bg: dayChg >= 0 ? '#059669' : '#DC2626', fg: '#FFFFFF', outline: dayChg >= 0 ? '#059669' : '#DC2626' });
   }
 
-  // Post-Market Reaction Callout Markers on Candles
+  ctx.fillStyle = '#64748B'; ctx.font = '700 10px "JetBrains Mono", monospace'; ctx.textAlign = 'left';
+  const hasVol = plotBars.some((b) => (Number(b.volume) || 0) > 0);
+  ctx.fillText(hasVol ? 'FUTURES / EXCH VOL' : 'RANGE ACTIVITY', px + 10, volTop + 14);
+  const volVals = plotBars.map((b) => hasVol ? (Number(b.volume) || 0) : Math.max(1, b.high - b.low));
+  const maxV = Math.max(1, ...volVals), volBarW = Math.max(2, stepX * 0.62);
+  for (let i = 0; i < nBars; i++) {
+    const xc = xOf(i), vh = Math.max(2, (volVals[i] / maxV) * (volH - 24));
+    ctx.fillStyle = plotBars[i].close >= plotBars[i].open ? 'rgba(16, 185, 129, 0.42)' : 'rgba(239, 68, 68, 0.42)';
+    ctx.fillRect(xc - volBarW / 2, py + ph - 4 - vh, volBarW, vh);
+  }
+
+  const bodyW = Math.max(3, Math.min(10, stepX * 0.64));
+  for (let i = 0; i < nBars; i++) {
+    const b = plotBars[i], xc = Math.round(xOf(i)) + 0.5, col = b.close >= b.open ? '#059669' : '#DC2626';
+    ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(xc, yOf(b.high)); ctx.lineTo(xc, yOf(b.low)); ctx.stroke();
+    const yTop = yOf(Math.max(b.open, b.close)), yBot = yOf(Math.min(b.open, b.close));
+    ctx.fillStyle = col; ctx.fillRect(xc - bodyW / 2, yTop, bodyW, Math.max(2, yBot - yTop));
+  }
+
+  const closes = plotBars.map((b) => b.close);
+  const ema8 = _calcChartEma(closes, 8), ema13 = _calcChartEma(closes, 13), vwap = _calcChartSessionVwap(plotBars);
+  const drawOverlay = (arr, color, lw = 1.8) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    for (let i = 0; i < arr.length; i++) { const xi = xOf(i), yi = yOf(arr[i]); if (i === 0) ctx.moveTo(xi, yi); else ctx.lineTo(xi, yi); }
+    ctx.stroke();
+  };
+  drawOverlay(ema13, '#0891B2', 1.7); drawOverlay(ema8, '#2563EB', 1.9); drawOverlay(vwap, '#7C3AED', 2.0);
+
+  drawRoundedRect(ctx, px + 48, py + 10, 320, 24, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1; ctx.stroke();
+  ctx.font = '700 11px "JetBrains Mono", monospace'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#2563EB'; ctx.fillText('— EMA8', px + 58, py + 26);
+  ctx.fillStyle = '#0891B2'; ctx.fillText('— EMA13', px + 124, py + 26);
+  ctx.fillStyle = '#7C3AED'; ctx.fillText('— VWAP', px + 198, py + 26);
+  ctx.fillStyle = '#64748B'; ctx.fillText(`${nBars}x 5M Bars`, px + 264, py + 26);
+
   if (isPost && analysis?.events?.length) {
-    analysis.events.forEach((ev) => {
-      const cx = xOf(ev.barIdx);
-      const cy = yOf(ev.price);
-      const col = ev.kind === 'BREAKOUT' ? '#0284C7' : ev.kind === 'BREAKDOWN' ? '#D97706' : ev.isBull ? '#059669' : '#DC2626';
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, 10, 0, Math.PI * 2);
-      ctx.fillStyle = ev.isBull ? 'rgba(5, 150, 105, 0.22)' : 'rgba(220, 38, 38, 0.22)';
-      ctx.fill();
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 2.4;
-      ctx.stroke();
-
-      ctx.font = '800 13px "JetBrains Mono", Consolas, monospace';
-      const lblW = ctx.measureText(ev.label).width + 18;
-      const boxX = Math.max(plotX + 6, Math.min(plotX + plotW - lblW - 6, cx - lblW / 2));
-      const boxY = ev.isBull ? Math.min(plotY + plotH - 32, cy + 16) : Math.max(plotY + 8, cy - 40);
-      drawRoundedRect(ctx, boxX, boxY, lblW, 25, 7);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
-      ctx.fillStyle = col;
-      ctx.textAlign = 'center';
-      ctx.fillText(ev.label, boxX + lblW / 2, boxY + 17);
+    analysis.events.slice(0, 4).forEach((ev) => {
+      const idx = Math.max(0, Math.min(nBars - 1, ev.barIndex)), b = plotBars[idx], xp = xOf(idx);
+      const isUpPin = ev.kind === 'REJECT' || ev.kind === 'BREAKOUT', yp = yOf(isUpPin ? b.high : b.low);
+      const fg = ev.kind === 'BOUNCE' ? '#059669' : ev.kind === 'REJECT' ? '#DC2626' : '#0284C7';
+      const bg = ev.kind === 'BOUNCE' ? '#D1FAE5' : ev.kind === 'REJECT' ? '#FEE2E2' : '#E0F2FE';
+      const lbl = `${ev.kind} ${ev.levelId}`;
+      ctx.font = '800 10.5px Inter, sans-serif';
+      const tw = ctx.measureText(lbl).width + 22;
+      const by0 = isUpPin ? Math.max(py + 38, yp - 42) : Math.min(py + priceH - 28, yp + 22);
+      const bx0 = Math.max(px + 8, Math.min(px + pw - tw - 8, xp - tw / 2));
+      ctx.strokeStyle = fg; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(xp, yp + (isUpPin ? -4 : 4)); ctx.lineTo(xp, isUpPin ? (by0 + 20) : by0); ctx.stroke();
+      ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(xp, yp, 3.5, 0, Math.PI * 2); ctx.fill();
+      drawRoundedRect(ctx, bx0, by0, tw, 20, 6); ctx.fillStyle = bg; ctx.fill(); ctx.strokeStyle = fg; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(bx0 + 9, by0 + 10, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.textAlign = 'left'; ctx.fillText(lbl, bx0 + 16, by0 + 13.5);
     });
   }
   ctx.restore();
 
-  // 4. Right Price Axis + Large Bold Colored Level Price Pills
-  const axisX = plotX + plotW + 10;
-  const tagW = W - axisX - 24;
-  ctx.fillStyle = '#475569';
-  ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
-  ctx.textAlign = 'left';
-  for (let g = 0; g <= 10; g++) {
-    const pVal = maxP - ((maxP - minP) * g) / 10;
-    const ty = plotY + (plotH * g) / 10;
-    ctx.fillText(fmtPx(pVal, dec), axisX + 6, ty + 4);
-  }
+  ctx.font = '700 11px "JetBrains Mono", monospace'; ctx.fillStyle = '#64748B'; ctx.textAlign = 'center';
+  timeTicks.forEach((tk) => ctx.fillText(tk.lbl, tk.x, py + ph + 16));
+  if (!isPost) { ctx.fillStyle = ACCENT_DARK; ctx.fillText('TODAY', (splitX + px + pw) / 2, py + ph + 16); }
 
-  const placedYs = [];
-  sortedLvls.forEach((lv) => {
-    const isRes = lv.price >= refDivider;
-    let ty = yOf(lv.price);
-    for (const py of placedYs) { if (Math.abs(ty - py) < 34) ty = py + 34; }
-    ty = Math.max(plotY + 16, Math.min(plotY + plotH - 16, ty));
-    placedYs.push(ty);
-
-    drawRoundedRect(ctx, axisX, ty - 15, tagW, 30, 7);
-    ctx.fillStyle = isRes ? '#DC2626' : '#059669';
-    ctx.fill();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '800 13.5px "JetBrains Mono", Consolas, monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${lv.id} ${fmtPx(lv.price, dec)}`, axisX + tagW / 2, ty + 5);
+  const axisX = px + pw + 8, tagW = axisW - 10;
+  _resolveRightAxisTags(axisTags, 30, py + 16, py + priceH - 16).forEach((t) => {
+    if (Math.abs(t.y - t.origY) > 2) { ctx.strokeStyle = t.outline; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(px + pw, t.origY); ctx.lineTo(axisX, t.y); ctx.stroke(); }
+    drawRoundedRect(ctx, axisX, t.y - 12, tagW, 24, 6); ctx.fillStyle = t.bg; ctx.fill(); ctx.strokeStyle = t.outline; ctx.lineWidth = 1.1; ctx.stroke();
+    ctx.fillStyle = t.fg; ctx.font = '800 11.5px "JetBrains Mono", monospace'; ctx.textAlign = 'left'; ctx.fillText(t.text, axisX + 8, t.y + 4);
   });
 
-  const spotY = Math.max(plotY + 16, Math.min(plotY + plotH - 16, yOf(dayClose)));
-  drawRoundedRect(ctx, axisX, spotY - 15, tagW, 30, 7);
-  ctx.fillStyle = '#0284C7';
-  ctx.fill();
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = '900 13.5px "JetBrains Mono", Consolas, monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(fmtPx(dayClose, dec), axisX + tagW / 2, spotY + 5);
+  const fx = 24, fy = py + ph + 28, fw = W - 48, fh = H - fy - 28;
+  drawRoundedRect(ctx, fx, fy, fw, fh, 14); ctx.fillStyle = '#F8FAFC'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1.6; ctx.stroke();
 
-  // X-Axis Time Labels
-  const timeTicks = Math.min(6, plotBars.length);
-  ctx.fillStyle = '#334155';
-  ctx.font = '700 13.5px "JetBrains Mono", Consolas, monospace';
-  ctx.textAlign = 'center';
-  for (let t = 0; t < timeTicks; t++) {
-    const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, timeTicks - 1)));
-    ctx.fillText(fmtISTTimeShort(plotBars[bi].time, false), xOf(bi), plotY + plotH + 26);
-  }
+  if (!isPost) {
+    ctx.fillStyle = '#0F172A'; ctx.font = '800 13px Inter, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText("TODAY'S LEVEL-TO-LEVEL PLAYBOOK (09:15 - 15:30 IST)", fx + 16, fy + 24);
+    const colW = (fw - 44) / 2;
+    const resL = sortedLvls.filter((x) => x.price >= refPrev), supL = sortedLvls.filter((x) => x.price < refPrev);
+    const r1 = resL[resL.length - 1], r2 = resL[resL.length - 2], r3 = resL[0], s1 = supL[0], s2 = supL[1], s3 = supL[supL.length - 1];
+    drawRoundedRect(ctx, fx + 16, fy + 38, colW, fh - 52, 10); ctx.fillStyle = '#ECFDF5'; ctx.fill(); ctx.strokeStyle = 'rgba(16, 185, 129, 0.7)'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = '#047857'; ctx.font = '800 13px Inter, sans-serif'; ctx.fillText('BULLISH SCENARIOS (CE)', fx + 28, fy + 60);
+    ctx.fillStyle = '#0F172A'; ctx.font = '700 11.5px "JetBrains Mono", monospace';
+    ctx.fillText(`• Breakout > ${r1?.id || 'R1'} (${r1 ? fmtPx(r1.price, 0) : '--'}) + Vol >= 1.2x`, fx + 28, fy + 84);
+    ctx.fillStyle = '#047857'; ctx.fillText(`  T1 ${r2 ? fmtPx(r2.price, 0) : '--'} · T2 ${r3 ? fmtPx(r3.price, 0) : '--'}`, fx + 28, fy + 104);
+    ctx.fillStyle = '#0F172A'; ctx.fillText(`• Demand Bounce @ ${s1?.id || 'S1'} (${s1 ? fmtPx(s1.price, 0) : '--'})`, fx + 28, fy + 132);
+    ctx.fillStyle = '#047857'; ctx.fillText(`  T1 ${fmtPx(refPrev, 0)} (PDC) · T2 ${r1 ? fmtPx(r1.price, 0) : '--'}`, fx + 28, fy + 152);
+    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText(`Suggested SL Buffer: ±${slBufPts} pts (22% ATR)`, fx + 28, fy + 182);
 
-  // 5. Spacious Portrait Bottom Scorecard / Levels Grid (2x3 or 2x2 cards!)
-  const ftrY = plotY + plotH + 42;
-  const ftrH = H - ftrY - 26;
-  drawRoundedRect(ctx, hdrX, ftrY, hdrW, ftrH, 16);
-  ctx.fillStyle = '#F8FAFC';
-  ctx.fill();
-  ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-
-  if (isPost && analysis) {
-    ctx.fillStyle = '#047857';
-    ctx.font = '800 16px Inter, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(
-      `SESSION REVIEW  ·  Tested ${analysis.testedCount}/6  ·  Bounces ${analysis.bounceCount}  ·  Rejections ${analysis.rejectCount}  ·  Breaks ${analysis.breakCount}`,
-      hdrX + 18,
-      ftrY + 34
-    );
-    const activeStats = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 4);
-    if (activeStats.length) {
-      const cols = 2, gapX = 12, gapY = 10;
-      const cw = (hdrW - 36 - gapX) / cols;
-      const ch = 64;
-      activeStats.forEach((st, k) => {
-        const col = k % cols, row = Math.floor(k / cols);
-        const cx = hdrX + 18 + col * (cw + gapX);
-        const cy = ftrY + 50 + row * (ch + gapY);
-        drawRoundedRect(ctx, cx, cy, cw, ch, 10);
-        const goodHold = st.bounces > 0 || st.rejections > 0;
-        ctx.fillStyle = goodHold ? '#ECFDF5' : '#E0F2FE';
-        ctx.fill();
-        ctx.strokeStyle = goodHold ? '#10B981' : '#0284C7';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-        ctx.fillStyle = '#0F172A';
-        ctx.font = '800 14.5px "JetBrains Mono", Consolas, monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`${st.id}  (${fmtPx(st.price, dec)})`, cx + 14, cy + 26);
-        ctx.fillStyle = goodHold ? '#047857' : '#0369A1';
-        ctx.font = '700 13.5px Inter, sans-serif';
-        ctx.fillText(st.summaryTag, cx + 14, cy + 49);
-      });
-    } else {
-      ctx.fillStyle = '#475569';
-      ctx.font = '600 15px Inter, sans-serif';
-      ctx.fillText('Session stayed range-bound between inner levels without outer zone test.', hdrX + 18, ftrY + 78);
-    }
+    const rx = fx + 28 + colW;
+    drawRoundedRect(ctx, rx, fy + 38, colW, fh - 52, 10); ctx.fillStyle = '#FEF2F2'; ctx.fill(); ctx.strokeStyle = 'rgba(239, 68, 68, 0.7)'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = '#B91C1C'; ctx.font = '800 13px Inter, sans-serif'; ctx.fillText('BEARISH SCENARIOS (PE)', rx + 12, fy + 60);
+    ctx.fillStyle = '#0F172A'; ctx.font = '700 11.5px "JetBrains Mono", monospace';
+    ctx.fillText(`• Breakdown < ${s1?.id || 'S1'} (${s1 ? fmtPx(s1.price, 0) : '--'}) + Vol >= 1.2x`, rx + 12, fy + 84);
+    ctx.fillStyle = '#B91C1C'; ctx.fillText(`  T1 ${s2 ? fmtPx(s2.price, 0) : '--'} · T2 ${s3 ? fmtPx(s3.price, 0) : '--'}`, rx + 12, fy + 104);
+    ctx.fillStyle = '#0F172A'; ctx.fillText(`• Supply Reject @ ${r1?.id || 'R1'} (${r1 ? fmtPx(r1.price, 0) : '--'})`, rx + 12, fy + 132);
+    ctx.fillStyle = '#B91C1C'; ctx.fillText(`  T1 ${fmtPx(refPrev, 0)} (PDC) · T2 ${s1 ? fmtPx(s1.price, 0) : '--'}`, rx + 12, fy + 152);
+    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText('ORB 1m Window: 09:30–09:35 (Wick Retest)', rx + 12, fy + 182);
   } else {
-    ctx.fillStyle = '#0369A1';
-    ctx.font = '800 16px Inter, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('LOCKED PRE-MARKET LEVELS (RED = RESISTANCE  ·  GREEN = SUPPORT)', hdrX + 18, ftrY + 34);
-    const cols = 3, gapX = 12, gapY = 10;
-    const cw = (hdrW - 36 - gapX * 2) / cols;
-    const ch = 64;
-    sortedLvls.forEach((lv, k) => {
-      const isRes = lv.price >= refDivider;
-      const col = k % cols, row = Math.floor(k / cols);
-      const cx = hdrX + 18 + col * (cw + gapX);
-      const cy = ftrY + 50 + row * (ch + gapY);
-      drawRoundedRect(ctx, cx, cy, cw, ch, 10);
-      ctx.fillStyle = isRes ? '#FFF1F2' : '#ECFDF5';
-      ctx.fill();
-      ctx.strokeStyle = isRes ? '#FCA5A5' : '#6EE7B7';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.fillStyle = isRes ? '#B91C1C' : '#047857';
-      ctx.font = '900 16.5px "JetBrains Mono", Consolas, monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${lv.id}  ${fmtPx(lv.price, dec)}`, cx + cw / 2, cy + 28);
-      ctx.fillStyle = '#475569';
-      ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
-      ctx.fillText(`${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)}`, cx + cw / 2, cy + 50);
+    ctx.fillStyle = '#0F172A'; ctx.font = '800 13px Inter, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText('LOCKED LEVEL REACTION SCORECARD (HOW EACH LEVEL PERFORMED)', fx + 16, fy + 24);
+    const stats = (analysis?.levelStats || []).slice(0, 6);
+    const cw = (fw - 52) / 3, ch = 76;
+    stats.forEach((st, idx) => {
+      const rI = Math.floor(idx / 3), cI = idx % 3, bx = fx + 16 + cI * (cw + 10), by = fy + 38 + rI * (ch + 10);
+      drawRoundedRect(ctx, bx, by, cw, ch, 9); ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = '#0F172A'; ctx.font = '800 12px "JetBrains Mono", monospace'; ctx.fillText(`${st.id} · ${fmtPx(st.price, 0)}`, bx + 10, by + 20);
+      const tested = st.touches > 0;
+      const tagBg = !tested ? '#F1F5F9' : (st.bounces > 0 ? '#D1FAE5' : st.rejections > 0 ? '#FEE2E2' : '#E0F2FE');
+      const tagFg = !tested ? '#64748B' : (st.bounces > 0 ? '#047857' : st.rejections > 0 ? '#B91C1C' : '#0369A1');
+      drawRoundedRect(ctx, bx + 10, by + 28, cw - 20, 20, 5); ctx.fillStyle = tagBg; ctx.fill();
+      ctx.fillStyle = tagFg; ctx.font = '800 10.5px Inter, sans-serif'; ctx.fillText(tested ? (st.summaryTag || 'TESTED').slice(0, 24) : 'UNTESTED', bx + 16, by + 41.5);
+      ctx.fillStyle = '#64748B'; ctx.font = '600 10px Inter, sans-serif'; ctx.fillText(tested ? `${st.touches} touch(es) · Max ${Math.round(st.maxMovePts || 0)} pts` : 'Outside active range', bx + 10, by + 64);
     });
   }
-
-  return { canvas, analysis };
+  ctx.textAlign = 'center'; ctx.fillStyle = '#94A3B8'; ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillText('SUPERTREND PRO WORKSTATION  ·  CLEAN LEVELS ENGINE  ·  AUTO TELEGRAM BRIEFING', W / 2, H - 14);
+  return canvas;
 }
 
 export function renderChartWithLevelsPNGBlob(params) {

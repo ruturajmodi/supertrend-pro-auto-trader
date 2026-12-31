@@ -487,7 +487,24 @@ const entMsg = buildTradeEventNotificationMessages({
 });
 assert.ok(entMsg.telegramHtml.includes('STRONG (6/6)') && entMsg.telegramHtml.includes('ORB 1m') && entMsg.telegramHtml.includes('ENTERED BUY'), 'Entry alert must display Trade Strength & Strategy in top lines');
 
-console.log('ALL v4.3.0 REDESIGN TESTS PASSED');
+// 34. Verify v4.4.0 Jan 2027 F&O Lots + Daily Profit Shield + Cooldown + Bid-Ask Spread Guard
+assert.equal(getInstrumentBySymbol('HDFCBANK').foLotSize, 750, 'HDFCBANK Jan 2027 F&O lot must be 750');
+assert.equal(getInstrumentBySymbol('INFY').foLotSize, 500, 'INFY Jan 2027 F&O lot must be 500');
+assert.equal(getInstrumentBySymbol('TCS').foLotSize, 250, 'TCS Jan 2027 F&O lot must be 250');
+const wideSp = evaluateSpreadAndLimitGuard({ bid: 100, ask: 106, ltp: 103 }, { spreadGuardEnabled: true, maxSpreadPct: 2.5, maxSpreadINR: 3.5 });
+assert.equal(wideSp.ok, false, 'Bid-Ask spread guard must block wide ₹6 / 5.8% option spreads');
+const tightSp = evaluateSpreadAndLimitGuard({ bid: 100, ask: 101, ltp: 100.5 }, { spreadGuardEnabled: true, maxSpreadPct: 2.5, maxSpreadINR: 3.5, smartLimitBufferINR: 0.5 });
+assert.equal(tightSp.ok, true, 'Tight ₹1 spread must pass with smart limit cap');
+assert.equal(tightSp.limitCap, 101.5, 'Smart limit cap must equal Ask + ₹0.50');
+const plockChk = checkRiskControls({
+  instrument: getInstrumentBySymbol('NIFTY'), strategyId: 'ORB_930_935', requiredCapital: 10000, estMaxLoss: 1500,
+  openTrades: [], dailyStats: { tradesToday: 2, realizedPnL: 2800, peakTodayNet: 5400 },
+  riskCfg: { ...DEFAULT_RISK_CONFIG, profitLockEnabled: true, profitLockTriggerINR: 5000, profitLockFloorINR: 3000 }
+});
+assert.equal(plockChk.ok, false, 'Daily Profit Shield must block fresh entries once peak profit drops to floor');
+
+console.log('ALL v4.4.0 REDESIGN TESTS PASSED');
+
 
 
 

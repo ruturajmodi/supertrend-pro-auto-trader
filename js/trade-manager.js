@@ -74,6 +74,7 @@ export class CentralTradeManager {
     const todayIST = new Date(nowMs + 19800000).toISOString().slice(0, 10);
     let tradesToday = 0, normalTradesToday = 0, realizedPnL = 0, totalCharges = 0, wins = 0, losses = 0;
     let overallRealizedNet = 0, overallGross = 0, overallCharges = 0;
+    const todayClosedAsc = [];
 
     for (const t of this.trades) {
       const openDay = t.timestamps?.openedAt ? new Date(t.timestamps.openedAt + 19800000).toISOString().slice(0, 10) : '';
@@ -86,25 +87,30 @@ export class CentralTradeManager {
         const net = Number(t.netPnL ?? t.realizedPnL ?? 0) || 0;
         const gross = Number(t.realizedPnL ?? net) || 0;
         const chg = Number(t.charges || 0) || 0;
-        overallRealizedNet += net;
-        overallGross += gross;
-        overallCharges += chg;
+        overallRealizedNet += net; overallGross += gross; overallCharges += chg;
         if (closeDay === todayIST) {
-          realizedPnL += net;
-          totalCharges += chg;
-          if (net > 0) wins++;
-          else if (net < 0) losses++;
+          realizedPnL += net; totalCharges += chg;
+          if (net > 0) wins++; else if (net < 0) losses++;
+          todayClosedAsc.push({ ts: t.timestamps?.closedAt || 0, net });
         }
       }
     }
+
+    todayClosedAsc.sort((a, b) => a.ts - b.ts);
+    let runNet = 0, peakTodayNet = 0, consecutiveLossesToday = 0, lastLossClosedAt = 0;
+    for (const item of todayClosedAsc) {
+      runNet += item.net;
+      if (runNet > peakTodayNet) peakTodayNet = runNet;
+      if (item.net < 0) { consecutiveLossesToday++; lastLossClosedAt = item.ts; }
+      else if (item.net > 0) { consecutiveLossesToday = 0; }
+    }
+
     return {
-      date: todayIST,
-      tradesToday,
-      normalTradesToday,
+      date: todayIST, tradesToday, normalTradesToday,
       realizedPnL: Number(realizedPnL.toFixed(2)),
-      totalCharges: Number(totalCharges.toFixed(2)),
-      wins,
-      losses,
+      peakTodayNet: Number(peakTodayNet.toFixed(2)),
+      consecutiveLossesToday, lastLossClosedAt,
+      totalCharges: Number(totalCharges.toFixed(2)), wins, losses,
       overallRealizedNet: Number(overallRealizedNet.toFixed(2)),
       overallGross: Number(overallGross.toFixed(2)),
       overallCharges: Number(overallCharges.toFixed(2))
@@ -545,8 +551,19 @@ export class CentralTradeManager {
 
     const spotT3Hit = isSpotLong ? spotPrice >= st.spotTargets.t3 : spotPrice <= st.spotTargets.t3;
     if (spotT3Hit) {
-      trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true; trade.achievedMilestones.t3 = true;
-      return this._closeTrade(trade, exitOptPx, 'SPOT_T3_TARGET');
+      if (opts.manualT3Book) {
+        if (!trade.achievedMilestones.t3) {
+          trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true; trade.achievedMilestones.t3 = true;
+          st.currentSpotSL = isSpotLong ? Math.max(st.currentSpotSL, st.spotTargets.t2) : Math.min(st.currentSpotSL, st.spotTargets.t2);
+          trade.currentSL = Math.max(trade.currentSL, trade.targets.t2);
+          trade.timestamps.updatedAt = Date.now();
+          actions.push('T3_REACHED_MANUAL_BOOK');
+          this._log('T3_TRAIL', trade.tradeId, `Spot T3 (${st.spotTargets.t3}) hit — Manual T3 Book ON. SL trailed tightly to T2 (${st.currentSpotSL}).`, { trade });
+        }
+      } else {
+        trade.achievedMilestones.t1 = true; trade.achievedMilestones.t2 = true; trade.achievedMilestones.t3 = true;
+        return this._closeTrade(trade, exitOptPx, 'SPOT_T3_TARGET');
+      }
     }
 
     const spotT2Hit = isSpotLong ? spotPrice >= st.spotTargets.t2 : spotPrice <= st.spotTargets.t2;

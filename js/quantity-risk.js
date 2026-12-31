@@ -19,8 +19,20 @@ export const DEFAULT_RISK_CONFIG = Object.freeze({
   instrumentOverrides: {},
   brokeragePerOrder: 20,
   sttAndTaxesPct: 0.0015,
+  bseOptExchTxnPct: 0.000355,
+  nseOptExchTxnPct: 0.0003503,
   spreadBps: 5,
-  slippageBps: 5
+  slippageBps: 5,
+  profitLockEnabled: true,
+  profitLockTriggerINR: 5000,
+  profitLockFloorINR: 3000,
+  cooldownAfterLosses: 2,
+  cooldownMinutes: 30,
+  spreadGuardEnabled: true,
+  maxSpreadPct: 2.5,
+  maxSpreadINR: 3.5,
+  smartLimitBufferINR: 0.5,
+  manualT3Book: false
 });
 
 export function resolveQuantityPolicy(riskCfg, instrument, strategyId) {
@@ -36,11 +48,37 @@ export function resolveQuantityPolicy(riskCfg, instrument, strategyId) {
   return { ...base, ...catOv, ...stratOv, ...instOv };
 }
 
-export function estimateTransactionCosts(entryPrice, exitPrice, quantity, riskCfg) {
+export function estimateTransactionCosts(entryPrice, exitPrice, quantity, riskCfg, exchange = 'NSE') {
   const turnover = (entryPrice + exitPrice) * quantity;
+  const sellTurnover = exitPrice * quantity;
   const brokerage = (riskCfg.brokeragePerOrder ?? 20) * 2;
-  const taxes = turnover * (riskCfg.sttAndTaxesPct ?? 0.0015);
-  return Number((brokerage + taxes).toFixed(2));
+  const isBse = String(exchange || '').toUpperCase().startsWith('B');
+  const exchTxnRate = isBse ? (riskCfg.bseOptExchTxnPct ?? 0.000355) : (riskCfg.nseOptExchTxnPct ?? 0.0003503);
+  const stt = sellTurnover * (riskCfg.sttAndTaxesPct ?? 0.0015);
+  const exchTxn = turnover * exchTxnRate;
+  const gst = (brokerage + exchTxn) * 0.18;
+  return Number((brokerage + stt + exchTxn + gst).toFixed(2));
+}
+
+export function evaluateSpreadAndLimitGuard(quote = null, riskCfg = {}) {
+  const cfg = { ...DEFAULT_RISK_CONFIG, ...riskCfg };
+  if (!cfg.spreadGuardEnabled || !quote) return { ok: true, limitCap: null };
+  const bid = Number(quote.bid ?? quote.bestBid ?? NaN);
+  const ask = Number(quote.ask ?? quote.bestAsk ?? NaN);
+  const refPx = Number(quote.premium ?? quote.ltp ?? NaN);
+  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0 || ask < bid) {
+    const cap = Number.isFinite(refPx) && refPx > 0 ? Number((refPx + (Number(cfg.smartLimitBufferINR) || 0.5)).toFixed(2)) : null;
+    return { ok: true, limitCap: cap };
+  }
+  const spreadRs = Number((ask - bid).toFixed(2));
+  const mid = (ask + bid) / 2;
+  const spreadPct = mid > 0 ? Number(((spreadRs / mid) * 100).toFixed(2)) : 0;
+  const maxPct = Number(cfg.maxSpreadPct) || 2.5;
+  const maxRs = Number(cfg.maxSpreadINR) || 3.5;
+  if (spreadRs > maxRs && spreadPct > maxPct) {
+    return { ok: false, spreadRs, spreadPct, reason: `Wide Bid-Ask spread blocked (₹${spreadRs} / ${spreadPct}% > limit ₹${maxRs} & ${maxPct}%).` };
+  }
+  return { ok: true, spreadRs, spreadPct, limitCap: Number((ask + (Number(cfg.smartLimitBufferINR) || 0.5)).toFixed(2)) };
 }
 
 export function applySpreadAndSlippage(price, side, riskCfg) {
@@ -169,6 +207,22 @@ export function checkRiskControls({
   }
   if (dailyStats.realizedPnL <= -Math.abs(cfg.maxDailyLoss)) {
     return { ok: false, reason: `Max daily loss limit breached (Rs ${dailyStats.realizedPnL.toFixed(2)} <= -Rs ${cfg.maxDailyLoss}).` };
+  }
+  if (cfg.profitLockEnabled && Number(cfg.profitLockTriggerINR) > 0) {
+    const peakNet = Number(dailyStats.peakTodayNet ?? dailyStats.realizedPnL ?? 0);
+    const curNet = Number(dailyStats.realizedPnL ?? 0);
+    const floorNet = Number(cfg.profitLockFloorINR ?? 0);
+    if (dailyStats.profitLockedToday || (peakNet >= Number(cfg.profitLockTriggerINR) && curNet <= floorNet)) {
+      return { ok: false, reason: `Daily Profit Shield active (Peak ₹${Math.round(peakNet)} → Floor ₹${Math.round(floorNet)} protected).` };
+    }
+  }
+  const cdLosses = Math.max(0, Number(cfg.cooldownAfterLosses) || 0);
+  const cdMins = Math.max(0, Number(cfg.cooldownMinutes) || 0);
+  if (cdLosses > 0 && cdMins > 0 && Number(dailyStats.consecutiveLossesToday || 0) >= cdLosses && Number(dailyStats.lastLossClosedAt || 0) > 0) {
+    const elapsedMin = (Date.now() - Number(dailyStats.lastLossClosedAt)) / 60000;
+    if (elapsedMin < cdMins) {
+      return { ok: false, reason: `Cooldown active after ${dailyStats.consecutiveLossesToday} consecutive losses (${Math.ceil(cdMins - elapsedMin)}m remaining).` };
+    }
   }
   if (openTrades.length >= cfg.maxOpenPositions) {
     return { ok: false, reason: `Max open positions limit reached (${openTrades.length}/${cfg.maxOpenPositions}).` };

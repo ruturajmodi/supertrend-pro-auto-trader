@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.3.0):
+// Cloudflare Worker (Production v4.4.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -225,17 +225,39 @@ async function sendNtfyPush(topic, title, body, priority = 'high') {
   }
 }
 
-async function sendTelegram(env, chatId, text) {
+async function sendTelegram(env, chatId, text, replyMarkup = null) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   const targetChat = String(chatId || env?.TELEGRAM_CHAT_ID || '').trim();
   if (!token || !targetChat) return { ok: false, reason: 'Telegram TELEGRAM_BOT_TOKEN secret or Chat ID not configured.' };
+  const bodyObj = { chat_id: targetChat, text, parse_mode: 'HTML', disable_web_page_preview: true };
+  if (replyMarkup && typeof replyMarkup === 'object') bodyObj.reply_markup = replyMarkup;
   const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: targetChat, text, parse_mode: 'HTML', disable_web_page_preview: true })
+    body: JSON.stringify(bodyObj)
   });
   const d = await res.json().catch(() => ({}));
   return { ok: Boolean(res.ok && d.ok), status: res.status, error: d.description || null, messageId: d.result?.message_id || null };
+}
+
+async function answerTelegramCallback(env, callbackQueryId, text = '', showAlert = false) {
+  const token = env?.TELEGRAM_BOT_TOKEN;
+  if (!token || !callbackQueryId) return;
+  await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text: String(text || '').slice(0, 190), show_alert: Boolean(showAlert) })
+  }).catch(() => {});
+}
+
+async function editTelegramReplyMarkup(env, chatId, messageId, replyMarkup = null) {
+  const token = env?.TELEGRAM_BOT_TOKEN;
+  if (!token || !chatId || !messageId) return;
+  await fetch(`https://api.telegram.org/bot${token}/editMessageReplyMarkup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, reply_markup: replyMarkup || { inline_keyboard: [] } })
+  }).catch(() => {});
 }
 
 
@@ -396,7 +418,21 @@ function _createCanvasBuf(W, H) {
       cx += charW;
     }
   };
-  return { buf, fillRect, strokeRect, hLine, vLine, drawDiamond, drawText };
+  const drawLine = (x0, y0, x1, y1, r, g, b, a = 255) => {
+    let ix0 = Math.round(x0), iy0 = Math.round(y0), ix1 = Math.round(x1), iy1 = Math.round(y1);
+    const dx = Math.abs(ix1 - ix0), dy = Math.abs(iy1 - iy0);
+    const sx = ix0 < ix1 ? 1 : -1, sy = iy0 < iy1 ? 1 : -1;
+    let err = dx - dy;
+    for (let guard = 0; guard < 2000; guard++) {
+      blendPx(ix0, iy0, r, g, b, a);
+      blendPx(ix0, iy0 + 1, r, g, b, Math.round(a * 0.7));
+      if (ix0 === ix1 && iy0 === iy1) break;
+      const e2 = 2 * err;
+      if (e2 > -dy) { err -= dy; ix0 += sx; }
+      if (e2 < dx) { err += dx; iy0 += sy; }
+    }
+  };
+  return { buf, fillRect, strokeRect, hLine, vLine, drawLine, drawDiamond, drawText };
 }
 
 /**
@@ -524,20 +560,19 @@ function analyzeSessionLevelReactionsCloud(sessionBars = [], levels = [], dailyA
 
 async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null }) {
   const isPost = phase === 'POST';
-  const W = 840, H = 1320;
+  const W = 900, H = 1380;
   const g = _createCanvasBuf(W, H);
 
   g.fillRect(0, 0, W, H, 255, 255, 255, 255);
-  g.strokeRect(10, 10, W - 20, H - 20, 203, 213, 225, 255);
+  g.strokeRect(8, 8, W - 16, H - 16, 203, 213, 225, 255);
+  g.fillRect(10, 10, W - 20, 8, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
 
-  g.fillRect(22, 22, W - 44, 102, 248, 250, 252, 255);
-  g.strokeRect(22, 22, W - 44, 102, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
-
-  const badgeTxt = isPost ? 'POST-MARKET REVIEW' : 'PRE-MARKET LEVELS';
-  g.drawText(`${symbol} - ${badgeTxt}`, 36, 34, isPost ? 4 : 3, isPost ? 120 : 105, isPost ? 87 : 161, 2, 'left');
-  g.drawText(`${dateStr} | 5M`, W - 36, 38, 71, 85, 105, 1, 'right');
+  const hX = 20, hY = 26, hW = W - 40, hH = 114;
+  g.fillRect(hX, hY, hW, hH, 248, 250, 252, 255);
+  g.strokeRect(hX, hY, hW, hH, 226, 232, 240, 255);
 
   const plotBars = bars5m.slice(-78);
+  const nBars = Math.max(1, plotBars.length);
   const lastB = plotBars[plotBars.length - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
   const firstB = plotBars[0] || lastB;
   const dayHigh = plotBars.length ? Math.max(...plotBars.map((b) => b.high)) : lastB.close;
@@ -545,131 +580,200 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   const chg = lastB.close - (prevClose || firstB.open);
   const chgPct = (prevClose || firstB.open) > 0 ? (chg / (prevClose || firstB.open)) * 100 : 0;
 
-  const subHdr = isPost
-    ? `O ${Math.round(firstB.open)}  H ${Math.round(dayHigh)}  L ${Math.round(dayLow)}  C ${Math.round(lastB.close)} (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
-    : `PREV CLOSE ${Math.round(prevClose || lastB.close)} | ATR ${Math.round(dailyATR)} PTS`;
-  g.drawText(subHdr, 36, 68, 15, 23, 42, 2, 'left');
-  if (isPost && analysis) {
-    g.drawText(`TESTED ${analysis.testedCount}/6  |  BOUNCE:${analysis.bounceCount}  REJECT:${analysis.rejectCount}  BREAK:${analysis.breakCount}`, 36, 98, 4, 120, 87, 1, 'left');
-  } else {
-    g.drawText('RED = RESISTANCE ZONE  |  GREEN = SUPPORT ZONE', 36, 98, 71, 85, 105, 1, 'left');
-  }
+  const badgeTxt = isPost ? 'POST-MARKET | HOW LEVELS WORKED' : 'PRE-MARKET | GAMEPLAN & LEVELS';
+  g.fillRect(hX + 12, hY + 10, isPost ? 245 : 235, 22, isPost ? 220 : 224, isPost ? 252 : 242, isPost ? 231 : 254, 255);
+  g.strokeRect(hX + 12, hY + 10, isPost ? 245 : 235, 22, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
+  g.drawText(badgeTxt, hX + 20, hY + 17, isPost ? 4 : 3, isPost ? 120 : 105, isPost ? 87 : 161, 1, 'left');
+  g.drawText(`${dateStr} | ALL ${plotBars.length} (5M)`, hX + hW - 14, hY + 17, 100, 116, 139, 1, 'right');
 
-  const pX = 24, pY = 140, pW = W - 180, pH = 920;
+  g.drawText(`${symbol}  (5M)`, hX + 14, hY + 42, 15, 23, 42, 2, 'left');
+  const pxRight = isPost
+    ? `${Math.round(lastB.close)}  ${chg >= 0 ? '+' : ''}${Math.round(chg)} (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
+    : `PDC ${Math.round(prevClose || lastB.close)}  |  ATR ${Math.round(dailyATR)}`;
+  g.drawText(pxRight, hX + hW - 14, hY + 42, isPost ? (chg >= 0 ? 5 : 220) : 3, isPost ? (chg >= 0 ? 150 : 38) : 105, isPost ? (chg >= 0 ? 105 : 38) : 161, 2, 'right');
+
+  const kpiStr = isPost && analysis
+    ? `O ${Math.round(firstB.open)} H ${Math.round(dayHigh)} L ${Math.round(dayLow)} C ${Math.round(lastB.close)}  |  TESTED ${analysis.testedCount}/6  BOUNCE:${analysis.bounceCount} REJECT:${analysis.rejectCount} BREAK:${analysis.breakCount}`
+    : `6 LOCKED CLEAN LEVELS  |  SL BUF +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS  |  EMA8 / EMA13 / VWAP / VOL`;
+  g.drawText(kpiStr, hX + 14, hY + 84, 71, 85, 105, 1, 'left');
+
+  const pX = 20, pY = hY + hH + 12, axisW = 148, pW = W - 40 - axisW, pH = 920;
+  const volH = 110, priceH = pH - volH - 12;
   g.fillRect(pX, pY, pW, pH, 255, 255, 255, 255);
   g.strokeRect(pX, pY, pW, pH, 203, 213, 225, 255);
 
   const allP = [];
   plotBars.forEach((b) => { allP.push(b.high, b.low); });
-  levels.forEach((lv) => { allP.push(lv.high, lv.low); });
+  levels.forEach((lv) => { allP.push(lv.high ?? lv.price, lv.low ?? lv.price); });
   if (prevClose > 0) allP.push(prevClose);
   let minP = Math.min(...allP), maxP = Math.max(...allP);
   if (!Number.isFinite(minP) || maxP <= minP) { minP = (prevClose || 25000) - 100; maxP = (prevClose || 25000) + 100; }
   const pad = (maxP - minP) * 0.06;
   minP -= pad; maxP += pad;
-  const yOf = (p) => pY + ((maxP - p) / (maxP - minP)) * pH;
+  const yOf = (p) => pY + 14 + ((maxP - p) / (maxP - minP)) * (priceH - 22);
 
-  for (let k = 1; k <= 9; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 10, 226, 232, 240, 255, 0);
+  for (let k = 1; k < 9; k++) g.hLine(pX + 1, pX + pW - 1, pY + (priceH * k) / 9, 234, 240, 248, 255, 0);
+  const volTop = pY + priceH + 6;
+  g.hLine(pX + 1, pX + pW - 1, volTop, 216, 224, 234, 255, 0);
 
-  const candleWArea = isPost ? (pW - 18) : Math.round(pW * 0.76);
+  const candleWArea = isPost ? (pW - 22) : Math.round((pW - 22) * 0.80);
+  const leftPad = 10, stepX = candleWArea / nBars;
+  const xOf = (i) => pX + leftPad + (i + 0.5) * stepX;
+
+  const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+  for (let i = 0; i < nBars; i++) {
+    const m = getMinIST(plotBars[i].time);
+    if (i === 0 || (m % 60 === 15)) {
+      const vx = Math.round(xOf(i));
+      g.vLine(vx, pY + 1, pY + pH - 1, 238, 243, 249, 255, 0);
+      const di = new Date(plotBars[i].time + 19800000);
+      g.drawText(`${String(di.getUTCHours()).padStart(2, '0')}:${String(di.getUTCMinutes()).padStart(2, '0')}`, vx, pY + pH + 8, 100, 116, 139, 1, 'center');
+    }
+  }
+
   if (!isPost) {
-    const sx = pX + candleWArea + 6;
-    g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 240, 249, 255, 255);
-    g.vLine(sx, pY + 1, pY + pH - 1, 2, 132, 199, 210, 5);
-    g.drawText('TODAY', sx + Math.round((pX + pW - sx) / 2), pY + 14, 3, 105, 161, 1, 'center');
+    const sx = pX + leftPad + candleWArea + 6;
+    g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 224, 242, 254, 72);
+    g.vLine(sx, pY + 2, pY + pH - 2, 2, 132, 199, 220, 6);
+    const midZ = Math.round((sx + pX + pW) / 2);
+    g.fillRect(sx + 8, pY + 10, (pX + pW - sx) - 16, 20, 224, 242, 254, 255);
+    g.strokeRect(sx + 8, pY + 10, (pX + pW - sx) - 16, 20, 2, 132, 199, 200);
+    g.drawText('TODAY PLAN', midZ, pY + 16, 3, 105, 161, 1, 'center');
+    g.drawText('TODAY', midZ, pY + pH + 8, 3, 105, 161, 1, 'center');
+  }
+
+  if (isPost && nBars >= 6) {
+    const orbI = plotBars.findIndex((b) => getMinIST(b.time) === 570);
+    if (orbI >= 0) {
+      const ob = plotBars[orbI], ox0 = Math.round(xOf(orbI) - stepX * 0.45), ow = Math.max(8, Math.round(stepX * 0.9));
+      const yOh = Math.round(yOf(ob.high)), yOl = Math.round(yOf(ob.low));
+      g.fillRect(ox0, yOh, ow, Math.max(4, yOl - yOh), 245, 158, 11, 52);
+      g.strokeRect(ox0, yOh, ow, Math.max(4, yOl - yOh), 217, 119, 6, 210);
+      g.hLine(ox0 + ow, pX + pW - 6, yOh, 217, 119, 6, 140, 4);
+      g.hLine(ox0 + ow, pX + pW - 6, yOl, 217, 119, 6, 140, 4);
+      g.drawText('ORB', ox0 + 2, Math.max(pY + 6, yOh - 12), 180, 83, 9, 1, 'left');
+    }
   }
 
   const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
-  const axisX = pX + pW + 8, tagW = W - axisX - 20;
-  const usedYs = [];
-
-  levels.forEach((lv) => {
+  const axisX = pX + pW + 8, tagW = axisW - 10;
+  const axisTags = [];
+  for (const lv of levels.slice(0, 6)) {
     const isRes = lv.price >= dividerRef;
-    const yMid = yOf(lv.price);
-    const yT = yOf(lv.high), yB = yOf(lv.low);
-    const bandH = Math.max(10, yB - yT);
-    g.fillRect(pX + 1, yT, pW - 2, bandH, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 28);
-    g.hLine(pX + 1, pX + pW - 1, yMid, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 245, 7);
-    g.hLine(pX + 1, pX + pW - 1, yMid + 1, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 185, 7);
-
-    const stRow = analysis?.levelStats?.find((x) => x.id === lv.id);
-    const leftLabel = isPost && stRow && stRow.touches > 0 ? `${lv.id} ${stRow.summaryTag}` : `${lv.id} ${isRes ? 'RES' : 'SUP'}`;
-    const lbW = leftLabel.length * 6 + 10;
-    const lbY = Math.max(pY + 4, Math.round(yMid) - 16);
-    g.fillRect(pX + 6, lbY, lbW, 14, 255, 255, 255, 235);
-    g.drawText(leftLabel, pX + 10, lbY + 3, isRes ? 185 : 4, isRes ? 28 : 120, isRes ? 28 : 87, 1, 'left');
-
-    let ty = Math.round(yMid);
-    for (const py of usedYs) if (Math.abs(ty - py) < 30) ty = py + 30;
-    ty = Math.max(pY + 16, Math.min(pY + pH - 16, ty));
-    usedYs.push(ty);
-    g.fillRect(axisX, ty - 13, tagW, 26, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 255);
-    g.drawText(`${lv.id} ${lv.price}`, axisX + tagW / 2, ty - 6, 255, 255, 255, 2, 'center');
-  });
-
-  if (prevClose > 0 && prevClose >= minP && prevClose <= maxP) {
-    g.hLine(pX + 1, pX + pW - 1, yOf(prevClose), 2, 132, 199, 200, 5);
-  }
-
-  const nB = Math.max(1, plotBars.length);
-  const stepX = (candleWArea - 14) / Math.max(nB, 10);
-  const bodyW = Math.max(3, Math.min(9, Math.floor(stepX * 0.68)));
-  const xOf = (idx) => pX + 10 + idx * stepX + stepX * 0.5;
-
-  for (let i = 0; i < plotBars.length; i++) {
-    const b = plotBars[i];
-    const cx = Math.round(xOf(i));
-    const isUp = b.close >= b.open;
-    const r = isUp ? 5 : 220, gr = isUp ? 150 : 38, bl = isUp ? 105 : 38;
-    g.vLine(cx, yOf(b.high), yOf(b.low), r, gr, bl, 255);
-    const y1 = yOf(b.open), y2 = yOf(b.close);
-    g.fillRect(cx - Math.floor(bodyW / 2), Math.min(y1, y2), bodyW, Math.max(2, Math.abs(y2 - y1)), r, gr, bl, 255);
-  }
-
-  if (isPost && analysis?.events?.length) {
-    analysis.events.forEach((ev) => {
-      const cx = Math.round(xOf(ev.barIdx));
-      const cy = Math.round(yOf(ev.price));
-      const col = ev.kind === 'BREAKOUT' ? [2, 132, 199] : ev.kind === 'BREAKDOWN' ? [217, 119, 6] : ev.isBull ? [5, 150, 105] : [220, 38, 38];
-      g.drawDiamond(cx, cy, 8, col[0], col[1], col[2]);
-      const lw = ev.label.length * 6 + 12;
-      const bx = Math.max(pX + 4, Math.min(pX + pW - lw - 4, cx - Math.round(lw / 2)));
-      const by = ev.isBull ? Math.min(pY + pH - 22, cy + 12) : Math.max(pY + 6, cy - 26);
-      g.fillRect(bx, by, lw, 17, 255, 255, 255, 248);
-      g.strokeRect(bx, by, lw, 17, col[0], col[1], col[2], 255);
-      g.drawText(ev.label, bx + Math.round(lw / 2), by + 5, col[0], col[1], col[2], 1, 'center');
+    const yMid = yOf(lv.price), yHi = yOf(lv.high ?? (lv.price + 6)), yLo = yOf(lv.low ?? (lv.price - 6));
+    g.fillRect(pX + 1, yHi, pW - 2, Math.max(4, yLo - yHi), isRes ? 239 : 16, isRes ? 68 : 185, isRes ? 68 : 129, 30);
+    g.hLine(pX + 2, pX + pW - 2, yMid, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 185, 6);
+    g.fillRect(pX + 6, yMid - 8, 26, 16, isRes ? 254 : 209, isRes ? 226 : 250, isRes ? 226 : 229, 255);
+    g.strokeRect(pX + 6, yMid - 8, 26, 16, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 190);
+    g.drawText(lv.id, pX + 19, yMid - 3, isRes ? 185 : 4, isRes ? 28 : 120, isRes ? 28 : 87, 1, 'center');
+    axisTags.push({
+      y: yMid, origY: yMid, text: `${lv.id} ${Math.round(lv.price)}`,
+      bg: isRes ? [254, 226, 226] : [209, 250, 229],
+      fg: isRes ? [185, 28, 28] : [4, 120, 87],
+      ol: isRes ? [220, 38, 38] : [5, 150, 105]
     });
   }
-
-  const nTicks = Math.min(6, plotBars.length);
-  for (let t = 0; t < nTicks; t++) {
-    const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, nTicks - 1)));
-    const dt = new Date(plotBars[bi].time + 19800000);
-    const tStr = `${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
-    g.drawText(tStr, Math.round(xOf(bi)), pY + pH + 10, 51, 65, 85, 1, 'center');
+  if (prevClose > 0) {
+    const yPdc = yOf(prevClose);
+    g.hLine(pX + 2, pX + pW - 2, yPdc, 100, 116, 139, 175, 4);
+    if (!isPost) axisTags.push({ y: yPdc, origY: yPdc, text: `PDC ${Math.round(prevClose)}`, bg: [241, 245, 249], fg: [15, 23, 42], ol: [148, 163, 184] });
+  }
+  if (isPost) {
+    const yCls = yOf(lastB.close), bullD = chg >= 0;
+    axisTags.push({ y: yCls, origY: yCls, text: `CLS ${Math.round(lastB.close)}`, bg: bullD ? [5, 150, 105] : [220, 38, 38], fg: [255, 255, 255], ol: bullD ? [5, 150, 105] : [220, 38, 38] });
   }
 
-  const fY = pY + pH + 30;
-  g.fillRect(22, fY, W - 44, H - fY - 22, 248, 250, 252, 255);
-  g.strokeRect(22, fY, W - 44, H - fY - 22, 203, 213, 225, 255);
-  if (isPost && analysis) {
-    const tested = analysis.levelStats.filter((x) => x.touches > 0);
-    g.drawText('HOW LEVELS WORKED TODAY:', 36, fY + 18, 4, 120, 87, 2, 'left');
-    if (tested.length) {
-      tested.slice(0, 4).forEach((x, idx) => {
-        g.drawText(`${x.id} (${x.price}): ${x.summaryTag}`, 36, fY + 54 + idx * 32, 15, 23, 42, 2, 'left');
-      });
-    } else {
-      g.drawText('RANGE-BOUND SESSION INSIDE INNER LEVELS', 36, fY + 60, 71, 85, 105, 2, 'left');
+  axisTags.sort((a, b) => a.y - b.y);
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = 1; i < axisTags.length; i++) {
+      const diff = axisTags[i].y - axisTags[i - 1].y;
+      if (diff < 28) {
+        const sh = (28 - diff) / 2;
+        axisTags[i - 1].y = Math.max(pY + 14, axisTags[i - 1].y - sh);
+        axisTags[i].y = Math.min(pY + priceH - 14, axisTags[i].y + sh);
+      }
     }
-  } else {
-    g.drawText('LOCKED PRE-MARKET 6 LEVELS:', 36, fY + 18, 3, 105, 161, 2, 'left');
-    const row1 = levels.slice(0, 3).map((x) => `${x.id}:${x.price}`).join('    ');
-    const row2 = levels.slice(3, 6).map((x) => `${x.id}:${x.price}`).join('    ');
-    g.drawText(row1, 36, fY + 62, 185, 28, 28, 2, 'left');
-    g.drawText(row2, 36, fY + 104, 4, 120, 87, 2, 'left');
+  }
+  for (const t of axisTags) {
+    if (Math.abs(t.y - t.origY) > 2) g.drawLine(pX + pW, t.origY, axisX, t.y, t.ol[0], t.ol[1], t.ol[2], 180);
+    g.fillRect(axisX, t.y - 11, tagW, 22, t.bg[0], t.bg[1], t.bg[2], 255);
+    g.strokeRect(axisX, t.y - 11, tagW, 22, t.ol[0], t.ol[1], t.ol[2], 220);
+    g.drawText(t.text, axisX + 6, t.y - 3, t.fg[0], t.fg[1], t.fg[2], 1, 'left');
   }
 
+  const hasVol = plotBars.some((b) => (Number(b.volume) || 0) > 0);
+  g.drawText(hasVol ? 'FUTURES VOL' : 'ACTIVITY', pX + 8, volTop + 6, 100, 116, 139, 1, 'left');
+  const volVals = plotBars.map((b) => hasVol ? (Number(b.volume) || 0) : Math.max(1, b.high - b.low));
+  const maxV = Math.max(1, ...volVals), vBW = Math.max(2, Math.floor(stepX * 0.62));
+  for (let i = 0; i < nBars; i++) {
+    const xc = xOf(i), vh = Math.max(2, Math.round((volVals[i] / maxV) * (volH - 22))), bull = plotBars[i].close >= plotBars[i].open;
+    g.fillRect(xc - vBW / 2, pY + pH - 4 - vh, vBW, vh, bull ? 16 : 239, bull ? 185 : 68, bull ? 129 : 68, 110);
+  }
+
+  const bodyW = Math.max(3, Math.min(9, Math.floor(stepX * 0.64)));
+  for (let i = 0; i < nBars; i++) {
+    const b = plotBars[i], xc = Math.round(xOf(i)), bull = b.close >= b.open;
+    const rC = bull ? 5 : 220, gC = bull ? 150 : 38, bC = bull ? 105 : 38;
+    g.vLine(xc, yOf(b.high), yOf(b.low), rC, gC, bC, 255, 0);
+    const yT = yOf(Math.max(b.open, b.close)), yB = yOf(Math.min(b.open, b.close));
+    g.fillRect(xc - Math.floor(bodyW / 2), yT, bodyW, Math.max(2, yB - yT), rC, gC, bC, 255);
+  }
+
+  const closes = plotBars.map((b) => b.close);
+  const calcE = (len) => { const k = 2 / (len + 1), out = []; let pv = closes[0]; for (const v of closes) { pv = v * k + pv * (1 - k); out.push(pv); } return out; };
+  const e8 = calcE(8), e13 = calcE(13), vw = []; let cpv = 0, cv = 0, ctp = 0;
+  for (let i = 0; i < nBars; i++) {
+    const b = plotBars[i], tp = (b.high + b.low + b.close) / 3, v = Number(b.volume) || 0;
+    if (v > 0) { cpv += tp * v; cv += v; }
+    ctp += tp;
+    vw.push(Number.isFinite(b.mappedVwap) && b.mappedVwap > 0 ? b.mappedVwap : (cv > 0 ? (cpv / cv) : (ctp / (i + 1))));
+  }
+  const drawCurve = (arr, rC, gC, bC) => { for (let i = 1; i < arr.length; i++) g.drawLine(xOf(i - 1), yOf(arr[i - 1]), xOf(i), yOf(arr[i]), rC, gC, bC, 235); };
+  drawCurve(e13, 8, 145, 178); drawCurve(e8, 37, 99, 235); drawCurve(vw, 124, 58, 237);
+
+  g.fillRect(pX + 40, pY + 8, 224, 18, 255, 255, 255, 235);
+  g.strokeRect(pX + 40, pY + 8, 224, 18, 226, 232, 240, 255);
+  g.drawText('EMA8', pX + 48, pY + 13, 37, 99, 235, 1, 'left');
+  g.drawText('EMA13', pX + 86, pY + 13, 8, 145, 178, 1, 'left');
+  g.drawText('VWAP', pX + 132, pY + 13, 124, 58, 237, 1, 'left');
+  g.drawText(`${nBars}x5M`, pX + 174, pY + 13, 100, 116, 139, 1, 'left');
+
+  const fX = 20, fY = pY + pH + 26, fW = W - 40, fH = H - fY - 22;
+  g.fillRect(fX, fY, fW, fH, 248, 250, 252, 255);
+  g.strokeRect(fX, fY, fW, fH, 226, 232, 240, 255);
+
+  if (isPost && analysis) {
+    g.drawText('LOCKED LEVEL REACTION SCORECARD', fX + 14, fY + 12, 15, 23, 42, 1, 'left');
+    const stList = (analysis.levelStats || []).slice(0, 6), cW = Math.floor((fW - 44) / 3), cH = 74;
+    stList.forEach((st, idx) => {
+      const rI = Math.floor(idx / 3), cI = idx % 3, bx = fX + 12 + cI * (cW + 10), by = fY + 30 + rI * (cH + 10);
+      g.fillRect(bx, by, cW, cH, 255, 255, 255, 255); g.strokeRect(bx, by, cW, cH, 226, 232, 240, 255);
+      g.drawText(`${st.id} ${Math.round(st.price)}`, bx + 8, by + 10, 15, 23, 42, 1, 'left');
+      const tested = st.touches > 0;
+      const bg = !tested ? [241, 245, 249] : (st.bounces > 0 ? [209, 250, 229] : st.rejections > 0 ? [254, 226, 226] : [224, 242, 254]);
+      const fg = !tested ? [100, 116, 139] : (st.bounces > 0 ? [4, 120, 87] : st.rejections > 0 ? [185, 28, 28] : [3, 105, 161]);
+      g.fillRect(bx + 8, by + 26, cW - 16, 18, bg[0], bg[1], bg[2], 255);
+      g.drawText((tested ? st.summaryTag : 'UNTESTED').slice(0, 22), bx + 12, by + 31, fg[0], fg[1], fg[2], 1, 'left');
+      g.drawText(tested ? `${st.touches}T MAX ${Math.round(st.maxMovePts || 0)}PT` : 'NOT REACHED', bx + 8, by + 52, 100, 116, 139, 1, 'left');
+    });
+  } else {
+    g.drawText('PRE-MARKET LEVEL-TO-LEVEL PLAYBOOK (09:15-15:30 IST)', fX + 14, fY + 12, 15, 23, 42, 1, 'left');
+    const cW = Math.floor((fW - 36) / 2);
+    const resL = levels.filter((x) => x.price >= (prevClose || lastB.close)), supL = levels.filter((x) => x.price < (prevClose || lastB.close));
+    const r1 = resL[resL.length - 1], r2 = resL[resL.length - 2], r3 = resL[0], s1 = supL[0], s2 = supL[1], s3 = supL[supL.length - 1];
+    g.fillRect(fX + 12, fY + 30, cW, fH - 42, 236, 253, 245, 255); g.strokeRect(fX + 12, fY + 30, cW, fH - 42, 16, 185, 129, 200);
+    g.drawText('BULLISH SCENARIOS (CE)', fX + 22, fY + 42, 4, 120, 87, 1, 'left');
+    g.drawText(`BREAK > R1 ${r1 ? Math.round(r1.price) : '--'} -> T1 ${r2 ? Math.round(r2.price) : '--'} T2 ${r3 ? Math.round(r3.price) : '--'}`, fX + 22, fY + 68, 15, 23, 42, 1, 'left');
+    g.drawText(`BOUNCE @ S1 ${s1 ? Math.round(s1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, fX + 22, fY + 96, 4, 120, 87, 1, 'left');
+    g.drawText(`SL BUFFER: +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS`, fX + 22, fY + 126, 100, 116, 139, 1, 'left');
+
+    const rx = fX + 24 + cW;
+    g.fillRect(rx, fY + 30, cW, fH - 42, 254, 242, 242, 255); g.strokeRect(rx, fY + 30, cW, fH - 42, 239, 68, 68, 200);
+    g.drawText('BEARISH SCENARIOS (PE)', rx + 10, fY + 42, 185, 28, 28, 1, 'left');
+    g.drawText(`BREAK < S1 ${s1 ? Math.round(s1.price) : '--'} -> T1 ${s2 ? Math.round(s2.price) : '--'} T2 ${s3 ? Math.round(s3.price) : '--'}`, rx + 10, fY + 68, 15, 23, 42, 1, 'left');
+    g.drawText(`REJECT @ R1 ${r1 ? Math.round(r1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, rx + 10, fY + 96, 185, 28, 28, 1, 'left');
+    g.drawText('ORB 1M WINDOW: 09:30-09:35 IST', rx + 10, fY + 126, 100, 116, 139, 1, 'left');
+  }
   return _encodeRgbaToPngBlob(W, H, g.buf);
 }
 
@@ -870,7 +974,7 @@ async function sendEmail(env, to, subject, text) {
 }
 
 async function dispatchNotifications(env, payload) {
-  const { eventId, type, title, body, telegramHtml = '', telegram, email, ntfyTopic, includeWebPush = true, skipClaim = false } = payload;
+  const { eventId, type, title, body, telegramHtml = '', replyMarkup = null, pendingSignal = null, telegram, email, ntfyTopic, includeWebPush = true, skipClaim = false } = payload;
   if (!skipClaim && env?.DB && eventId) {
     try {
       const claim = await env.DB.prepare(
@@ -891,7 +995,11 @@ async function dispatchNotifications(env, payload) {
   const channels = [];
 
   if (telegram) {
-    results.telegram = await sendTelegram(env, telegram.chatId, msg);
+    if (pendingSignal && pendingSignal.id && env?.DB) {
+      await kvSet(env, `pending_sig_${pendingSignal.id}`, { ...pendingSignal, savedAt: Date.now() }).catch(() => {});
+      await kvSet(env, 'latest_pending_sig', { ...pendingSignal, savedAt: Date.now() }).catch(() => {});
+    }
+    results.telegram = await sendTelegram(env, telegram.chatId, msg, replyMarkup);
     if (results.telegram.ok) channels.push('TELEGRAM');
   }
   const effectiveNtfy = ntfyTopic || env?.NTFY_TOPIC || '';
@@ -2388,6 +2496,10 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   let tradesTodayCount = 0;
   let todayRealizedNet = 0;
   let overallRealizedNet = 0;
+  let consecutiveLossesToday = 0;
+  let lastLossClosedAt = 0;
+  let peakTodayNet = 0;
+  const todayClosedChron = [];
   const startingCap = Number(cloudCfg.riskCfg?.availableCapital) || 200000;
 
   for (const r of (allTradeRows.results || [])) {
@@ -2406,13 +2518,21 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         if (cleanT.status === 'CLOSED') {
           const nVal = Number(cleanT.netPnL ?? cleanT.realizedPnL ?? 0) || 0;
           overallRealizedNet += nVal;
-          if (closeDay === dateKey) todayRealizedNet += nVal;
+          if (closeDay === dateKey) { todayRealizedNet += nVal; todayClosedChron.push({ ts: cleanT.timestamps?.closedAt || 0, net: nVal }); }
         }
       }
       if (cleanT.status === 'OPEN' || cleanT.status === 'REVERSAL_PENDING') {
         openTrades.push(cleanT);
       }
     } catch (_) {}
+  }
+  todayClosedChron.sort((a, b) => a.ts - b.ts);
+  let _rNet = 0;
+  for (const it of todayClosedChron) {
+    _rNet += it.net;
+    if (_rNet > peakTodayNet) peakTodayNet = _rNet;
+    if (it.net < 0) { consecutiveLossesToday++; lastLossClosedAt = it.ts; }
+    else if (it.net > 0) { consecutiveLossesToday = 0; }
   }
   report.monitoredOpenTrades = openTrades.length;
 
@@ -2533,7 +2653,12 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
 
       const closeTradeCloud = (reason, exitPx) => {
         const gross = Number(((exitPx - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * t.remainingQuantity).toFixed(2));
-        const brok = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2) + ((t.originalEntry + exitPx) * t.remainingQuantity * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015));
+        const isBseOpt = (t.underlying || '').toUpperCase() === 'SENSEX';
+        const exchRate = isBseOpt ? (cloudCfg.riskCfg?.bseOptExchTxnPct ?? 0.000355) : (cloudCfg.riskCfg?.nseOptExchTxnPct ?? 0.0003503);
+        const flatBrok = (cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2;
+        const sttAmt = (exitPx * t.remainingQuantity) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015);
+        const exchAmt = ((t.originalEntry + exitPx) * t.remainingQuantity) * exchRate;
+        const brok = flatBrok + sttAmt + exchAmt + (flatBrok + exchAmt) * 0.18;
         t.status = 'CLOSED';
         t.exitPrice = exitPx;
         t.exitReason = reason;
@@ -2565,7 +2690,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
           t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
           changed = true;
-          alertEvent = { type: 'T1', ...wBuildCloudTradeMsg({ kind: 'HZ_2X', trade: t, price: optMark, spotPrice: spotLtp, bookedPnl: (optMark - entryOpt) * Math.floor(cLots / 2) * lotStp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+          alertEvent = { type: 'T1', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] }, ...wBuildCloudTradeMsg({ kind: 'HZ_2X', trade: t, price: optMark, spotPrice: spotLtp, bookedPnl: (optMark - entryOpt) * Math.floor(cLots / 2) * lotStp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
         } else if (mult >= 4.0 && !t.achievedMilestones?.t2) {
           t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true, t2: true };
           const cLots = Math.round((t.remainingQuantity || 0) / lotStp);
@@ -2577,7 +2702,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           t.currentSL = Math.max(t.currentSL, Number((entryOpt * 2.5).toFixed(2)));
           t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
           changed = true;
-          alertEvent = { type: 'T2', ...wBuildCloudTradeMsg({ kind: 'HZ_4X', trade: t, price: optMark, spotPrice: spotLtp, bookedPnl: (optMark - entryOpt) * Math.floor(cLots / 2) * lotStp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+          alertEvent = { type: 'T2', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] }, ...wBuildCloudTradeMsg({ kind: 'HZ_4X', trade: t, price: optMark, spotPrice: spotLtp, bookedPnl: (optMark - entryOpt) * Math.floor(cLots / 2) * lotStp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
         } else if (t.peakOptPrice >= entryOpt * 2.5 && optMark <= Number((t.peakOptPrice * 0.72).toFixed(2))) {
           closeTradeCloud('CLOUD_HZ_TRAIL_EXIT', optMark);
           alertEvent = { type: 'T3', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_HZ_TRAIL_EXIT', todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
@@ -2593,9 +2718,26 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         closeTradeCloud(reason, optMark);
         alertEvent = { type: 'SL_HIT', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
       } else if (isLong ? spotLtp >= tgts.t3 : spotLtp <= tgts.t3) {
-        t.achievedMilestones = { t1: true, t2: true, t3: true };
-        closeTradeCloud('CLOUD_T3_TARGET', optMark);
-        alertEvent = { type: 'T3', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_T3_TARGET', todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+        if (cloudCfg.riskCfg?.manualT3Book) {
+          if (!t.achievedMilestones?.t3) {
+            t.achievedMilestones = { t1: true, t2: true, t3: true };
+            if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, tgts.t2) : Math.min(st.currentSpotSL, tgts.t2);
+            t.currentSL = Math.max(t.currentSL, t.targets.t2);
+            t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+            changed = true;
+            alertEvent = {
+              type: 'T3',
+              replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] },
+              ...wBuildCloudTradeMsg({ kind: 'T2', trade: t, price: optMark, spotPrice: spotLtp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag })
+            };
+            alertEvent.title = `🏆 T3 HIT (TAP BOOK NOW) · ${t.instrument} @ ₹${optMark.toFixed(2)}`;
+            alertEvent.telegramHtml = alertEvent.telegramHtml.replace('🚀 <b>T2 HIT', '🏆 <b>T3 HIT (MANUAL BOOK)').replace('SL → T1', 'SL → T2');
+          }
+        } else {
+          t.achievedMilestones = { t1: true, t2: true, t3: true };
+          closeTradeCloud('CLOUD_T3_TARGET', optMark);
+          alertEvent = { type: 'T3', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_T3_TARGET', todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+        }
       } else if (mins >= 915 && dow >= 1 && dow <= 5) {
         closeTradeCloud('CLOUD_EOD_1515', optMark);
         alertEvent = { type: 'EXIT', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_EOD_1515', todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
@@ -2605,7 +2747,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         t.currentSL = Math.max(t.currentSL, t.targets.t1);
         t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
         changed = true;
-        alertEvent = { type: 'T2', ...wBuildCloudTradeMsg({ kind: 'T2', trade: t, price: optMark, spotPrice: spotLtp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+        alertEvent = { type: 'T2', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] }, ...wBuildCloudTradeMsg({ kind: 'T2', trade: t, price: optMark, spotPrice: spotLtp, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
       } else if ((isLong ? spotLtp >= tgts.t1 : spotLtp <= tgts.t1) && !t.achievedMilestones?.t1) {
         t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true };
         const activeRule = String(cloudCfg.exitRule || t.exitRule || 'PARTIAL_T1_TRAIL').toUpperCase();
@@ -2625,7 +2767,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           t.currentSL = Math.max(t.currentSL, t.originalEntry);
           t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
           changed = true;
-          alertEvent = { type: 'T1', ...wBuildCloudTradeMsg({ kind: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? 'T1_PARTIAL' : 'T1_TRAIL', trade: t, price: optMark, spotPrice: spotLtp, bookedQty: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? Math.floor(curLots / 2) * lotStp : 0, bookedPnl: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? ((optMark - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * Math.floor(curLots / 2) * lotStp) : 0, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
+          alertEvent = { type: 'T1', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] }, ...wBuildCloudTradeMsg({ kind: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? 'T1_PARTIAL' : 'T1_TRAIL', trade: t, price: optMark, spotPrice: spotLtp, bookedQty: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? Math.floor(curLots / 2) * lotStp : 0, bookedPnl: (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) ? ((optMark - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * Math.floor(curLots / 2) * lotStp) : 0, todayNet: todayRealizedNet, overallEquity: startingCap + overallRealizedNet, mode: activeModeTag }) };
         }
       }
 
@@ -2819,10 +2961,28 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           report.actions.push(`Signal ${sym} ${stratShort} ${sig.direction} @ ${sig.entry}`);
 
           // TASK 1: Instant Signal Telegram Dispatch (skipClaim: true because we already claimed atomically above!)
+          const willAutoExecThis = Boolean(cloudCfg.autoExecuteSignals && activeModeTag === 'PAPER');
+          const sigKeyShort = `S_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+          const pendingSigObj = {
+            id: sigKeyShort, signalId: sig.id, symbol: sym, strategyId: stratKey,
+            direction: sig.direction, tier: sig.tier || 'NORMAL', strength: scoreLbl,
+            setup: sig.setup || '', entryTimeframe: sig.entryTimeframe || '',
+            isHeroZero: Boolean(sig.isHeroZero), isExpiryTrade: isExpToday,
+            spotEntry: sig.entry, spotSL: sig.sl, spotT1: sig.t1, spotT2: sig.t2, spotT3: sig.t3,
+            refStrike: optPack?.leg?.strike || sig.refStrike, optionType: optPack?.leg?.optionType || sig.optionBias,
+            tradingSymbol: optPack?.leg?.tradingSymbol || `${sym}_${sig.refStrike}${sig.optionBias}`,
+            symbolToken: optPack?.leg?.symbolToken || null, expiry: optPack?.expiry || null,
+            optEntry: optPack?.ltp || null, optSL: optPack?.optSL || null, optT1: optPack?.optT1 || null, optT2: optPack?.optT2 || null, optT3: optPack?.optT3 || null,
+            delta: optPack?.delta ?? null, gamma: optPack?.gamma ?? null, theta: optPack?.theta ?? null, iv: optPack?.iv ?? null
+          };
+          const sigReplyMarkup = !willAutoExecThis
+            ? { inline_keyboard: [[{ text: '✅ Execute Now', callback_data: `exec:${sigKeyShort}` }, { text: '⏭️ Skip', callback_data: `skip:${sigKeyShort}` }]] }
+            : null;
           const sendSignalTask = dispatchNotifications(env, {
             eventId: sigEvtId, skipClaim: true,
             type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-            title: sigTitle, body: notifBody, telegramHtml: tgHtml, ...notifTarget
+            title: sigTitle, body: notifBody, telegramHtml: tgHtml,
+            replyMarkup: sigReplyMarkup, pendingSignal: pendingSigObj, ...notifTarget
           });
 
           // TASK 2: Instant Cloud Auto-Execution IN PARALLEL (with Strict maxDailyTrades & maxDailyLoss Guard!)
@@ -2899,7 +3059,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
               await kvSet(env, hzAttKey, hzAttemptsMap);
               report.actions.push(`Cloud ⚡ Hero-Zero: BUY ${hzTrade.instrument} x${hzQty} @ ₹${optPack.ltp}`);
               const hzEntMsg = wBuildCloudTradeMsg({ kind: 'ENTRY', trade: hzTrade, price: optPack.ltp, activeCount: openTrades.filter((x) => x.status !== 'CLOSED').length, maxOpen, tradesToday: tradesTodayCount, maxDailyTrades, mode: activeModeTag });
-              await dispatchNotifications(env, { eventId: `CLD_HZ_ENT_${hzTrade.tradeId}`, type: 'ENTRY', ...hzEntMsg, ...notifTarget });
+              await dispatchNotifications(env, { eventId: `CLD_HZ_ENT_${hzTrade.tradeId}`, type: 'ENTRY', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${hzTrade.tradeId}` }, { text: '🛡️ SL → Cost', callback_data: `slbe:${hzTrade.tradeId}` }]] }, ...hzEntMsg, ...notifTarget });
               return;
             }
 
@@ -2910,6 +3070,20 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
             }
             if (todayRealizedNet <= -maxDailyLoss) {
               report.actions.push(`Blocked ${sym}: Max daily loss breached (${wFmtRsSigned(todayRealizedNet)})`);
+              return;
+            }
+            if (cloudCfg.riskCfg?.profitLockEnabled && Number(cloudCfg.riskCfg?.profitLockTriggerINR) > 0) {
+              const pTrig = Number(cloudCfg.riskCfg.profitLockTriggerINR);
+              const pFloor = Number(cloudCfg.riskCfg.profitLockFloorINR || 0);
+              if (peakTodayNet >= pTrig && todayRealizedNet <= pFloor) {
+                report.actions.push(`Blocked ${sym}: Daily Profit Shield locked (Peak ${wFmtRsSigned(peakTodayNet)} → Floor ${wFmtRsSigned(pFloor)})`);
+                return;
+              }
+            }
+            const cdL = Number(cloudCfg.riskCfg?.cooldownAfterLosses || 0);
+            const cdM = Number(cloudCfg.riskCfg?.cooldownMinutes || 0);
+            if (cdL > 0 && cdM > 0 && consecutiveLossesToday >= cdL && lastLossClosedAt > 0 && ((Date.now() - lastLossClosedAt) / 60000) < cdM) {
+              report.actions.push(`Blocked ${sym}: Cooldown active after ${consecutiveLossesToday} losses`);
               return;
             }
             if (currentOpenCount >= maxOpen) return;
@@ -2973,7 +3147,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
               tradesTodayCount++;
               report.actions.push(`Cloud Spread: ${spLabel}`);
               const spEntMsg = wBuildCloudTradeMsg({ kind: 'ENTRY_SPREAD', trade: newSp, price: newSp.originalEntry, activeCount: currentOpenCount, maxOpen, tradesToday: tradesTodayCount, maxDailyTrades, mode: activeModeTag });
-              await dispatchNotifications(env, { eventId: `CLD_SP_ENT_${newSp.tradeId}`, type: 'ENTRY', ...spEntMsg, ...notifTarget });
+              await dispatchNotifications(env, { eventId: `CLD_SP_ENT_${newSp.tradeId}`, type: 'ENTRY', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${newSp.tradeId}` }]] }, ...spEntMsg, ...notifTarget });
             }
 
             if (wantSingle && currentOpenCount < maxOpen && tradesTodayCount < maxDailyTrades) {
@@ -3018,7 +3192,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
               tradesTodayCount++;
               report.actions.push(`Cloud Auto-Entry: BUY ${contractSym} x${qty} @ ₹${realPrem}`);
               const entMsg = wBuildCloudTradeMsg({ kind: 'ENTRY', trade: newTrade, price: realPrem, activeCount: currentOpenCount, maxOpen, tradesToday: tradesTodayCount, maxDailyTrades, mode: activeModeTag });
-              await dispatchNotifications(env, { eventId: `CLD_ENT_${newTrade.tradeId}`, type: 'ENTRY', ...entMsg, ...notifTarget });
+              await dispatchNotifications(env, { eventId: `CLD_ENT_${newTrade.tradeId}`, type: 'ENTRY', replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${newTrade.tradeId}` }, { text: '🛡️ SL → Cost', callback_data: `slbe:${newTrade.tradeId}` }]] }, ...entMsg, ...notifTarget });
             }
           })();
 
@@ -3309,6 +3483,266 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
   }
 }
 
+
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.4.0 — Zero Overhead on Cron/Live Ticks!) ---------- */
+async function handleTelegramWebhook(env, update) {
+  const token = env?.TELEGRAM_BOT_TOKEN;
+  if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
+  const cloudCfg = await kvGet(env, 'cloud_auto_config', { enabled: true, tradingInstruments: ['NIFTY', 'SENSEX'], executionMode: 'PAPER', riskCfg: {} });
+  const allowedChat = String(cloudCfg?.notif?.telegramChatId || env?.TELEGRAM_CHAT_ID || '').trim();
+
+  const loadAllModeTrades = async () => {
+    const modeNow = String(cloudCfg.executionMode || 'PAPER').toUpperCase();
+    if (!env?.DB) return { modeNow, all: [], open: [], closed: [], todayNet: 0, overallNet: 0, tradesToday: 0, equity: 200000 };
+    const rows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 500').all();
+    const all = (rows.results || []).map((r) => wSanitizeTradeObj(JSON.parse(r.payload_json)).trade)
+      .filter((t) => String(t.executionMode || 'PAPER').toUpperCase() === modeNow);
+    const todayKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    const open = all.filter((t) => t.status === 'OPEN' || t.status === 'REVERSAL_PENDING');
+    const closed = all.filter((t) => t.status === 'CLOSED');
+    let todayNet = 0, overallNet = 0, tradesToday = 0;
+    for (const t of all) {
+      const oD = t.timestamps?.openedAt ? new Date(t.timestamps.openedAt + 19800000).toISOString().slice(0, 10) : '';
+      const cD = t.timestamps?.closedAt ? new Date(t.timestamps.closedAt + 19800000).toISOString().slice(0, 10) : '';
+      if (oD === todayKey && !t.isHeroZero) tradesToday++;
+      if (t.status === 'CLOSED') {
+        const nVal = Number(t.netPnL ?? t.realizedPnL ?? 0) || 0;
+        overallNet += nVal;
+        if (cD === todayKey) todayNet += nVal;
+      }
+    }
+    const startCap = Number(cloudCfg.riskCfg?.availableCapital) || 200000;
+    return { modeNow, all, open, closed, todayNet, overallNet, tradesToday, startCap, equity: startCap + overallNet };
+  };
+
+  const getLiveLtpForTrade = async (t) => {
+    const upTok = await getUpstoxToken(env);
+    if (upTok && t.symbolToken) {
+      const b = await fetchUpstoxBatchLtp(env, [t.symbolToken]).catch(() => null);
+      const val = b?.[t.symbolToken]?.ltp;
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+    return Number(t.lastMarkedPrice || t.originalEntry || 0);
+  };
+
+  const executePendingSignalFromTg = async (sigId, chatId) => {
+    const pending = await kvGet(env, sigId === 'LATEST' ? 'latest_pending_sig' : `pending_sig_${sigId}`, null);
+    if (!pending) return { ok: false, msg: 'Signal expired or not found.' };
+    if (Date.now() - (pending.savedAt || 0) > 15 * 60 * 1000) return { ok: false, msg: 'Signal older than 15m — blocked for safety.' };
+
+    const snap = await loadAllModeTrades();
+    if (snap.open.some((t) => t.latestSignalId === pending.signalId)) return { ok: false, msg: 'Trade already open for this signal.' };
+    const maxO = cloudCfg.riskCfg?.maxOpenPositions || 3, maxD = cloudCfg.riskCfg?.maxDailyTrades || 15;
+    if (!pending.isHeroZero && snap.open.length >= maxO) return { ok: false, msg: `Max open positions (${snap.open.length}/${maxO}) reached.` };
+    if (!pending.isHeroZero && snap.tradesToday >= maxD) return { ok: false, msg: `Max daily trades (${snap.tradesToday}/${maxD}) reached.` };
+
+    const sym = String(pending.symbol || 'NIFTY').toUpperCase();
+    const meta = INDEX_META[sym] || { lotSize: 65, strikeStep: 50 };
+    let liveOptPx = Number(pending.optEntry) || 100;
+    const upTok = await getUpstoxToken(env);
+    if (upTok && pending.symbolToken) {
+      const b = await fetchUpstoxBatchLtp(env, [pending.symbolToken]).catch(() => null);
+      if (Number.isFinite(b?.[pending.symbolToken]?.ltp) && b[pending.symbolToken].ltp > 0) liveOptPx = b[pending.symbolToken].ltp;
+    }
+    const optSL = Number.isFinite(Number(pending.optSL)) && Number(pending.optSL) > 0 ? Number(pending.optSL) : Number(Math.max(1, liveOptPx * 0.8).toFixed(2));
+    const optRisk = Math.max(4, liveOptPx - optSL);
+    const lots = pending.isHeroZero
+      ? Math.max(1, Math.min(2, Math.floor((Number(cloudCfg.heroZero?.maxRiskINR) || 2500) / Math.max(100, liveOptPx * meta.lotSize)) || 1))
+      : (cloudCfg.riskCfg?.quantityMode === 'FIXED'
+          ? Math.max(1, Math.floor(Number(cloudCfg.riskCfg?.globalFixedLots) || 1))
+          : Math.max(1, Math.floor(((cloudCfg.riskCfg?.availableCapital || 200000) * ((cloudCfg.riskCfg?.maxRiskPerTradePct || 1.5) / 100)) / (optRisk * meta.lotSize))));
+    const qty = lots * meta.lotSize, now = Date.now();
+    const newT = {
+      tradeId: `TRD_TG_${now}_${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+      strategyId: pending.strategyId || 'SUPERTREND_PRO_V2',
+      signalTier: pending.tier || 'NORMAL', signalStrength: pending.strength || '', signalSetup: pending.setup || '',
+      entryTimeframe: pending.entryTimeframe || '', isHeroZero: Boolean(pending.isHeroZero), isExpiryTrade: Boolean(pending.isExpiryTrade),
+      exitRule: pending.isHeroZero ? 'HERO_ZERO' : (cloudCfg.exitRule || 'PARTIAL_T1_TRAIL'),
+      executionMode: snap.modeNow, structureType: 'SINGLE_OPT',
+      instrument: pending.tradingSymbol || `${sym}_${pending.refStrike}${pending.optionType}`,
+      symbolToken: pending.symbolToken || null, expiry: pending.expiry || null,
+      underlying: sym, underlyingDirection: pending.direction, underlyingEntryRef: pending.spotEntry,
+      strike: pending.refStrike, optionType: pending.optionType, direction: 'LONG',
+      originalEntry: liveOptPx, averagePrice: liveOptPx, executedQuantity: qty, remainingQuantity: qty,
+      lots, lotSize: meta.lotSize, quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED',
+      initialSL: optSL, currentSL: optSL,
+      targets: { t1: pending.optT1 || Number((liveOptPx + optRisk).toFixed(2)), t2: pending.optT2 || Number((liveOptPx + optRisk * 2).toFixed(2)), t3: pending.optT3 || Number((liveOptPx + optRisk * 3).toFixed(2)) },
+      achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: pending.signalId,
+      orderIds: [`TG_1TAP_${now}`],
+      executions: [{ orderId: `TG_1TAP_${now}`, side: 'BUY', qty, price: liveOptPx, time: now, tag: 'TG_EXECUTE_NOW' }],
+      status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
+      lastMarkedPrice: liveOptPx, peakOptPrice: liveOptPx,
+      greeks: { delta: pending.delta ?? (pending.direction === 'LONG' ? 0.55 : -0.55), gamma: pending.gamma ?? 0.0004, theta: pending.theta ?? -12, iv: pending.iv ?? 14 },
+      spotTracking: { spotEntry: pending.spotEntry, initialSpotSL: pending.spotSL, currentSpotSL: pending.spotSL, spotTargets: { t1: pending.spotT1, t2: pending.spotT2, t3: pending.spotT3 }, lastSpot: pending.spotEntry },
+      timestamps: { openedAt: now, updatedAt: now, closedAt: null }
+    };
+    await env.DB.prepare('INSERT OR IGNORE INTO trades (trade_id, strategy_id, instrument, direction, status, payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .bind(newT.tradeId, newT.strategyId, newT.instrument, newT.direction, newT.status, JSON.stringify(newT), now).run();
+    const entMsg = wBuildCloudTradeMsg({ kind: 'ENTRY', trade: newT, price: liveOptPx, activeCount: snap.open.length + 1, maxOpen: maxO, tradesToday: snap.tradesToday + 1, maxDailyTrades: maxD, mode: snap.modeNow });
+    await sendTelegram(env, chatId, entMsg.telegramHtml, { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${newT.tradeId}` }, { text: '🛡️ SL → Cost', callback_data: `slbe:${newT.tradeId}` }]] });
+    return { ok: true, trade: newT, msg: `Executed @ ₹${liveOptPx.toFixed(2)}` };
+  };
+
+  if (update?.callback_query) {
+    const cq = update.callback_query, chatId = String(cq.message?.chat?.id || '').trim(), msgId = cq.message?.message_id, data = String(cq.data || '');
+    if (allowedChat && chatId !== allowedChat) { await answerTelegramCallback(env, cq.id, 'Unauthorized chat.', true); return { ok: false, error: 'Unauthorized' }; }
+    const [action, targetId] = data.split(':');
+    if (action === 'skip') {
+      await answerTelegramCallback(env, cq.id, 'Signal skipped.');
+      await editTelegramReplyMarkup(env, chatId, msgId, { inline_keyboard: [[{ text: '⏭️ Skipped', callback_data: 'noop:0' }]] });
+      return { ok: true, action: 'SKIPPED' };
+    }
+    if (action === 'exec') {
+      const res = await executePendingSignalFromTg(targetId, chatId);
+      await answerTelegramCallback(env, cq.id, res.msg, !res.ok);
+      if (res.ok) await editTelegramReplyMarkup(env, chatId, msgId, { inline_keyboard: [[{ text: `✅ ${res.msg}`, callback_data: 'noop:0' }]] });
+      return res;
+    }
+    if (action === 'book' || action === 'book50' || action === 'slbe') {
+      if (!env?.DB) { await answerTelegramCallback(env, cq.id, 'D1 not bound.', true); return { ok: false }; }
+      const row = await env.DB.prepare('SELECT payload_json FROM trades WHERE trade_id = ?').bind(targetId).first();
+      if (!row?.payload_json) { await answerTelegramCallback(env, cq.id, 'Trade not found.', true); return { ok: false }; }
+      const t = wSanitizeTradeObj(JSON.parse(row.payload_json)).trade;
+      if (t.status === 'CLOSED') {
+        await answerTelegramCallback(env, cq.id, `Already closed @ ₹${Number(t.exitPrice || t.lastMarkedPrice || 0).toFixed(2)}`);
+        await editTelegramReplyMarkup(env, chatId, msgId, { inline_keyboard: [[{ text: '✅ Already Closed', callback_data: 'noop:0' }]] });
+        return { ok: true, alreadyClosed: true };
+      }
+      if (action === 'slbe') {
+        t.currentSL = Math.max(Number(t.currentSL || 0), Number(t.originalEntry || 0));
+        if (t.spotTracking) {
+          const isL = (t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction)) === 'LONG';
+          t.spotTracking.currentSpotSL = isL ? Math.max(t.spotTracking.currentSpotSL, t.spotTracking.spotEntry) : Math.min(t.spotTracking.currentSpotSL, t.spotTracking.spotEntry);
+        }
+        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+        await env.DB.prepare('UPDATE trades SET payload_json = ?, updated_at = ? WHERE trade_id = ?').bind(JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+        await answerTelegramCallback(env, cq.id, `🛡️ SL moved to Cost (${t.spotTracking ? t.spotTracking.currentSpotSL : t.currentSL})`);
+        return { ok: true, action: 'SL_TO_BE' };
+      }
+      const livePx = await getLiveLtpForTrade(t), snap = await loadAllModeTrades(), lotStp = Math.max(1, Number(t.lotSize) || 65), curLots = Math.round((t.remainingQuantity || 0) / lotStp);
+      if (action === 'book50' && curLots >= 2) {
+        const bQty = Math.floor(curLots / 2) * lotStp;
+        const pGross = Number(((livePx - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * bQty).toFixed(2));
+        t.realizedPnL = Number(((t.realizedPnL || 0) + pGross).toFixed(2));
+        t.remainingQuantity = Math.max(0, t.remainingQuantity - bQty);
+        t.currentSL = Math.max(Number(t.currentSL || 0), Number(t.originalEntry || 0));
+        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+        await env.DB.prepare('UPDATE trades SET payload_json = ?, updated_at = ? WHERE trade_id = ?').bind(JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+        await answerTelegramCallback(env, cq.id, `Booked 50% (${bQty} qty) @ ₹${livePx.toFixed(2)} (${wFmtRsSigned(pGross)})`);
+        const pMsg = wBuildCloudTradeMsg({ kind: 'T1_PARTIAL', trade: t, price: livePx, bookedQty: bQty, bookedPnl: pGross, todayNet: snap.todayNet + pGross, overallEquity: snap.equity + pGross, mode: snap.modeNow });
+        await sendTelegram(env, chatId, pMsg.telegramHtml, { inline_keyboard: [[{ text: '💰 Book Remaining Now', callback_data: `book:${t.tradeId}` }]] });
+        return { ok: true, action: 'BOOK50' };
+      }
+      const remQty = Number(t.remainingQuantity || 0);
+      const gross = Number(((livePx - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * remQty).toFixed(2));
+      const isBse = (t.underlying || '').toUpperCase() === 'SENSEX';
+      const exR = isBse ? (cloudCfg.riskCfg?.bseOptExchTxnPct ?? 0.000355) : (cloudCfg.riskCfg?.nseOptExchTxnPct ?? 0.0003503);
+      const fBrok = (cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2;
+      const sttA = (livePx * remQty) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015);
+      const exA = ((t.originalEntry + livePx) * remQty) * exR;
+      const chg = Number((fBrok + sttA + exA + (fBrok + exA) * 0.18).toFixed(2));
+      t.status = 'CLOSED'; t.exitPrice = livePx; t.exitReason = 'TG_BOOK_NOW';
+      t.realizedPnL = Number(((t.realizedPnL || 0) + gross).toFixed(2));
+      t.charges = Number(((t.charges || 0) + chg).toFixed(2));
+      t.netPnL = Number((t.realizedPnL - t.charges).toFixed(2));
+      t.remainingQuantity = 0; t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+      await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
+        .bind('CLOSED', JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+      await answerTelegramCallback(env, cq.id, `✅ Booked @ ₹${livePx.toFixed(2)} (${wFmtRsSigned(t.netPnL)})`);
+      await editTelegramReplyMarkup(env, chatId, msgId, { inline_keyboard: [[{ text: `✅ Booked @ ₹${livePx.toFixed(2)} (${wFmtRsSigned(t.netPnL)})`, callback_data: 'noop:0' }]] });
+      const bMsg = wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: livePx, reason: 'TG_BOOK_NOW', todayNet: snap.todayNet + t.netPnL, overallEquity: snap.equity + t.netPnL, mode: snap.modeNow });
+      await sendTelegram(env, chatId, bMsg.telegramHtml);
+      return { ok: true, action: 'BOOKED' };
+    }
+    await answerTelegramCallback(env, cq.id, 'Done');
+    return { ok: true };
+  }
+
+  const msg = update?.message;
+  if (!msg?.text) return { ok: true, ignored: true };
+  const chatId = String(msg.chat?.id || '').trim();
+  if (allowedChat && chatId !== allowedChat) return { ok: false, error: 'Unauthorized chat' };
+
+  const [cmdRaw, arg1] = String(msg.text || '').trim().split(/\s+/);
+  const cmd = cmdRaw.toLowerCase().split('@')[0];
+
+  if (cmd === '/pnl') {
+    const snap = await loadAllModeTrades();
+    let openMtm = 0;
+    for (const t of snap.open) {
+      const ltp = await getLiveLtpForTrade(t);
+      openMtm += (ltp - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * (t.remainingQuantity || 0);
+    }
+    const todayTotal = snap.todayNet + openMtm, eqLive = snap.equity + openMtm;
+    await sendTelegram(env, chatId, [
+      `${todayTotal >= 0 ? '🟢' : '🔴'} <b>TODAY NET: ${wFmtRsSigned(todayTotal)}</b> (MTM ${wFmtRsSigned(openMtm)})`,
+      `💼 <b>OVERALL NET: ${wFmtRsSigned(snap.overallNet + openMtm)} · EQUITY: ₹${Math.round(eqLive).toLocaleString('en-IN')}</b>`,
+      `────────────────────`,
+      `Open: <code>${snap.open.length}/${cloudCfg.riskCfg?.maxOpenPositions || 3}</code> · Today: <code>${snap.tradesToday}/${cloudCfg.riskCfg?.maxDailyTrades || 15}</code> · Mode: <code>${snap.modeNow}</code>`,
+      `Auto-Trade: <code>${cloudCfg.enabled === false ? 'PAUSED' : 'ON'}</code>`
+    ].join('\n'));
+    return { ok: true, cmd };
+  }
+  if (cmd === '/open') {
+    const snap = await loadAllModeTrades();
+    if (!snap.open.length) { await sendTelegram(env, chatId, `📋 <b>No Open Positions</b> (${snap.modeNow}) · Today Net: <code>${wFmtRsSigned(snap.todayNet)}</code>`); return { ok: true, cmd }; }
+    for (const t of snap.open.slice(0, 5)) {
+      const ltp = await getLiveLtpForTrade(t);
+      const upnl = (ltp - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * (t.remainingQuantity || 0);
+      await sendTelegram(env, chatId, [
+        `${upnl >= 0 ? '🟢' : '🔴'} <b>${t.instrument} · ${wFmtRsSigned(upnl)}</b>`,
+        `<b>${wFmtStrength(t.signalTier || 'NORMAL', t.signalStrength || '')}</b> · <code>${wFmtStratShort(t.strategyId)}</code> · Qty <code>${t.remainingQuantity}</code>`,
+        `Avg <code>₹${Number(t.originalEntry).toFixed(2)}</code> → LTP <code>₹${ltp.toFixed(2)}</code> · SL <code>${t.spotTracking ? t.spotTracking.currentSpotSL : t.currentSL}</code>`
+      ].join('\n'), { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '🛡️ SL → Cost', callback_data: `slbe:${t.tradeId}` }]] });
+    }
+    return { ok: true, cmd };
+  }
+  if (cmd === '/pause' || cmd === '/resume') {
+    cloudCfg.enabled = (cmd === '/resume'); cloudCfg.updatedAt = Date.now();
+    await kvSet(env, 'cloud_auto_config', cloudCfg);
+    await sendTelegram(env, chatId, cmd === '/pause' ? `⏸️ <b>AUTO-TRADING PAUSED</b> (Cloud entries halted; SL monitoring continues).` : `▶️ <b>AUTO-TRADING RESUMED</b> (Cloud 24×7 active).`);
+    return { ok: true, cmd };
+  }
+  if (cmd === '/exitall') {
+    const snap = await loadAllModeTrades();
+    if (!snap.open.length) { await sendTelegram(env, chatId, `✅ No open positions to exit.`); return { ok: true, cmd }; }
+    let totPnl = 0;
+    for (const t of snap.open) {
+      const ltp = await getLiveLtpForTrade(t);
+      const gross = Number(((ltp - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * (t.remainingQuantity || 0)).toFixed(2));
+      t.status = 'CLOSED'; t.exitPrice = ltp; t.exitReason = 'TG_EXITALL';
+      t.realizedPnL = Number(((t.realizedPnL || 0) + gross).toFixed(2)); t.netPnL = t.realizedPnL;
+      t.remainingQuantity = 0; t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+      totPnl += t.netPnL;
+      await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?').bind('CLOSED', JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+    }
+    await sendTelegram(env, chatId, `🛑 <b>EMERGENCY EXIT ALL COMPLETE</b>\nClosed <code>${snap.open.length}</code> trade(s) · Net: <code>${wFmtRsSigned(totPnl)}</code>`);
+    return { ok: true, cmd };
+  }
+  if (cmd === '/chart') {
+    const sym = String(arg1 || cloudCfg.tradingInstruments?.[0] || 'NIFTY').toUpperCase();
+    const dateKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    const istMins = new Date(Date.now() + 19800000).getUTCHours() * 60 + new Date(Date.now() + 19800000).getUTCMinutes();
+    await sendCloudTradeListCharts(env, { ...cloudCfg, tradingInstruments: [INDEX_META[sym] ? sym : 'NIFTY'], notif: { ...(cloudCfg.notif || {}), telegramChatId: chatId } }, { phase: istMins >= 915 ? 'POST' : 'PRE', dateKey, force: true });
+    return { ok: true, cmd };
+  }
+  if (cmd === '/exec') {
+    const res = await executePendingSignalFromTg('LATEST', chatId);
+    if (!res.ok) await sendTelegram(env, chatId, `⚠️ <b>Execute Blocked:</b> ${res.msg}`);
+    return res;
+  }
+  await sendTelegram(env, chatId, [
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.4.0)</b>`,
+    `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
+    `/open — Live Open Positions (with Book Now buttons)`,
+    `/pause · /resume — Pause or Resume Auto-Trading`,
+    `/exitall — Emergency Exit All Open Positions`,
+    `/chart NIFTY — Send 75-Candle Levels Chart PNG`,
+    `/exec — Execute Latest Pending Signal`
+  ].join('\n'));
+  return { ok: true, cmd: '/help' };
+}
+
 export default {
   async fetch(request, env) {
     const cors = {
@@ -3328,7 +3762,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.3.0',
+        version: '4.4.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -3427,6 +3861,13 @@ export default {
     if (u.pathname === '/api/cloud/latest-alert' && request.method === 'GET') {
       const latest = await kvGet(env, 'latest_push_alert', { title: 'Supertrend Pro Alert', body: 'Open app to view latest trading update.' });
       return new Response(JSON.stringify({ ok: true, alert: latest }), { status: 200, headers: cors });
+    }
+
+    // 2-Way Telegram Bot Webhook (Public endpoint authenticated strictly via authorized TELEGRAM_CHAT_ID)
+    if (u.pathname === '/api/telegram/webhook' && request.method === 'POST') {
+      const update = await request.json().catch(() => null);
+      const out = await handleTelegramWebhook(env, update).catch((e) => ({ ok: false, error: e.message }));
+      return new Response(JSON.stringify(out), { status: 200, headers: cors });
     }
 
     // VAPID Public Key for PWA Push Subscription
@@ -3625,6 +4066,19 @@ export default {
 
     if (u.pathname === '/api/notify' && request.method === 'POST') {
       return new Response(JSON.stringify(await dispatchNotifications(env, await request.json())), { status: 200, headers: cors });
+    }
+
+    if (u.pathname === '/api/telegram/set-webhook' && request.method === 'POST') {
+      const token = env?.TELEGRAM_BOT_TOKEN;
+      if (!token) return new Response(JSON.stringify({ ok: false, error: 'TELEGRAM_BOT_TOKEN secret missing in Worker.' }), { status: 503, headers: cors });
+      const webhookUrl = `${u.origin}/api/telegram/webhook`;
+      const r = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: webhookUrl, allowed_updates: ['message', 'callback_query'] })
+      });
+      const d = await r.json().catch(() => ({}));
+      return new Response(JSON.stringify({ ok: Boolean(r.ok && d.ok), webhookUrl, description: d.description || null }), { status: r.ok ? 200 : 502, headers: cors });
     }
 
     if (u.pathname === '/api/telegram/send-photo' && request.method === 'POST') {

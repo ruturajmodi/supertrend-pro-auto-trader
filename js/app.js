@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.3.0)
+// js/app.js — Institutional Workstation Controller (v4.4.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -126,6 +126,7 @@ const uiPrefs = {
   heroZeroMaxRiskINR: 2500,
   heroZeroMaxAttempts: 2,
   heroZeroMinVol: 1.5,
+  mobileFocusMode: false,
   ...loadJSON(PREFS_KEY, {})
 };
 uiPrefs.chartOverlays = {
@@ -631,6 +632,7 @@ function applyUIPrefs() {
   if (metaTheme) metaTheme.setAttribute('content', theme === 'light' ? '#FFFFFF' : theme === 'dark' ? '#111827' : '#0C1220');
 
   document.body.classList.toggle('sidebar-collapsed', Boolean(uiPrefs.sidebarCollapsed));
+  document.body.classList.toggle('mobile-focus-mode', Boolean(uiPrefs.mobileFocusMode));
   document.body.classList.toggle('density-comfortable', uiPrefs.density === 'comfortable');
   document.body.classList.toggle('reduce-motion', uiPrefs.animations === false);
 
@@ -1110,6 +1112,15 @@ function syncAutomationControlsUI() {
   setVal('cfg-herozero-risk', uiPrefs.heroZeroMaxRiskINR ?? 2500);
   setVal('cfg-herozero-maxatt', uiPrefs.heroZeroMaxAttempts ?? 2);
   setVal('cfg-herozero-vol', uiPrefs.heroZeroMinVol ?? 1.5);
+  setChk('cfg-plock-on', r.profitLockEnabled !== false);
+  setVal('cfg-plock-trig', r.profitLockTriggerINR ?? 5000);
+  setVal('cfg-plock-floor', r.profitLockFloorINR ?? 3000);
+  setVal('cfg-cd-losses', r.cooldownAfterLosses ?? 2);
+  setVal('cfg-cd-mins', r.cooldownMinutes ?? 30);
+  setChk('cfg-manual-t3', Boolean(r.manualT3Book));
+  setChk('cfg-spread-guard', r.spreadGuardEnabled !== false);
+  setVal('cfg-spread-maxpct', r.maxSpreadPct ?? 2.5);
+  setVal('cfg-limit-buf', r.smartLimitBufferINR ?? 0.5);
   const hzB = document.getElementById('cfg-herozero-badge');
   if (hzB) {
     hzB.textContent = uiPrefs.heroZeroEnabled ? `ON · Max ₹${uiPrefs.heroZeroMaxRiskINR || 2500} · 2× Free-Roll` : 'OFF · 2× Free-Roll';
@@ -1628,6 +1639,10 @@ function markAndTrailOpenTrades(symbol, ltp) {
       if (tickRes?.action === 'CLOSED' || (tickRes?.actions && tickRes.actions.length)) changed = true;
     }
   }
+  if (!isDemoActive() && ex.riskCfg?.profitLockEnabled) {
+    const liveUnr = tm.getOpenTrades().reduce((s, t) => s + tm.calcUnrealizedPnL(t, getTradeMarkPrice(t)), 0);
+    ex.checkProfitLockGuard(liveUnr, getTradeMarkPrice).then((locked) => { if (locked) renderAll(); }).catch(() => {});
+  }
   return changed;
 }
 
@@ -1821,13 +1836,32 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
         const gkPreview = buildSignalRealOptionGreeksPreview(sig, { allowLock: true });
         const scPreview = evaluateSignalScenario(sig);
         const formatted = buildSignalNotificationMessages({ signal: sig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
+        const willAutoNow = Boolean(allowAutoExec && !ex.automationPaused && thetaShieldAllows);
+        const sigKeyShort = `B_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+        const pendingSigPayload = {
+          id: sigKeyShort, signalId: sig.id, symbol: inst.symbol, strategyId: stratKey,
+          direction: sig.direction, tier: sig.tier || 'NORMAL', strength: sig.quality?.label || '',
+          setup: sig.setup || '', entryTimeframe: sig.entryTimeframe || '',
+          isHeroZero: Boolean(sig.isHeroZero), isExpiryTrade: isExpToday,
+          spotEntry: sig.entry, spotSL: sig.sl, spotT1: sig.t1, spotT2: sig.t2, spotT3: sig.t3,
+          refStrike: gkPreview?.leg?.strike || sig.refStrike, optionType: gkPreview?.leg?.optionType || sig.optionBias,
+          tradingSymbol: gkPreview?.leg?.tradingSymbol || `${inst.symbol}_${sig.refStrike}${sig.optionBias}`,
+          symbolToken: gkPreview?.leg?.symbolToken || null, expiry: warmChain?.expiry || null,
+          optEntry: gkPreview?.ltp || null, optSL: gkPreview?.optSL || null, optT1: gkPreview?.optT1 || null, optT2: gkPreview?.optT2 || null, optT3: gkPreview?.optT3 || null,
+          delta: gkPreview?.delta ?? null, gamma: gkPreview?.gamma ?? null, theta: gkPreview?.theta ?? null, iv: gkPreview?.iv ?? null
+        };
+        const sigButtons = !willAutoNow
+          ? { inline_keyboard: [[{ text: '✅ Execute Now', callback_data: `exec:${sigKeyShort}` }, { text: '⏭️ Skip', callback_data: `skip:${sigKeyShort}` }]] }
+          : null;
         tasks.push(
           notifMgr.notify({
             eventId: canonicalEvtId,
             type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
             title: formatted.title,
             body: formatted.body,
-            telegramHtml: formatted.telegramHtml
+            telegramHtml: formatted.telegramHtml,
+            replyMarkup: sigButtons,
+            pendingSignal: pendingSigPayload
           })
         );
       }
@@ -5674,7 +5708,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.3.0) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.4.0) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -6909,7 +6943,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.3.0)',
+    'Complete Operations & User Manual (v4.4.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6919,7 +6953,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.3.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.4.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6949,6 +6983,7 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
       <button class="more-tile" data-more-go="demo"><span>Demo Trading</span><span>▶</span></button>
       <button class="more-tile" data-more-go="paper"><span>Paper Trading</span><span>→</span></button>
       <button class="more-tile" data-more-go="settings"><span>Settings (13)</span><span>⚙</span></button>
+      <button class="more-tile" id="more-focus"><span>Focus Mode: ${uiPrefs.mobileFocusMode ? 'ON' : 'OFF'}</span><span>⛶</span></button>
       <button class="more-tile" id="more-theme"><span>Theme: ${uiPrefs.theme.toUpperCase()}</span><span>◐</span></button>
       <button class="more-tile" id="more-tradelist"><span>Trade List (Index)</span><span>✓</span></button>
       <button class="more-tile" id="more-lock"><span>${securityLock.config.enabled ? 'Lock App Now' : 'Setup App Lock'}</span><span>🔒</span></button>
@@ -6961,6 +6996,13 @@ document.getElementById('btn-mobile-more')?.addEventListener('click', () => {
   document.querySelectorAll('[data-more-go]').forEach((b) => {
     b.onclick = () => { closeModal('modal-generic'); navigateTo(b.dataset.moreGo); };
   });
+  document.getElementById('more-focus').onclick = () => {
+    uiPrefs.mobileFocusMode = !uiPrefs.mobileFocusMode;
+    saveUIPrefs();
+    applyUIPrefs();
+    closeModal('modal-generic');
+    showToast({ type: 'NEW_SIGNAL', title: 'Focus Mode', body: uiPrefs.mobileFocusMode ? 'Slim header ON — maximum chart height.' : 'Standard header restored.' });
+  };
   document.getElementById('more-theme').onclick = () => { cycleTheme(); closeModal('modal-generic'); };
   document.getElementById('more-tradelist').onclick = () => { closeModal('modal-generic'); openTradingInstrumentsMenu(); };
   document.getElementById('more-lock').onclick = () => {
@@ -7912,6 +7954,60 @@ function updateChartScheduleBadge() {
 
 
 
+
+document.getElementById('btn-focus-mode')?.addEventListener('click', () => {
+  uiPrefs.mobileFocusMode = !uiPrefs.mobileFocusMode;
+  saveUIPrefs();
+  applyUIPrefs();
+  showToast({ type: 'NEW_SIGNAL', title: uiPrefs.mobileFocusMode ? 'Focus Mode ON' : 'Focus Mode OFF', body: uiPrefs.mobileFocusMode ? 'Header slimmed for maximum chart & trade visibility.' : 'Full header restored.' });
+});
+
+['cfg-plock-on', 'cfg-plock-trig', 'cfg-plock-floor', 'cfg-cd-losses', 'cfg-cd-mins', 'cfg-manual-t3', 'cfg-spread-guard', 'cfg-spread-maxpct', 'cfg-limit-buf'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', () => {
+    const patch = {
+      profitLockEnabled: Boolean(document.getElementById('cfg-plock-on')?.checked),
+      profitLockTriggerINR: Math.max(0, Number(document.getElementById('cfg-plock-trig')?.value) || 5000),
+      profitLockFloorINR: Math.max(0, Number(document.getElementById('cfg-plock-floor')?.value) || 3000),
+      cooldownAfterLosses: Math.max(0, Math.min(6, Number(document.getElementById('cfg-cd-losses')?.value) || 0)),
+      cooldownMinutes: Math.max(5, Math.min(120, Number(document.getElementById('cfg-cd-mins')?.value) || 30)),
+      manualT3Book: Boolean(document.getElementById('cfg-manual-t3')?.checked),
+      spreadGuardEnabled: Boolean(document.getElementById('cfg-spread-guard')?.checked),
+      maxSpreadPct: Math.max(0.5, Math.min(10, Number(document.getElementById('cfg-spread-maxpct')?.value) || 2.5)),
+      smartLimitBufferINR: Math.max(0.1, Math.min(5, Number(document.getElementById('cfg-limit-buf')?.value) || 0.5))
+    };
+    Object.assign(execEngine.riskCfg, patch);
+    Object.assign(liveExecEngine.riskCfg, patch);
+    execEngine.saveConfig();
+    liveExecEngine.saveConfig();
+    syncCloudAutomationConfig(true);
+    showToast({ type: 'NEW_SIGNAL', title: 'Protection Guards Saved', body: `Profit Shield: ${patch.profitLockEnabled ? `₹${patch.profitLockTriggerINR}→₹${patch.profitLockFloorINR}` : 'OFF'} · Cooldown: ${patch.cooldownAfterLosses}L/${patch.cooldownMinutes}m · Manual T3: ${patch.manualT3Book ? 'ON' : 'OFF'}` });
+  });
+});
+
+document.getElementById('btn-tg-set-webhook')?.addEventListener('click', async () => {
+  const outEl = document.getElementById('tg-webhook-out');
+  if (!state.workerUrl) {
+    if (outEl) outEl.textContent = 'Set Cloudflare Worker URL in Settings → 4 first.';
+    return;
+  }
+  const btn = document.getElementById('btn-tg-set-webhook');
+  if (btn) { btn.disabled = true; btn.textContent = 'Registering…'; }
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.workerApiKey) headers['X-API-Key'] = state.workerApiKey;
+    const res = await fetch(`${state.workerUrl.replace(/\/+$/, '')}/api/telegram/set-webhook`, { method: 'POST', headers });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) throw new Error(d.error || d.description || `HTTP ${res.status}`);
+    if (outEl) outEl.innerHTML = `<span class="bull"><strong>Webhook Active!</strong></span> Bot commands &amp; 1-tap buttons live at <code>${d.webhookUrl}</code>. Try sending <code>/pnl</code> to your bot!`;
+    showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Bot Webhook Ready!', body: 'Send /pnl or /open to your bot to test 2-way control.' });
+  } catch (err) {
+    if (outEl) outEl.innerHTML = `<span class="bear">Webhook Failed: ${err.message}</span>`;
+    showToast({ type: 'SL_HIT', title: 'Webhook Registration Failed', body: err.message });
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Register Bot Webhook'; }
+  }
+});
+
 document.getElementById('cfg-upstox-ws')?.addEventListener('change', (e) => {
   uiPrefs.upstoxWsEnabled = e.target.checked;
   saveUIPrefs();
@@ -8292,7 +8388,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.3.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.4.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

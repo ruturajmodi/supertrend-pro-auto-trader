@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.3.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.3.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.4.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.4.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.3.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.4.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.3.0</div>
+        <div class="splash-sub">AUTO TRADER · v4.4.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -104,6 +104,9 @@
     <div class="topbar-right">
       <span id="hdr-mode-badge" class="badge b-accent">PAPER</span>
       <span id="hdr-auto-badge" class="badge b-bull">AUTO ON</span>
+      <button id="btn-focus-mode" class="icon-btn" title="Focus Mode: Slim Header for Chart &amp; Active Trade">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      </button>
       <button id="btn-sound-toggle" class="icon-btn" title="Sound Tunes On/Off">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
       </button>
@@ -212,7 +215,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.3.0</span>
+          <span class="num">v4.4.0</span>
         </div>
       </div>
     </aside>
@@ -1645,6 +1648,61 @@
                 </div>
               </div>
 
+              <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--bull);">
+                <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                  <strong style="font-size:12px;">🛡️ Smart Risk &amp; Execution Protection Guards (Browser + Cloud 24×7)</strong>
+                  <span class="badge b-bull" style="font-size:10px;">v4.4.0 · 0ms Overhead</span>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-bottom:8px;">
+                  <div style="display:flex;align-items:flex-end;">
+                    <label class="flex" style="gap:6px;cursor:pointer;padding:6px 0;">
+                      <input type="checkbox" id="cfg-plock-on" checked />
+                      <span style="font-size:11.5px;font-weight:700;">Daily Profit Shield</span>
+                    </label>
+                  </div>
+                  <div>
+                    <label class="field-lbl">Lock Trigger Profit (₹)</label>
+                    <input id="cfg-plock-trig" type="number" min="500" max="100000" step="500" value="5000" class="inp inp-sm num" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Protected Floor (₹)</label>
+                    <input id="cfg-plock-floor" type="number" min="0" max="100000" step="250" value="3000" class="inp inp-sm num" />
+                  </div>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-bottom:8px;">
+                  <div>
+                    <label class="field-lbl">Cooldown After Losses</label>
+                    <input id="cfg-cd-losses" type="number" min="0" max="6" value="2" class="inp inp-sm num" title="0 = disabled" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Cooldown Duration (Mins)</label>
+                    <input id="cfg-cd-mins" type="number" min="5" max="120" step="5" value="30" class="inp inp-sm num" />
+                  </div>
+                  <div style="display:flex;align-items:flex-end;">
+                    <label class="flex" style="gap:6px;cursor:pointer;padding:6px 0;">
+                      <input type="checkbox" id="cfg-manual-t3" />
+                      <span style="font-size:11.5px;font-weight:700;" title="OFF = Auto-exit 100% at T3. ON = Trail SL to T2 &amp; send Telegram Book Now button">Manual T3 Book</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="grid-3" style="gap:8px;">
+                  <div style="display:flex;align-items:flex-end;">
+                    <label class="flex" style="gap:6px;cursor:pointer;padding:6px 0;">
+                      <input type="checkbox" id="cfg-spread-guard" checked />
+                      <span style="font-size:11.5px;font-weight:700;">Bid-Ask Spread Guard</span>
+                    </label>
+                  </div>
+                  <div>
+                    <label class="field-lbl">Max Spread Allowed (%)</label>
+                    <input id="cfg-spread-maxpct" type="number" min="0.5" max="10" step="0.5" value="2.5" class="inp inp-sm num" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Smart Limit Buffer (₹)</label>
+                    <input id="cfg-limit-buf" type="number" min="0.1" max="5" step="0.1" value="0.5" class="inp inp-sm num" />
+                  </div>
+                </div>
+              </div>
+
               <div style="max-width:260px;margin-top:8px;">
                 <label class="field-lbl">Signal Freshness Window After Candle Close (Minutes)</label>
                 <input id="cfg-sig-fresh-min" type="number" min="2" max="120" class="inp num" value="25" />
@@ -1794,6 +1852,15 @@
                 </div>
               </div>
               <input id="notif-tg-chat" class="inp num" placeholder="Telegram Chat ID (optional if set in Worker)" style="margin-bottom:8px;" />
+              <div class="panel" style="background:var(--bg-subtle);padding:9px 11px;margin-bottom:8px;">
+                <div class="row" style="margin-bottom:5px;flex-wrap:wrap;gap:6px;">
+                  <strong style="font-size:12px;">🤖 2-Way Telegram Bot Commands &amp; 1-Tap Buttons</strong>
+                  <button id="btn-tg-set-webhook" class="btn btn-sm btn-bull">Register Bot Webhook</button>
+                </div>
+                <div id="tg-webhook-out" class="muted" style="font-size:11px;">
+                  Enables <code>/pnl</code>, <code>/open</code>, <code>/pause</code>, <code>/resume</code>, <code>/exitall</code>, <code>/chart</code>, <code>/exec</code> &amp; 1-tap <strong>[✅ Execute Now]</strong> / <strong>[💰 Book Now]</strong> / <strong>[💰 Book 50%]</strong> buttons directly inside Telegram (0ms overhead on auto-trading).
+                </div>
+              </div>
               <div style="margin-bottom:8px;">
                 <label class="field-lbl">ntfy.sh Private Push Topic (Zero-Secret Closed-App Android Alerts)</label>
                 <input id="notif-ntfy-topic" class="inp" placeholder="e.g. stpro-my-private-topic (subscribe in free ntfy Android app)" />
@@ -2069,6 +2136,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.3.0"></script>
+  <script type="module" src="./js/app.js?v=4.4.0"></script>
 </body>
 </html>
