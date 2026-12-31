@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.2.0):
+// Cloudflare Worker (Production v4.2.1):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -138,8 +138,15 @@ async function getUpstoxToken(env) {
   return (env?.UPSTOX_ANALYTICS_TOKEN || env?.UPSTOX_ACCESS_TOKEN || '').trim();
 }
 
+const UPSTOX_CANDLE_CACHE = new Map(); // cacheKey -> { ts, payload }
+
 function upstoxHeaders(token) {
-  return { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' };
+  return {
+    'Authorization': `Bearer ${token}`,
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'SupertrendProWorkstation/4.2.1'
+  };
 }
 
 /* ---------- Closed-App Multi-Channel Notifications (Telegram + ntfy + VAPID Web Push + Email) ---------- */
@@ -1077,35 +1084,23 @@ async function fetchUpstoxBatchLtp(env, instrumentKeys = []) {
   return byKey;
 }
 
-async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days = null, fromDateOverride = '', toDateOverride = '' }) {
+async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days = null, fromDateOverride = '', toDateOverride = '', intradayOnly = false }) {
   const token = await getUpstoxToken(env);
   if (!token) return { ok: false, status: 503, error: 'Upstox token not configured. Add your free Analytics Token in Settings -> 2. Upstox Free API.' };
   if (!instrumentKey) return { ok: false, status: 400, error: 'Missing instrument_key.' };
 
   const iv = String(interval || '5m').toLowerCase();
-  let unit = 'minutes', step = 5, defDays = 25, chunkDays = 27, includeIntraday = true;
-  if (iv === '1m') { unit = 'minutes'; step = 1; defDays = 7; chunkDays = 25; }
-  else if (iv === '5m') { unit = 'minutes'; step = 5; defDays = 25; chunkDays = 27; }
-  else if (iv === '15m') { unit = 'minutes'; step = 15; defDays = 60; chunkDays = 27; }
-  else if (iv === '60m' || iv === '1h') { unit = 'hours'; step = 1; defDays = 180; chunkDays = 84; }
-  else if (iv === '1d' || iv === 'day') { unit = 'days'; step = 1; defDays = 500; chunkDays = 360; includeIntraday = false; }
+  let unit = 'minutes', step = 5, defDays = 25, chunkDays = 25, includeIntraday = true;
+  if (iv === '1m') { unit = 'minutes'; step = 1; defDays = 5; chunkDays = 20; }
+  else if (iv === '5m') { unit = 'minutes'; step = 5; defDays = 25; chunkDays = 25; }
+  else if (iv === '15m') { unit = 'minutes'; step = 15; defDays = 50; chunkDays = 25; }
+  else if (iv === '60m' || iv === '1h') { unit = 'hours'; step = 1; defDays = 180; chunkDays = 80; }
+  else if (iv === '1d' || iv === 'day') { unit = 'days'; step = 1; defDays = 500; chunkDays = 350; includeIntraday = false; }
 
-  const istNow = new Date(Date.now() + 19800000);
-  const toUtc = toDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(toDateOverride)
-    ? new Date(`${toDateOverride}T00:00:00Z`)
-    : new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
-  const reqDays = Math.max(3, Math.min(730, Number(days) || defDays));
-  const fromUtc = fromDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(fromDateOverride)
-    ? new Date(`${fromDateOverride}T00:00:00Z`)
-    : new Date(toUtc.getTime() - reqDays * 86400000);
-
-  const chunks = [];
-  let cursorEnd = toUtc.getTime();
-  const minStart = fromUtc.getTime();
-  while (cursorEnd >= minStart && chunks.length < 30) {
-    const cursorStart = Math.max(minStart, cursorEnd - chunkDays * 86400000);
-    chunks.push({ from: new Date(cursorStart).toISOString().slice(0, 10), to: new Date(cursorEnd).toISOString().slice(0, 10) });
-    cursorEnd = cursorStart - 86400000;
+  const cacheKey = `${instrumentKey}|${iv}|${days || defDays}|${fromDateOverride}|${toDateOverride}|${intradayOnly ? 'I' : 'F'}`;
+  const hit = UPSTOX_CANDLE_CACHE.get(cacheKey);
+  if (hit && (Date.now() - hit.ts) < 3500) {
+    return { ...hit.payload, cached: true };
   }
 
   const encKey = encodeURIComponent(instrumentKey);
@@ -1113,42 +1108,80 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
   const allRaw = [];
   let lastErr = '';
 
-  for (let b = 0; b < chunks.length; b += 5) {
-    const batch = chunks.slice(b, b + 5);
-    const settled = await Promise.all(batch.map(async (ch) => {
+  const fetchUpstoxJsonWithRetry = async (url) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const r = await fetch(`${UPSTOX_BASE}/v3/historical-candle/${encKey}/${unit}/${step}/${ch.to}/${ch.from}`, { headers: hdrs });
+        const r = await fetch(url, { headers: hdrs });
         const d = await r.json().catch(() => ({}));
-        if (r.ok && d?.status === 'success' && Array.isArray(d?.data?.candles)) return { ok: true, candles: d.data.candles };
-        return { ok: false, error: d?.errors?.[0]?.message || d?.message || `HTTP ${r.status}` };
-      } catch (e) { return { ok: false, error: e.message }; }
-    }));
-    for (const item of settled) {
-      if (item.ok) allRaw.push(...item.candles);
-      else if (item.error) lastErr = item.error;
+        if (r.ok && d?.status === 'success' && Array.isArray(d?.data?.candles)) {
+          return { ok: true, candles: d.data.candles };
+        }
+        const errMsg = d?.errors?.[0]?.message || d?.message || `HTTP ${r.status}`;
+        if ((r.status === 429 || r.status >= 500) && attempt === 0) {
+          await new Promise((res) => setTimeout(res, 380));
+          continue;
+        }
+        return { ok: false, status: r.status, error: errMsg };
+      } catch (e) {
+        if (attempt === 0) { await new Promise((res) => setTimeout(res, 350)); continue; }
+        return { ok: false, status: 502, error: e.message };
+      }
+    }
+    return { ok: false, status: 502, error: 'Upstox fetch failed after retry' };
+  };
+
+  // 1. Fetch today's live intraday candles FIRST (Upstox V3 historical endpoint covers prior days!)
+  let intraCount = 0;
+  if (includeIntraday && !toDateOverride) {
+    const intraRes = await fetchUpstoxJsonWithRetry(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`);
+    if (intraRes.ok && intraRes.candles.length) {
+      allRaw.push(...intraRes.candles);
+      intraCount = intraRes.candles.length;
+    } else if (intraRes.error) {
+      lastErr = intraRes.error;
+    }
+    if (intraCount === 0 && unit === 'minutes' && step > 1) {
+      const intra1m = await fetchUpstoxJsonWithRetry(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/minutes/1`);
+      if (intra1m.ok && intra1m.candles.length) {
+        allRaw.push(...intra1m.candles);
+        intraCount = intra1m.candles.length;
+      }
     }
   }
 
-  const todayIsoStr = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
-  let intraCount = 0;
-  if (includeIntraday && !toDateOverride) {
-    try {
-      const ir = await fetch(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`, { headers: hdrs });
-      const id = await ir.json().catch(() => ({}));
-      if (ir.ok && id?.status === 'success' && Array.isArray(id?.data?.candles) && id.data.candles.length) {
-        allRaw.push(...id.data.candles);
-        intraCount = id.data.candles.length;
+  // 2. Fetch historical chunks (skip if `intradayOnly` already returned live session candles!)
+  let chunksFetched = 0;
+  if (!intradayOnly || !allRaw.length) {
+    const istNow = new Date(Date.now() + 19800000);
+    const todayUtc = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
+    const defaultHistTo = (includeIntraday && !toDateOverride) ? new Date(todayUtc.getTime() - 86400000) : todayUtc;
+    const toUtc = toDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(toDateOverride)
+      ? new Date(`${toDateOverride}T00:00:00Z`)
+      : defaultHistTo;
+    const reqDays = Math.max(3, Math.min(730, Number(days) || defDays));
+    const fromUtc = fromDateOverride && /^\d{4}-\d{2}-\d{2}$/.test(fromDateOverride)
+      ? new Date(`${fromDateOverride}T00:00:00Z`)
+      : new Date(toUtc.getTime() - reqDays * 86400000);
+
+    const chunks = [];
+    let cursorEnd = toUtc.getTime();
+    const minStart = fromUtc.getTime();
+    while (cursorEnd >= minStart && chunks.length < 30) {
+      const cursorStart = Math.max(minStart, cursorEnd - chunkDays * 86400000);
+      chunks.push({ from: new Date(cursorStart).toISOString().slice(0, 10), to: new Date(cursorEnd).toISOString().slice(0, 10) });
+      cursorEnd = cursorStart - 86400000;
+    }
+    chunksFetched = chunks.length;
+
+    for (let b = 0; b < chunks.length; b += 4) {
+      const batch = chunks.slice(b, b + 4);
+      const settled = await Promise.all(batch.map((ch) =>
+        fetchUpstoxJsonWithRetry(`${UPSTOX_BASE}/v3/historical-candle/${encKey}/${unit}/${step}/${ch.to}/${ch.from}`)
+      ));
+      for (const item of settled) {
+        if (item.ok) allRaw.push(...item.candles);
+        else if (item.error) lastErr = item.error;
       }
-    } catch (_) {}
-    // Backup: if 5m/15m intraday returned 0 bars right after 09:15 open, synthesize exact buckets from Upstox 1m intraday!
-    if (intraCount === 0 && unit === 'minutes' && step > 1) {
-      try {
-        const ir1 = await fetch(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/minutes/1`, { headers: hdrs });
-        const id1 = await ir1.json().catch(() => ({}));
-        if (ir1.ok && id1?.status === 'success' && Array.isArray(id1?.data?.candles) && id1.data.candles.length) {
-          allRaw.push(...id1.data.candles);
-        }
-      } catch (_) {}
     }
   }
 
@@ -1183,13 +1216,18 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
       if (r.oi > 0) prev.oi = r.oi;
     }
   }
-  const stepMs = unit === 'minutes' ? step * 60000 : unit === 'hours' ? step * 3600000 : 86400000;
   const nowConfirmMs = Date.now() - 1500;
   const bars = Array.from(byTs.values()).sort((a, b) => a.time - b.time).map((b, idx, arr) => ({
     ...b,
-    confirmed: (idx < arr.length - 1) || ((b.time + stepMs) <= nowConfirmMs)
+    confirmed: (idx < arr.length - 1) || ((b.time + stepMsCalc) <= nowConfirmMs)
   }));
-  return { ok: true, status: 200, source: 'LIVE (Upstox Free API V3)', bars, chunksFetched: chunks.length, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
+  const payload = { ok: true, status: 200, source: 'LIVE (Upstox Free API V3)', bars, chunksFetched, intraCount, ltp: bars[bars.length - 1]?.close ?? null, timestamp: Date.now() };
+  UPSTOX_CANDLE_CACHE.set(cacheKey, { ts: Date.now(), payload });
+  if (UPSTOX_CANDLE_CACHE.size > 60) {
+    const firstK = UPSTOX_CANDLE_CACHE.keys().next().value;
+    if (firstK) UPSTOX_CANDLE_CACHE.delete(firstK);
+  }
+  return payload;
 }
 
 
@@ -1613,7 +1651,7 @@ function wEvaluateLatestClosedOrb1mSignal(symbol, bars5m = [], bars1m = [], user
         strategyId: 'ORB_930_935', entryTimeframe: '1m', instrument: symbol,
         direction: isLong ? 'LONG' : 'SHORT', optionBias: isLong ? 'CE' : 'PE',
         tier, setup: 'ORB_WICK_RETEST', timestamp: b.time, signalCloseTime: b.time + 60000,
-        entry, sl, t1, t2, t3, riskReward: `1:${minRR} / 1:${minRR + 1} / 1:${minRR + 2}`,
+        entry, sl, t1, t2, t3, riskDistance: Number(dist.toFixed(2)), riskReward: `1:${minRR} / 1:${minRR + 1} / 1:${minRR + 2}`,
         refStrike: Math.round(entry / meta.strikeStep) * meta.strikeStep, adx: 24
       };
     }
@@ -1952,6 +1990,66 @@ function wPickCloudOptionAndProject({ chain, sig, meta, greeksCfg = {} }) {
   };
 }
 
+
+function wSanitizeTradeObj(t) {
+  if (!t || typeof t !== 'object') return { trade: t, healed: false };
+  let healed = false;
+  const und = String(t.underlying || (String(t.instrument || '').split('_')[0]) || 'NIFTY').toUpperCase();
+  const meta = INDEX_META[und] || { lotSize: 65, strikeStep: 50 };
+  const lotSize = (Number.isFinite(Number(t.lotSize)) && Number(t.lotSize) > 0) ? Number(t.lotSize) : meta.lotSize;
+  if (t.lotSize !== lotSize) { t.lotSize = lotSize; healed = true; }
+
+  const lots = (Number.isFinite(Number(t.lots)) && Number(t.lots) >= 1)
+    ? Math.floor(Number(t.lots))
+    : ((Number.isFinite(Number(t.executedQuantity)) && Number(t.executedQuantity) > 0) ? Math.max(1, Math.round(Number(t.executedQuantity) / lotSize)) : 1);
+  if (!Number.isFinite(Number(t.lots)) || Number(t.lots) < 1) { t.lots = lots; healed = true; }
+
+  if (!Number.isFinite(Number(t.executedQuantity)) || Number(t.executedQuantity) <= 0) {
+    t.executedQuantity = lots * lotSize;
+    healed = true;
+  }
+  if (t.status !== 'CLOSED' && (!Number.isFinite(Number(t.remainingQuantity)) || Number(t.remainingQuantity) <= 0)) {
+    t.remainingQuantity = t.executedQuantity;
+    healed = true;
+  }
+  if (!Number.isFinite(Number(t.originalEntry)) || Number(t.originalEntry) <= 0) {
+    const fbPx = (Number.isFinite(Number(t.lastMarkedPrice)) && Number(t.lastMarkedPrice) > 0)
+      ? Number(t.lastMarkedPrice)
+      : ((Number.isFinite(Number(t.averagePrice)) && Number(t.averagePrice) > 0) ? Number(t.averagePrice) : 100);
+    t.originalEntry = Number(fbPx.toFixed(2));
+    healed = true;
+  }
+  if (!Number.isFinite(Number(t.averagePrice)) || Number(t.averagePrice) <= 0) {
+    t.averagePrice = t.originalEntry;
+    healed = true;
+  }
+  if (!Number.isFinite(Number(t.lastMarkedPrice)) || Number(t.lastMarkedPrice) <= 0) {
+    t.lastMarkedPrice = t.originalEntry;
+    healed = true;
+  }
+  if (!Number.isFinite(Number(t.currentSL)) || Number(t.currentSL) <= 0) {
+    t.currentSL = Number(Math.max(1, t.originalEntry * 0.8).toFixed(2));
+    healed = true;
+  }
+  if (!Number.isFinite(Number(t.initialSL)) || Number(t.initialSL) <= 0) {
+    t.initialSL = t.currentSL;
+    healed = true;
+  }
+  if (!t.targets || !Number.isFinite(Number(t.targets.t1))) {
+    const r = Math.max(5, Number((t.originalEntry - t.currentSL).toFixed(2)) || 20);
+    t.targets = {
+      t1: Number((t.originalEntry + r).toFixed(2)),
+      t2: Number((t.originalEntry + r * 2).toFixed(2)),
+      t3: Number((t.originalEntry + r * 3).toFixed(2))
+    };
+    healed = true;
+  }
+  if (healed) {
+    t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+  }
+  return { trade: t, healed };
+}
+
 async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   const ist = new Date(Date.now() + 19800000);
   const dateKey = ist.toISOString().slice(0, 10);
@@ -2105,7 +2203,18 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
 
   // 1. Reconcile ALL Open D1 Trades (Spot T1->Cost, T2->T1, T3/SL Exit, 15:15 EOD Square-Off)
   const openRows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING')").all();
-  const openTrades = (openRows.results || []).map((r) => JSON.parse(r.payload_json));
+  const openTrades = [];
+  for (const r of (openRows.results || [])) {
+    try {
+      const parsedT = JSON.parse(r.payload_json);
+      const { trade: cleanT, healed } = wSanitizeTradeObj(parsedT);
+      if (healed && env?.DB) {
+        await env.DB.prepare('UPDATE trades SET payload_json = ?, updated_at = ? WHERE trade_id = ?')
+          .bind(JSON.stringify(cleanT), cleanT.timestamps.updatedAt, cleanT.tradeId).run().catch(() => {});
+      }
+      openTrades.push(cleanT);
+    } catch (_) {}
+  }
   report.monitoredOpenTrades = openTrades.length;
 
   const spotCache = new Map();
@@ -2605,7 +2714,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
             const hedgeRow = liveChain?.rows?.find((r) => r.strike === sHedge);
             const mLeg = optType === 'PE' ? mainRow?.pe : mainRow?.ce;
             const hLeg = optType === 'PE' ? hedgeRow?.pe : hedgeRow?.ce;
-            const mainPrem = Number.isFinite(mLeg?.ltp) && mLeg.ltp > 0 ? mLeg.ltp : Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.75).toFixed(2)));
+            const mainPrem = Number.isFinite(mLeg?.ltp) && mLeg.ltp > 0 ? mLeg.ltp : Math.max(45, Number((Math.max(20, Number.isFinite(Number(sig.riskDistance)) && Number(sig.riskDistance) > 0 ? Number(sig.riskDistance) : Math.abs(Number(sig.entry) - Number(sig.sl)) || 30) * 1.75).toFixed(2)));
             const hedgePrem = Number.isFinite(hLeg?.ltp) && hLeg.ltp > 0 ? hLeg.ltp : Math.max(12, Number((mainPrem * 0.42).toFixed(2)));
             const netCash = preferCredit ? Number((mainPrem - hedgePrem).toFixed(2)) : Number(-(mainPrem - hedgePrem).toFixed(2));
             const maxPUnit = preferCredit ? Math.abs(netCash) : Math.max(10, width - Math.abs(netCash));
@@ -2641,8 +2750,9 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           }
 
           if (wantSingle && currentOpenCount < maxOpen) {
-            const realPrem = optPack ? optPack.ltp : Math.max(45, Number((Math.max(20, sig.riskDistance) * 1.8).toFixed(2)));
-            const optRisk = optPack ? optPack.riskUnit : Math.max(5, Number((sig.riskDistance * 0.55).toFixed(2)));
+            const realPrem = optPack ? optPack.ltp : Math.max(45, Number((Math.max(20, Number.isFinite(Number(sig.riskDistance)) && Number(sig.riskDistance) > 0 ? Number(sig.riskDistance) : Math.abs(Number(sig.entry) - Number(sig.sl)) || 30) * 1.8).toFixed(2)));
+            const safeSpotRisk = Number.isFinite(Number(sig.riskDistance)) && Number(sig.riskDistance) > 0 ? Number(sig.riskDistance) : Math.max(15, Math.abs(Number(sig.entry) - Number(sig.sl)) || 30);
+            const optRisk = (optPack && Number.isFinite(optPack.riskUnit) && optPack.riskUnit > 0) ? optPack.riskUnit : Math.max(5, Number((safeSpotRisk * 0.55).toFixed(2)));
             const optSL = optPack ? optPack.optSL : Math.max(2, Number((realPrem - optRisk).toFixed(2)));
             const optT1 = optPack ? optPack.optT1 : Number((realPrem + optRisk).toFixed(2));
             const optT2 = optPack ? optPack.optT2 : Number((realPrem + optRisk * 2).toFixed(2));
@@ -2991,7 +3101,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.2.0',
+        version: '4.2.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -3208,7 +3318,8 @@ export default {
         interval: u.searchParams.get('interval') || '5m',
         days: u.searchParams.get('days') ? Number(u.searchParams.get('days')) : null,
         fromDateOverride: u.searchParams.get('from') || '',
-        toDateOverride: u.searchParams.get('to') || ''
+        toDateOverride: u.searchParams.get('to') || '',
+        intradayOnly: u.searchParams.get('intraday_only') === '1'
       });
       return new Response(JSON.stringify(out), { status: out.status || 200, headers: cors });
     }
@@ -3336,7 +3447,7 @@ export default {
       if (!env?.DB) return new Response(JSON.stringify({ trades: [], d1Bound: false, warning: 'D1 DB not bound' }), { status: 200, headers: cors });
       const modeFilter = (u.searchParams.get('mode') || '').toUpperCase();
       const rows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 300').all();
-      let trades = (rows.results || []).map((r) => JSON.parse(r.payload_json));
+      let trades = (rows.results || []).map((r) => wSanitizeTradeObj(JSON.parse(r.payload_json)).trade);
       if (modeFilter === 'PAPER' || modeFilter === 'LIVE') {
         trades = trades.filter((t) => (t.executionMode || 'PAPER').toUpperCase() === modeFilter);
       }

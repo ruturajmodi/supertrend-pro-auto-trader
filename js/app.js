@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.2.0)
+// js/app.js — Institutional Workstation Controller (v4.2.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -345,7 +345,7 @@ const _wsPendingSpotSyms = new Set();
 
 function collectDesiredWsInstrumentKeys() {
   const keys = [];
-  const syms = getScopedFastFetchSymbols();
+  const syms = Array.from(new Set([...getScopedFastFetchSymbols(), ...MARKET_OVERVIEW_SYMBOLS]));
   for (const s of syms) {
     const inst = getInstrumentBySymbol(s);
     if (inst?.upstoxKey) keys.push(inst.upstoxKey);
@@ -402,7 +402,8 @@ const upstoxWS = new UpstoxV3WebSocketClient({
     let hasOptUpdates = false;
     let tradeStateChanged = false;
 
-    for (const [ikey, ltpc] of Object.entries(feeds || {})) {
+    for (const [rawKey, ltpc] of Object.entries(feeds || {})) {
+      const ikey = String(rawKey || '').replace(':', '|');
       const ltp = Number(ltpc?.ltp);
       if (!Number.isFinite(ltp) || ltp <= 0) continue;
       const cp = Number(ltpc?.cp);
@@ -902,16 +903,18 @@ async function verifyWorkerHealth(silent = false) {
     execEngine.sahiStaticIpVerified = Boolean(d.sahiStaticIpVerified);
     liveExecEngine.sahiStaticIpVerified = Boolean(d.sahiStaticIpVerified);
 
+    const checks = [];
     if (!d.upstoxConfigured) {
       state.conn.upstox = { state: 'disconnected', detail: 'Upstox token not configured in Worker' };
     } else {
-      await verifyUpstoxStatus();
+      checks.push(verifyUpstoxStatus());
     }
     if (!d.sahiConfigured) {
       state.conn.sahi = { state: 'disconnected', detail: 'SAHI_ACCESS_TOKEN not configured in Worker', staticIpVerified: Boolean(d.sahiStaticIpVerified), gatewayConfigured: Boolean(d.sahiStaticIpGatewayConfigured) };
     } else {
-      await verifySahiStatus();
+      checks.push(verifySahiStatus());
     }
+    if (checks.length) await Promise.allSettled(checks);
     renderTopbarStatuses();
     if (!silent) showToast({ type: 'NEW_SIGNAL', title: 'Worker Verified', body: `D1: ${d.d1Bound} | Upstox: ${d.upstoxConfigured} | Sahi Static IP: ${d.sahiStaticIpVerified}` });
     return d;
@@ -934,6 +937,12 @@ async function verifyUpstoxStatus() {
     const mapped = String(d.state || 'ERROR').toLowerCase();
     state.conn.upstox = { state: mapped, detail: d.error || (d.niftyLtp ? `Connected (NIFTY ${d.niftyLtp})` : 'Connected') };
     renderTopbarStatuses();
+    if (mapped === 'connected') {
+      syncUpstoxWebSocketLifecycle();
+      if (!isDemoActive() && String(state.dataSource || '').includes('DELAYED')) {
+        fetchInstrumentData(state.activeSymbol, true, false).then(() => { renderAll(); syncMainChart(false); }).catch(() => {});
+      }
+    }
     return d;
   } catch (err) {
     state.conn.upstox = { state: 'error', detail: err.message };
@@ -1846,7 +1855,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   const hasWarm5m = Boolean(existingCache?.bars5m?.length >= 180);
   const canReuse60m = Boolean(fromAutoPoll && existingCache?.bars60m?.length >= 60 && (nowTs - (existingCache.fetched60mAt || 0)) < 5 * 60 * 1000);
   const canReuse1d = Boolean(fromAutoPoll && existingCache?.bars1d?.length >= 50 && (nowTs - (existingCache.fetched1dAt || 0)) < 60 * 60 * 1000);
-  const useUpstoxNow = state.conn.upstox.state === 'connected' && Boolean(inst.upstoxKey);
+  const useUpstoxNow = Boolean(state.workerUrl && inst.upstoxKey && (state.conn.upstox.state === 'connected' || state.conn.worker.health?.upstoxConfigured));
   const fetchDays5m = (fromAutoPoll && hasWarm5m) ? 5 : 25;
 
   const mergeIncrementalBars = (oldBars = [], newBars = [], tfMin = 5) => {
@@ -1885,12 +1894,14 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   let bars1m = existingCache?.bars1m || null;
 
   if (useUpstoxNow) {
+    const fastIntra = Boolean(fromAutoPoll && hasWarm5m);
+    const hasWarm1m = Boolean(existingCache?.bars1m?.length >= 20);
     const fetchU5mWithRetry = async () => {
       try {
-        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, fetchDays5m);
-      } catch (_) {
+        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, fetchDays5m, { intradayOnly: fastIntra });
+      } catch (e1) {
         await new Promise((r) => setTimeout(r, 450));
-        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, Math.min(fetchDays5m, 5));
+        return await fetchUpstoxOHLC(state.workerUrl, inst, '5m', state.workerApiKey, Math.min(fetchDays5m, 5), { intradayOnly: false });
       }
     };
     try {
@@ -1898,15 +1909,19 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
         fetchU5mWithRetry(),
         canReuse60m ? Promise.resolve({ bars: existingCache.bars60m }) : fetchUpstoxOHLC(state.workerUrl, inst, '60m', state.workerApiKey, 180).catch(() => null),
         canReuse1d ? Promise.resolve({ bars: existingCache.bars1d }) : fetchUpstoxOHLC(state.workerUrl, inst, '1d', state.workerApiKey, 500).catch(() => null),
-        want1mOrb ? fetchUpstoxOHLC(state.workerUrl, inst, '1m', state.workerApiKey, 3).catch(() => null) : Promise.resolve(null)
+        want1mOrb ? fetchUpstoxOHLC(state.workerUrl, inst, '1m', state.workerApiKey, 3, { intradayOnly: Boolean(fromAutoPoll && hasWarm1m) }).catch(() => null) : Promise.resolve(null)
       ]);
       ltf = u5m;
-      if (u1m?.bars?.length >= 10) bars1m = u1m.bars;
+      state.lastUpstoxCandleError = null;
+      if (u1m?.bars?.length >= 5) bars1m = u1m.bars;
       if (!canReuse60m && u60m?.bars?.length >= 60) fetched60mAt = nowTs;
       if (!canReuse1d && u1d?.bars?.length >= 20) fetched1dAt = nowTs;
       htf = (u60m?.bars?.length >= 60) ? u60m : { bars: resampleToHTF(ltf.bars, 60) };
       daily = (u1d?.bars?.length >= 20) ? u1d : { bars: resampleToDaily(ltf.bars) };
-    } catch (_) { ltf = null; }
+    } catch (uErr) {
+      state.lastUpstoxCandleError = uErr?.message || 'Upstox candles failed';
+      ltf = null;
+    }
   }
   if (!ltf) {
     if (!inst.yahoo) throw new Error(`No Yahoo symbol mapping for ${symbol}`);
@@ -2408,6 +2423,7 @@ async function reconcileFromCloudOnResume() {
 
   const changedPaper = tradeManager.trades.some((t) => !beforePaperIds.has(`${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
   const changedLive = liveTradeManager.trades.some((t) => !beforeLiveIds.has(`${t.tradeId}:${t.status}:${t.currentSL}:${t.spotTracking?.currentSpotSL}`));
+  if (upstoxWS.isLiveConnected()) upstoxWS.syncKeys(collectDesiredWsInstrumentKeys());
   if (changedPaper || changedLive) {
     showToast({ type: 'ENTRY', title: 'Synced Background Trades', body: 'Updated open positions & P&L from Cloudflare 24×7 Cloud Engine.' });
     renderAll();
@@ -2741,7 +2757,7 @@ function renderDashboard() {
   const remRiskBudget = Math.max(0, maxDailyLoss - dailyLossUsed);
 
   document.getElementById('dash-feed-meta').textContent =
-    `Mode: ${state.workspaceMode} · Active: ${state.activeSymbol} (${state.activeTimeframe}) · Feed: ${isDemoActive() ? 'DEMO SIMULATION' : state.dataSource} · Store: ${tm.persistenceSource}` +
+    `Mode: ${state.workspaceMode} · Active: ${state.activeSymbol} (${state.activeTimeframe}) · Feed: ${isDemoActive() ? 'DEMO SIMULATION' : state.dataSource}${(!isDemoActive() && state.lastUpstoxCandleError && String(state.dataSource || '').includes('DELAYED')) ? ' [' + state.lastUpstoxCandleError.slice(0, 48) + ']' : ''} · Store: ${tm.persistenceSource}` +
     (state.lastEvalTime ? ` · Updated ${fmtISTTime(state.lastEvalTime)} IST` : '');
 
   const kpis = [
@@ -2799,7 +2815,7 @@ function renderDashboard() {
               <div class="flex" style="gap:5px;">
                 <span class="badge ${dirBadgeCls}">${dirBadgeTxt}</span>
                 <strong style="font-size:12.5px;">${t.instrument}</strong>
-                <span class="num muted" style="font-size:11px;">x${t.remainingQuantity}</span>
+                <span class="num muted" style="font-size:11px;">x${Number.isFinite(Number(t.remainingQuantity)) ? t.remainingQuantity : '--'}</span>
                 ${isSp
                   ? `<span class="badge b-neutral num" data-live-maxp="${t.tradeId}">${t.lastProfitPctOfMax ?? 0}% MaxP</span>`
                   : `<span class="tp-stepper"><span class="tp-step ${m.t1 ? 'hit' : ''}">T1</span><span class="tp-step ${m.t2 ? 'hit' : ''}">T2</span><span class="tp-step ${m.t3 ? 'hit' : ''}">T3</span></span>`}
@@ -2807,7 +2823,7 @@ function renderDashboard() {
               <div class="num muted" style="font-size:11px;margin-top:2px;">
                 ${isSp
                   ? `Net ${t.spreadMeta?.isCredit ? 'Cr' : 'Dr'} ₹${t.originalEntry} · MaxP ₹${Math.round(t.spreadMeta?.maxProfitTotal || 0)} · Θ ${t.greeks?.thetaPerDayINR >= 0 ? '+' : ''}₹${Math.round(t.greeks?.thetaPerDayINR || 0)}/d · <span class="bear">${slTxt}</span>`
-                  : `Avg ₹${t.originalEntry} · LTP <strong data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</strong> · <span class="bear">${slTxt}</span>`}
+                  : `Avg ₹${Number.isFinite(Number(t.originalEntry)) ? Number(t.originalEntry).toFixed(2) : '--'} · LTP <strong data-live-ltp="${t.tradeId}">₹${Number.isFinite(ltp) ? ltp.toFixed(2) : '--'}</strong> · <span class="bear">${slTxt}</span>`}
               </div>
               ${legsChips}
             </div>
@@ -5537,7 +5553,7 @@ function renderOpenTrades() {
                   <span class="badge ${t.status === 'REVERSAL_PENDING' ? 'b-warn' : 'b-neutral'}">${t.status}</span>
                 </div>
                 <div class="muted" style="font-size:10.5px;margin-top:2px;">
-                  Qty <strong class="num">${t.remainingQuantity}/${t.executedQuantity}</strong> · ${t.executionMode || state.workspaceMode}${t.greeks ? ` · Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}` : ''}
+                  Qty <strong class="num">${Number.isFinite(Number(t.remainingQuantity)) ? t.remainingQuantity : '--'}/${Number.isFinite(Number(t.executedQuantity)) ? t.executedQuantity : '--'}</strong> · ${t.executionMode || state.workspaceMode}${t.greeks ? ` · Δ${Number(t.greeks.delta).toFixed(2)} Θ${Number(t.greeks.theta).toFixed(1)}` : ''}
                 </div>
               </div>
               <div class="pos-card-pnl num">
@@ -5546,7 +5562,7 @@ function renderOpenTrades() {
               </div>
             </div>
             <div class="pos-card-grid num">
-              <div><span class="lbl">Avg Entry</span>₹${t.originalEntry}</div>
+              <div><span class="lbl">Avg Entry</span>₹${Number.isFinite(Number(t.originalEntry)) ? Number(t.originalEntry).toFixed(2) : '--'}</div>
               <div><span class="lbl">Current SL</span><span class="bear" style="font-weight:700;">${slDisp}</span></div>
               <div><span class="lbl">Milestones</span>
                 <div class="tp-stepper">
@@ -6637,7 +6653,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.2.0)',
+    'Complete Operations & User Manual (v4.2.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6647,7 +6663,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.2.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.2.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8019,7 +8035,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.2.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.2.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
@@ -8392,7 +8408,7 @@ Promise.all([tradeManager.restoreAndReconcile(), liveTradeManager.restoreAndReco
     // Await Worker + Upstox connection state BEFORE first fetch so boot never falls back to Delayed Yahoo!
     await Promise.race([
       verifyWorkerHealth(true).then(() => { syncCloudAutomationConfig(true); fetchCloudStatus(); }),
-      new Promise((r) => setTimeout(r, 2500))
+      new Promise((r) => setTimeout(r, 4500))
     ]);
   }
   refreshWakeLock();

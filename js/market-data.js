@@ -347,13 +347,14 @@ export async function fetchHistorical5mRange(workerUrl, yahooSymbol, days = 30) 
   return fetchWorkerOHLC(workerUrl, yahooSymbol, '5m', '1mo');
 }
 
-export async function fetchUpstoxOHLC(workerUrl, instrument, interval = '5m', apiSecret = '', days = null) {
+export async function fetchUpstoxOHLC(workerUrl, instrument, interval = '5m', apiSecret = '', days = null, { intradayOnly = false } = {}) {
   const cleanUrl = (workerUrl || '').replace(/\/+$/, '');
   if (!cleanUrl || !instrument?.upstoxKey) throw new Error('Upstox Worker URL or instrument key missing.');
   const headers = {};
   if (apiSecret) headers['X-API-Key'] = apiSecret;
   const daysQs = Number.isFinite(days) && days > 0 ? `&days=${Math.round(days)}` : '';
-  const url = `${cleanUrl}/api/upstox/candles?instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=${encodeURIComponent(interval)}${daysQs}&_t=${Date.now()}`;
+  const intraQs = intradayOnly ? '&intraday_only=1' : '';
+  const url = `${cleanUrl}/api/upstox/candles?instrument_key=${encodeURIComponent(instrument.upstoxKey)}&interval=${encodeURIComponent(interval)}${daysQs}${intraQs}&_t=${Date.now()}`;
   const res = await fetchWithTimeout(url, { headers }, 18000);
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok || !Array.isArray(data.bars) || !data.bars.length) {

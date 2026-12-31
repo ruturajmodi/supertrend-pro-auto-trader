@@ -712,6 +712,65 @@ export class CentralTradeManager {
     return { ok: true, action: 'CLOSED', reason, trade };
   }
 
+  _sanitizeTrade(t) {
+    if (!t || typeof t !== 'object') return false;
+    let healed = false;
+    const und = String(t.underlying || String(t.instrument || '').split('_')[0] || 'NIFTY').toUpperCase();
+    const defLot = und === 'SENSEX' ? 25 : und === 'BANKNIFTY' ? 30 : und === 'FINNIFTY' ? 60 : und === 'MIDCPNIFTY' ? 120 : 65;
+    const lotSize = (Number.isFinite(Number(t.lotSize)) && Number(t.lotSize) > 0) ? Number(t.lotSize) : defLot;
+    if (t.lotSize !== lotSize) { t.lotSize = lotSize; healed = true; }
+
+    const lots = (Number.isFinite(Number(t.lots)) && Number(t.lots) >= 1)
+      ? Math.floor(Number(t.lots))
+      : ((Number.isFinite(Number(t.executedQuantity)) && Number(t.executedQuantity) > 0) ? Math.max(1, Math.round(Number(t.executedQuantity) / lotSize)) : 1);
+    if (!Number.isFinite(Number(t.lots)) || Number(t.lots) < 1) { t.lots = lots; healed = true; }
+
+    if (!Number.isFinite(Number(t.executedQuantity)) || Number(t.executedQuantity) <= 0) {
+      t.executedQuantity = lots * lotSize;
+      healed = true;
+    }
+    if (t.status !== 'CLOSED' && (!Number.isFinite(Number(t.remainingQuantity)) || Number(t.remainingQuantity) <= 0)) {
+      t.remainingQuantity = t.executedQuantity;
+      healed = true;
+    }
+    if (!Number.isFinite(Number(t.originalEntry)) || Number(t.originalEntry) <= 0) {
+      const fb = (Number.isFinite(Number(t.lastMarkedPrice)) && Number(t.lastMarkedPrice) > 0)
+        ? Number(t.lastMarkedPrice)
+        : ((Number.isFinite(Number(t.averagePrice)) && Number(t.averagePrice) > 0) ? Number(t.averagePrice) : 100);
+      t.originalEntry = Number(fb.toFixed(2));
+      healed = true;
+    }
+    if (!Number.isFinite(Number(t.averagePrice)) || Number(t.averagePrice) <= 0) {
+      t.averagePrice = t.originalEntry;
+      healed = true;
+    }
+    if (!Number.isFinite(Number(t.lastMarkedPrice)) || Number(t.lastMarkedPrice) <= 0) {
+      t.lastMarkedPrice = t.originalEntry;
+      healed = true;
+    }
+    if (!Number.isFinite(Number(t.currentSL)) || Number(t.currentSL) <= 0) {
+      t.currentSL = Number(Math.max(1, t.originalEntry * 0.8).toFixed(2));
+      healed = true;
+    }
+    if (!Number.isFinite(Number(t.initialSL)) || Number(t.initialSL) <= 0) {
+      t.initialSL = t.currentSL;
+      healed = true;
+    }
+    if (!t.targets || !Number.isFinite(Number(t.targets.t1))) {
+      const r = Math.max(5, Math.abs(t.originalEntry - t.currentSL) || 20);
+      t.targets = {
+        t1: Number((t.originalEntry + r).toFixed(2)),
+        t2: Number((t.originalEntry + r * 2).toFixed(2)),
+        t3: Number((t.originalEntry + r * 3).toFixed(2))
+      };
+      healed = true;
+    }
+    if (healed) {
+      t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+    }
+    return healed;
+  }
+
   calcUnrealizedPnL(trade, cmp) {
     if (!trade || trade.status === 'CLOSED') return 0;
     if (trade.structureType === 'SPREAD' && Array.isArray(trade.legs) && trade.legs.length) {
@@ -722,9 +781,11 @@ export class CentralTradeManager {
       }
       return Number((pnlPerUnit * (trade.remainingQuantity || 0)).toFixed(2));
     }
-    if (!Number.isFinite(cmp)) return 0;
-    const diff = trade.direction === 'LONG' ? (cmp - trade.originalEntry) : (trade.originalEntry - cmp);
-    return Number((diff * trade.remainingQuantity).toFixed(2));
+    const entry = Number(trade.originalEntry);
+    const remQty = Number(trade.remainingQuantity);
+    if (!Number.isFinite(cmp) || !Number.isFinite(entry) || !Number.isFinite(remQty) || remQty <= 0) return 0;
+    const diff = trade.direction === 'LONG' ? (cmp - entry) : (entry - cmp);
+    return Number((diff * remQty).toFixed(2));
   }
 
   /* ---------- Bulletproof Local + Mode-Separated Cloudflare D1 Persistence ---------- */
@@ -808,6 +869,11 @@ export class CentralTradeManager {
         }
       } catch (_) {}
     }
+
+    let anyHealed = false;
+    this.trades.forEach((t) => { if (this._sanitizeTrade(t)) anyHealed = true; });
+    if (anyHealed) this.persist();
+    else this.saveLocalSync();
 
     return {
       source: this.persistenceSource,
