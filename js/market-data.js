@@ -262,7 +262,11 @@ function parseYahooChartJson(json, sourceLabel) {
   const change = (Number.isFinite(ltp) && Number.isFinite(prevClose)) ? Number((ltp - prevClose).toFixed(2)) : null;
   const changePct = (Number.isFinite(change) && prevClose > 0) ? Number(((change / prevClose) * 100).toFixed(2)) : null;
 
-  return { source: sourceLabel, bars, ltp, prevClose, change, changePct, fetchedAt: Date.now() };
+  const gran = String(meta.dataGranularity || '').toLowerCase();
+  const tfMap = { '1m': 1, '2m': 2, '5m': 5, '15m': 15, '30m': 30, '60m': 60, '1h': 60 };
+  const tfMin = tfMap[gran] || 0;
+  const cleanBars = tfMin > 0 ? normalizeIntradayBars(bars, tfMin) : bars;
+  return { source: sourceLabel, bars: cleanBars, ltp, prevClose, change, changePct, fetchedAt: Date.now() };
 }
 
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
@@ -355,9 +359,12 @@ export async function fetchUpstoxOHLC(workerUrl, instrument, interval = '5m', ap
   if (!res.ok || !data.ok || !Array.isArray(data.bars) || !data.bars.length) {
     throw new Error(data.error || `Upstox Candles HTTP ${res.status}`);
   }
+  const ivStr = String(interval || '5m').toLowerCase();
+  const ivMin = ivStr === '1m' ? 1 : ivStr === '5m' ? 5 : ivStr === '15m' ? 15 : (ivStr === '60m' || ivStr === '1h') ? 60 : 0;
+  const normBars = ivMin > 0 ? normalizeIntradayBars(data.bars, ivMin) : data.bars;
   return {
     source: 'LIVE (Upstox Free API)',
-    bars: data.bars,
+    bars: normBars,
     ltp: data.ltp ?? data.bars[data.bars.length - 1]?.close ?? null,
     prevClose: data.prevClose ?? null,
     change: data.change ?? null,
@@ -530,15 +537,80 @@ export function parseTradingViewCSV(csvText) {
   return { source: 'CSV_VALIDATION', bars };
 }
 
-export function getISTIntradayBucketStart(tsMs, tfMinutes = 60) {
+export export function getISTIntradayBucketStart(tsMs, tfMinutes = 5) {
   const IST_OFFSET = 19800000;
   const ist = new Date(tsMs + IST_OFFSET);
   const dayStartUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET;
+  if (tfMinutes >= 1440) return dayStartUtc + (9 * 60 + 15) * 60000;
   const sessionAnchorUtc = dayStartUtc + (9 * 60 + 15) * 60000; // Exact 09:15 IST market open anchor!
   const bucketMs = tfMinutes * 60000;
   const offsetFromAnchor = tsMs - sessionAnchorUtc;
   const bucketIdx = Math.floor(offsetFromAnchor / bucketMs);
   return sessionAnchorUtc + bucketIdx * bucketMs;
+}
+
+/**
+ * Snap every intraday bar onto its exact IST market-anchored bucket (e.g. 09:15, 09:20, 09:25 for 5m)
+ * and merge duplicate/off-grid bars properly (`open` from earliest, `high=max`, `low=min`, `close` from latest).
+ * Eliminates Yahoo's unaligned flat ticks (09:16:04, 09:18, 09:21) that pollute 5m charts!
+ */
+export function normalizeIntradayBars(bars = [], tfMinutes = 5, nowMs = Date.now()) {
+  if (!Array.isArray(bars) || !bars.length) return [];
+  const tf = Math.max(1, Number(tfMinutes) || 5);
+  const tfMs = tf * 60000;
+  const sorted = [...bars]
+    .filter((b) => b && Number.isFinite(b.time) && Number.isFinite(b.open) && Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close))
+    .sort((a, b) => a.time - b.time);
+
+  const byBucket = new Map();
+  for (const b of sorted) {
+    const bucketStart = tf >= 1440 ? b.time : getISTIntradayBucketStart(b.time, tf);
+    const dateKey = b.date || new Date(bucketStart + 19800000).toISOString().slice(0, 10);
+    const prev = byBucket.get(bucketStart);
+    if (!prev) {
+      byBucket.set(bucketStart, {
+        ...b,
+        time: bucketStart,
+        date: dateKey,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+        volume: Number(b.volume) || 0,
+        _rawLastTs: b.time
+      });
+    } else {
+      const incomingHasRange = (Number(b.high) - Number(b.low)) > 0.0001;
+      const prevHasRange = (prev.high - prev.low) > 0.0001;
+      // Preserve real OHLC open/wicks when merging a real bar with an off-grid 1-tick snapshot
+      prev.high = Math.max(prev.high, Number(b.high));
+      prev.low = Math.min(prev.low, Number(b.low));
+      if (b.time >= (prev._rawLastTs || 0)) {
+        prev.close = Number(b.close);
+        prev._rawLastTs = b.time;
+      }
+      if (!prevHasRange && incomingHasRange) {
+        prev.open = Number(b.open);
+      }
+      prev.volume = Math.max(prev.volume || 0, Number(b.volume) || 0);
+      if (b.volumeSource && !prev.volumeSource) {
+        prev.volumeSource = b.volumeSource;
+        prev.volumeProxySymbol = b.volumeProxySymbol;
+        prev.mappedVwap = b.mappedVwap;
+      }
+    }
+  }
+
+  const out = Array.from(byBucket.values()).sort((a, b) => a.time - b.time);
+  const confirmCutoff = nowMs - 1500;
+  return out.map((b, idx, arr) => {
+    const clean = { ...b };
+    delete clean._rawLastTs;
+    clean.confirmed = tf >= 1440
+      ? (idx < arr.length - 1)
+      : ((idx < arr.length - 1) || ((clean.time + tfMs) <= confirmCutoff));
+    return clean;
+  });
 }
 
 export function resampleToHTF(bars, htfMinutes = 60) {

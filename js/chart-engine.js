@@ -23,6 +23,8 @@ export class WorkstationChart {
     this.symbol = '';
     this.timeframe = '5m';
     this.chartType = 'candles';
+    this.marketOpen = false;
+    this._liveCandleCache = new Map(); // `${symbol}|${timeframe}` -> Map<bucketTs, bar>
 
     this.overlays = {
       supertrend: true,
@@ -91,29 +93,110 @@ export class WorkstationChart {
     this._recomputeIndicators = typeof fn === 'function' ? fn : null;
   }
 
-  setData({ symbol, timeframe, bars, series, cleanLevels, orbRange = null, signals, trades, precision = 2, resetView = false }) {
+  _getLiveCacheMap(symbol = this.symbol, timeframe = this.timeframe) {
+    const key = `${symbol || ''}|${timeframe || '5m'}`;
+    let m = this._liveCandleCache.get(key);
+    if (!m) { m = new Map(); this._liveCandleCache.set(key, m); }
+    return m;
+  }
+
+  _rememberLiveBar(bar, symbol = this.symbol, timeframe = this.timeframe) {
+    if (!bar || !Number.isFinite(bar.time)) return;
+    const m = this._getLiveCacheMap(symbol, timeframe);
+    m.set(bar.time, { ...bar });
+    if (m.size > 6) {
+      const oldest = Array.from(m.keys()).sort((a, b) => a - b)[0];
+      if (oldest !== undefined) m.delete(oldest);
+    }
+  }
+
+  setData({ symbol, timeframe, bars, series, cleanLevels, orbRange = null, signals, trades, precision = 2, resetView = false, isMarketOpen = null }) {
     const symbolChanged = symbol !== this.symbol || timeframe !== this.timeframe;
-    const prevLastBar = (!symbolChanged && this.bars.length) ? this.bars[this.bars.length - 1] : null;
+    if (typeof isMarketOpen === 'boolean') this.marketOpen = isMarketOpen;
+
+    // Save current forming bar AND immediately preceding bar into live cache before replacing array
+    if (!symbolChanged && this.bars.length && this.marketOpen) {
+      const nPrev = this.bars.length;
+      this._rememberLiveBar(this.bars[nPrev - 1], this.symbol, this.timeframe);
+      if (nPrev >= 2) this._rememberLiveBar(this.bars[nPrev - 2], this.symbol, this.timeframe);
+    }
+
     this.symbol = symbol || '';
     this.timeframe = timeframe || '5m';
-    const nextBars = Array.isArray(bars) ? bars.map((b) => ({ ...b })) : [];
+    const tfMin = this._tfMinutes();
 
-    // Preserve live forming candle OHLC ticks during market hours so boundary candle syncs never wipe live wicks!
-    if (prevLastBar && this.marketOpen && nextBars.length) {
-      const curBucket = this._getCurrentISTBucket(Date.now());
-      const incLast = nextBars[nextBars.length - 1];
-      if (prevLastBar.time === curBucket && incLast.time === curBucket) {
-        incLast.high = Math.max(incLast.high, prevLastBar.high);
-        incLast.low = Math.min(incLast.low, prevLastBar.low);
-        incLast.close = prevLastBar.close;
-        incLast.confirmed = false;
-      } else if (prevLastBar.time === curBucket && incLast.time < curBucket) {
-        // Broker intraday candle for current minute hasn't appeared yet — keep live forming candle seamlessly!
-        nextBars.push({ ...prevLastBar, confirmed: false });
+    // Normalize incoming intraday bars onto exact IST buckets (eliminates any unaligned flat bars!)
+    let nextBars = [];
+    if (Array.isArray(bars) && bars.length) {
+      if (tfMin < 1440) {
+        const byBucket = new Map();
+        for (const raw of bars) {
+          if (!raw || !Number.isFinite(raw.time) || !Number.isFinite(raw.close)) continue;
+          const bTs = this._getCurrentISTBucket(raw.time);
+          const prev = byBucket.get(bTs);
+          if (!prev) {
+            byBucket.set(bTs, { ...raw, time: bTs });
+          } else {
+            const prevHasRng = (prev.high - prev.low) > 0.0001;
+            const incHasRng = (raw.high - raw.low) > 0.0001;
+            prev.high = Math.max(prev.high, raw.high);
+            prev.low = Math.min(prev.low, raw.low);
+            prev.close = raw.close;
+            if (!prevHasRng && incHasRng) prev.open = raw.open;
+            prev.volume = Math.max(prev.volume || 0, raw.volume || 0);
+          }
+        }
+        nextBars = Array.from(byBucket.values()).sort((a, b) => a.time - b.time);
+      } else {
+        nextBars = bars.map((b) => ({ ...b }));
       }
     }
+
+    // Reconcile against live tick-built candles (both current forming bucket AND just-closed bucket!)
+    // Prevents closed or running candles from collapsing flat when API lags or returns 1-tick flat bars!
+    if (this.marketOpen && tfMin < 1440 && nextBars.length) {
+      const curBucket = this._getCurrentISTBucket(Date.now());
+      const prevBucket = curBucket - tfMin * 60000;
+      const liveMap = this._getLiveCacheMap(this.symbol, this.timeframe);
+      const byTs = new Map(nextBars.map((b) => [b.time, b]));
+
+      for (const targetTs of [prevBucket, curBucket]) {
+        const liveBar = liveMap.get(targetTs);
+        if (!liveBar) continue;
+        const apiBar = byTs.get(targetTs);
+        const isCurrent = targetTs === curBucket;
+        if (apiBar) {
+          const apiIsFlat = Math.abs(apiBar.high - apiBar.low) < 0.01;
+          const liveHasBody = Math.abs(liveBar.high - liveBar.low) >= 0.01;
+          if (apiIsFlat && liveHasBody) {
+            // Exchange API returned flat 1-tick bar -> preserve our live tick-accumulated OHLC!
+            apiBar.open = liveBar.open;
+            apiBar.high = Math.max(apiBar.high, liveBar.high);
+            apiBar.low = Math.min(apiBar.low, liveBar.low);
+            apiBar.close = liveBar.close;
+          } else {
+            // Exchange API returned real OHLC -> trust open & widen high/low with live ticks
+            apiBar.high = Math.max(apiBar.high, liveBar.high);
+            apiBar.low = Math.min(apiBar.low, liveBar.low);
+            if (isCurrent) apiBar.close = liveBar.close;
+          }
+          apiBar.confirmed = !isCurrent;
+        } else {
+          const lastApiTs = nextBars[nextBars.length - 1]?.time || 0;
+          if (targetTs > lastApiTs) {
+            byTs.set(targetTs, { ...liveBar, confirmed: !isCurrent });
+          }
+        }
+      }
+      nextBars = Array.from(byTs.values()).sort((a, b) => a.time - b.time);
+    }
+
     this.bars = nextBars;
-    this.series = series || (this._recomputeIndicators && this.bars.length ? this._recomputeIndicators(this.bars) : null);
+    // Recompute indicators whenever passed `series` doesn't match `this.bars.length` (keeps EMA/VWAP/ST synced!)
+    const seriesMatches = Boolean(series && Array.isArray(series.ema8) && series.ema8.length === this.bars.length);
+    this.series = seriesMatches
+      ? series
+      : (this._recomputeIndicators && this.bars.length ? this._recomputeIndicators(this.bars) : series || null);
     this.cleanLevels = Array.isArray(cleanLevels) ? cleanLevels : [];
     this.orbRange = orbRange || null;
     this.signals = Array.isArray(signals) ? signals : [];
@@ -163,27 +246,34 @@ export class WorkstationChart {
 
   updateLiveTick(ltp, tsMs = Date.now(), isMarketOpen = true) {
     this.marketOpen = Boolean(isMarketOpen);
-    if (!Number.isFinite(ltp) || !this.bars.length) return;
-    // Never mutate closed historical candles on holidays/after-hours!
+    if (!Number.isFinite(ltp) || ltp <= 0 || !this.bars.length) return;
     if (!this.marketOpen) {
       this.render();
       return;
     }
 
+    // Sanitize tick timestamp: never let a stale quote timestamp (>10s behind system clock) freeze candle rollover!
+    const nowMs = Date.now();
+    const safeTs = (Number.isFinite(tsMs) && Math.abs(nowMs - tsMs) <= 10000) ? tsMs : nowMs;
     const last = this.bars[this.bars.length - 1];
     const tfMin = this._tfMinutes();
-    const bucketStart = this._getCurrentISTBucket(tsMs);
+    const bucketStart = this._getCurrentISTBucket(safeTs);
     const dateKey = new Date(bucketStart + 19800000).toISOString().slice(0, 10);
 
-    // If live clock rolled into a NEW candle bucket, confirm previous bar & spawn fresh forming candle!
+    // If last bar itself somehow carried an unaligned timestamp inside the same bucket, snap it cleanly first
+    if (tfMin < 1440 && Number.isFinite(last.time) && this._getCurrentISTBucket(last.time) === bucketStart) {
+      last.time = bucketStart;
+    }
+
     const isNewBar = tfMin >= 1440
       ? (last.date && last.date !== dateKey)
       : (Number.isFinite(last.time) && bucketStart > last.time);
 
     if (isNewBar) {
       last.confirmed = true;
+      this._rememberLiveBar(last, this.symbol, this.timeframe);
       const openPx = Number.isFinite(last.close) ? last.close : ltp;
-      this.bars.push({
+      const freshBar = {
         time: bucketStart,
         date: dateKey,
         open: openPx,
@@ -192,11 +282,12 @@ export class WorkstationChart {
         close: ltp,
         volume: 0,
         confirmed: false
-      });
+      };
+      this.bars.push(freshBar);
+      this._rememberLiveBar(freshBar, this.symbol, this.timeframe);
       if (this.rightOffset === 0 && this.bars.length > 1800) {
         this.bars.shift();
       }
-      // Recompute full indicator arrays ONLY when a brand-new candle rolls over (once every 5m, NOT every 0.5s!)
       if (this._recomputeIndicators && this.bars.length) {
         this.series = this._recomputeIndicators(this.bars);
       }
@@ -205,6 +296,7 @@ export class WorkstationChart {
       if (ltp > last.high) last.high = ltp;
       if (ltp < last.low) last.low = ltp;
       last.confirmed = false;
+      this._rememberLiveBar(last, this.symbol, this.timeframe);
     }
     this.scheduleRender();
   }

@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.1.0)
+// js/app.js — Institutional Workstation Controller (v4.1.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -417,7 +417,7 @@ const upstoxWS = new UpstoxV3WebSocketClient({
         state.marketQuotes.set(spotSym, {
           ...(prev || {}),
           symbol: spotSym, ltp, prevClose, change, changePct, tickDir,
-          updatedAt: Number(currentTs) || now, source: 'UPSTOX WS V3'
+          updatedAt: now, source: 'UPSTOX WS V3'
         });
         _wsPendingSpotSyms.add(spotSym);
         if (uiPrefs.autoMonitorTrades && mktOpen && markAndTrailOpenTrades(spotSym, ltp)) {
@@ -1834,13 +1834,30 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
   const useUpstoxNow = state.conn.upstox.state === 'connected' && Boolean(inst.upstoxKey);
   const fetchDays5m = (fromAutoPoll && hasWarm5m) ? 5 : 25;
 
-  const mergeIncrementalBars = (oldBars = [], newBars = []) => {
-    if (!oldBars.length) return newBars;
+  const mergeIncrementalBars = (oldBars = [], newBars = [], tfMin = 5) => {
+    const normOld = normalizeIntradayBars(oldBars, tfMin);
+    const normNew = normalizeIntradayBars(newBars, tfMin);
+    if (!normOld.length) return normNew.slice(-2400);
     const byTs = new Map();
-    for (const b of oldBars) byTs.set(b.time, b);
-    for (const b of newBars) {
+    for (const b of normOld) byTs.set(b.time, b);
+    for (const b of normNew) {
       const prev = byTs.get(b.time);
-      byTs.set(b.time, prev && (b.volume || 0) === 0 && (prev.volume || 0) > 0 ? { ...b, volume: prev.volume, volumeSource: prev.volumeSource, volumeProxySymbol: prev.volumeProxySymbol, mappedVwap: prev.mappedVwap } : b);
+      if (!prev) {
+        byTs.set(b.time, b);
+      } else {
+        const incFlat = Math.abs(b.high - b.low) < 0.01;
+        const prevHasRange = Math.abs(prev.high - prev.low) >= 0.01;
+        const merged = (incFlat && prevHasRange)
+          ? { ...prev, high: Math.max(prev.high, b.high), low: Math.min(prev.low, b.low), close: b.close, confirmed: b.confirmed }
+          : { ...b, high: Math.max(prev.high, b.high), low: Math.min(prev.low, b.low) };
+        if ((merged.volume || 0) === 0 && (prev.volume || 0) > 0) {
+          merged.volume = prev.volume;
+          merged.volumeSource = prev.volumeSource;
+          merged.volumeProxySymbol = prev.volumeProxySymbol;
+          merged.mappedVwap = prev.mappedVwap;
+        }
+        byTs.set(b.time, merged);
+      }
     }
     return Array.from(byTs.values()).sort((a, b) => a.time - b.time).slice(-2400);
   };
@@ -1915,11 +1932,12 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     }
   }
 
-  const final5m = (fromAutoPoll && hasWarm5m) ? mergeIncrementalBars(existingCache.bars5m, ltf.bars) : ltf.bars;
+  const final5m = (fromAutoPoll && hasWarm5m) ? mergeIncrementalBars(existingCache.bars5m, ltf.bars, 5) : normalizeIntradayBars(ltf.bars, 5);
+  const final1m = bars1m ? mergeIncrementalBars(existingCache?.bars1m || [], bars1m, 1) : (existingCache?.bars1m || null);
   ltf.bars = final5m;
 
   state.barsBySymbol.set(symbol, {
-    bars1m: bars1m || existingCache?.bars1m || null,
+    bars1m: final1m,
     bars5m: final5m,
     bars15m: resampleToHTF(final5m, 15),
     bars60m: htf.bars,
@@ -1932,7 +1950,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     source: ltf.source
   });
 
-  const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source, bars1m);
+  const evalOut = runUnifiedEvaluation(inst, ltf.bars, htf.bars, daily.bars, ltf.ltp, ltf.source, final1m);
 
   // Auto-Monitor open trades (both direct stocks & index options via underlying delta estimate)
   if (uiPrefs.autoMonitorTrades && Number.isFinite(ltf.ltp)) {
@@ -1993,7 +2011,8 @@ function syncMainChart(resetView = false) {
     signals,
     trades,
     precision: inst?.precision ?? 2,
-    resetView
+    resetView,
+    isMarketOpen: Boolean(isDemoActive() || getIndianMarketStatus().isOpen)
   });
 }
 
@@ -2132,6 +2151,39 @@ function openHeaderWatchlistManager() {
 /**
  * High-frequency in-place DOM patcher (runs at 0.5s / 1s without rebuilding buttons or breaking mobile taps).
  */
+
+function updateCachedBarsWithLiveTick(symbol, ltp) {
+  const cache = state.barsBySymbol.get(symbol);
+  if (!cache || !Number.isFinite(ltp) || ltp <= 0) return;
+  const nowMs = Date.now();
+  const applyTickToList = (arr, tfMin) => {
+    if (!Array.isArray(arr) || !arr.length) return;
+    const bTs = getISTIntradayBucketStart(nowMs, tfMin);
+    const last = arr[arr.length - 1];
+    if (last.time === bTs) {
+      last.close = ltp;
+      if (ltp > last.high) last.high = ltp;
+      if (ltp < last.low) last.low = ltp;
+      last.confirmed = false;
+    } else if (bTs > last.time) {
+      last.confirmed = true;
+      const op = Number.isFinite(last.close) ? last.close : ltp;
+      arr.push({
+        time: bTs,
+        date: new Date(bTs + 19800000).toISOString().slice(0, 10),
+        open: op, high: Math.max(op, ltp), low: Math.min(op, ltp), close: ltp,
+        volume: 0, confirmed: false
+      });
+      if (arr.length > 2400) arr.shift();
+    }
+  };
+  applyTickToList(cache.bars5m, 5);
+  if (cache.bars1m?.length) applyTickToList(cache.bars1m, 1);
+  if (cache.bars15m?.length) applyTickToList(cache.bars15m, 15);
+  if (cache.bars60m?.length) applyTickToList(cache.bars60m, 60);
+  cache.ltp = ltp;
+}
+
 function patchLiveQuotesDOM(updatedSymbols = []) {
   for (const sym of updatedSymbols) {
     const q = state.marketQuotes.get(sym);
@@ -2176,7 +2228,9 @@ function patchLiveQuotesDOM(updatedSymbols = []) {
   if (actQ && Number.isFinite(actQ.ltp) && !isDemoActive()) {
     state.ltp = actQ.ltp;
     if (state.activePage === 'dashboard') {
-      mainChart.updateLiveTick(actQ.ltp, actQ.updatedAt || Date.now(), getIndianMarketStatus().isOpen);
+      const mktLiveNow = getIndianMarketStatus().isOpen;
+      if (mktLiveNow) updateCachedBarsWithLiveTick(state.activeSymbol, actQ.ltp);
+      mainChart.updateLiveTick(actQ.ltp, Date.now(), mktLiveNow);
       const clPx = document.getElementById('cl-live-px-val');
       const clTm = document.getElementById('cl-live-tm-val');
       const clDiv = document.getElementById('cl-live-div-px');
@@ -2330,6 +2384,7 @@ async function reconcileFromCloudOnResume() {
 }
 
 document.addEventListener('visibilitychange', () => {
+  syncUpstoxWebSocketLifecycle();
   if (document.visibilityState === 'visible') {
     reconcileFromCloudOnResume();
     if (uiPrefs.autoPollEnabled && !isDemoActive() && isAutoPollPermittedNow()) runLiveQuoteTick({ manual: false });
@@ -4029,6 +4084,7 @@ function renderOptionChainPage({ centerOnSpot = false, preserveVScroll = false }
     ? mapSpotSRToOptionChainStrikes(spotCLPack.levels, chain.rows, refSpot, inst?.strikeStep || 50, an)
     : new Map();
   renderOptionChainSRPanel(sym, chain);
+  if (upstoxWS.isLiveConnected()) upstoxWS.syncKeys(collectDesiredWsInstrumentKeys());
   if (kpiBox) {
     const items = [
       { lbl: 'PCR', val: an.pcr != null ? String(an.pcr) : '--', cls: an.pcr > 1 ? 'bull' : an.pcr < 0.8 ? 'bear' : '' },
@@ -6549,7 +6605,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.1.0)',
+    'Complete Operations & User Manual (v4.1.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6559,7 +6615,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.1.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.1.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -7930,7 +7986,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.1.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.1.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

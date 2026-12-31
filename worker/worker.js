@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.1.0):
+// Cloudflare Worker (Production v4.1.1):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -975,11 +975,35 @@ async function fetchYahooBars(ySym, interval = '5m', range = '5d') {
   const ts = r0.timestamp || [];
   const q = r0.indicators?.quote?.[0] || {};
   const bars = [];
+  const ivStr = String(interval || '5m').toLowerCase();
+  const tfMin = ivStr === '1m' ? 1 : ivStr === '5m' ? 5 : ivStr === '15m' ? 15 : (ivStr === '60m' || ivStr === '1h') ? 60 : 0;
+  const byB = new Map();
   for (let i = 0; i < ts.length; i++) {
     const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], c = q.close?.[i], v = q.volume?.[i] ?? 0;
     if ([o, h, l, c].some((x) => x == null || !Number.isFinite(x))) continue;
-    bars.push({ time: ts[i] * 1000, open: o, high: h, low: l, close: c, volume: Number.isFinite(v) ? v : 0, confirmed: i < ts.length - 1 });
+    const rawTs = ts[i] * 1000;
+    let bTs = rawTs;
+    if (tfMin > 0) {
+      const ist = new Date(rawTs + 19800000);
+      const dayUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - 19800000;
+      const anchor = dayUtc + (9 * 60 + 15) * 60000;
+      bTs = anchor + Math.floor((rawTs - anchor) / (tfMin * 60000)) * (tfMin * 60000);
+    }
+    const prev = byB.get(bTs);
+    if (!prev) {
+      byB.set(bTs, { time: bTs, date: new Date(bTs + 19800000).toISOString().slice(0, 10), open: o, high: h, low: l, close: c, volume: Number.isFinite(v) ? v : 0 });
+    } else {
+      prev.high = Math.max(prev.high, h);
+      prev.low = Math.min(prev.low, l);
+      prev.close = c;
+      prev.volume = Math.max(prev.volume || 0, Number.isFinite(v) ? v : 0);
+    }
   }
+  const nowConfirm = Date.now() - 1500;
+  const sortedY = Array.from(byB.values()).sort((a, b) => a.time - b.time);
+  sortedY.forEach((b, idx, arr) => {
+    bars.push({ ...b, confirmed: tfMin > 0 ? ((idx < arr.length - 1) || ((b.time + tfMin * 60000) <= nowConfirm)) : (idx < arr.length - 1) });
+  });
   const meta = r0.meta || {};
   return {
     bars,
@@ -1105,21 +1129,59 @@ async function fetchUpstoxCandlesV3(env, { instrumentKey, interval = '5m', days 
     }
   }
 
+  const todayIsoStr = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  let intraCount = 0;
   if (includeIntraday && !toDateOverride) {
     try {
       const ir = await fetch(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/${unit}/${step}`, { headers: hdrs });
       const id = await ir.json().catch(() => ({}));
-      if (ir.ok && id?.status === 'success' && Array.isArray(id?.data?.candles)) allRaw.push(...id.data.candles);
+      if (ir.ok && id?.status === 'success' && Array.isArray(id?.data?.candles) && id.data.candles.length) {
+        allRaw.push(...id.data.candles);
+        intraCount = id.data.candles.length;
+      }
     } catch (_) {}
+    // Backup: if 5m/15m intraday returned 0 bars right after 09:15 open, synthesize exact buckets from Upstox 1m intraday!
+    if (intraCount === 0 && unit === 'minutes' && step > 1) {
+      try {
+        const ir1 = await fetch(`${UPSTOX_BASE}/v3/historical-candle/intraday/${encKey}/minutes/1`, { headers: hdrs });
+        const id1 = await ir1.json().catch(() => ({}));
+        if (ir1.ok && id1?.status === 'success' && Array.isArray(id1?.data?.candles) && id1.data.candles.length) {
+          allRaw.push(...id1.data.candles);
+        }
+      } catch (_) {}
+    }
   }
 
   if (!allRaw.length) return { ok: false, status: 502, error: lastErr || 'No Upstox V3 candles returned.' };
 
-  const byTs = new Map();
+  const stepMsCalc = unit === 'minutes' ? step * 60000 : unit === 'hours' ? step * 3600000 : 86400000;
+  const rawParsed = [];
   for (const row of allRaw) {
     const ts = Date.parse(row[0]);
     if (!Number.isFinite(ts)) continue;
-    byTs.set(ts, { time: ts, date: new Date(ts + 19800000).toISOString().slice(0, 10), open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]) || 0, oi: Number(row[6]) || 0 });
+    rawParsed.push({ ts, o: Number(row[1]), h: Number(row[2]), l: Number(row[3]), c: Number(row[4]), v: Number(row[5]) || 0, oi: Number(row[6]) || 0 });
+  }
+  rawParsed.sort((a, b) => a.ts - b.ts);
+
+  const byTs = new Map();
+  for (const r of rawParsed) {
+    let bTs = r.ts;
+    if (unit === 'minutes' || unit === 'hours') {
+      const ist = new Date(r.ts + 19800000);
+      const dayUtc = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - 19800000;
+      const anchor = dayUtc + (9 * 60 + 15) * 60000;
+      bTs = anchor + Math.floor((r.ts - anchor) / stepMsCalc) * stepMsCalc;
+    }
+    const prev = byTs.get(bTs);
+    if (!prev) {
+      byTs.set(bTs, { time: bTs, date: new Date(bTs + 19800000).toISOString().slice(0, 10), open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v, oi: r.oi });
+    } else {
+      prev.high = Math.max(prev.high, r.h);
+      prev.low = Math.min(prev.low, r.l);
+      prev.close = r.c;
+      prev.volume = (r.ts > bTs) ? (prev.volume + r.v) : Math.max(prev.volume, r.v);
+      if (r.oi > 0) prev.oi = r.oi;
+    }
   }
   const stepMs = unit === 'minutes' ? step * 60000 : unit === 'hours' ? step * 3600000 : 86400000;
   const nowConfirmMs = Date.now() - 1500;
@@ -1795,7 +1857,11 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         continue;
       }
 
-      const isLong = (t.underlyingDirection || t.direction) === 'LONG';
+      const inferredCloudDir = t.underlyingDirection
+        || (t.spotTracking && Number.isFinite(t.spotTracking.spotTargets?.t1) && Number.isFinite(t.spotTracking.spotEntry)
+            ? (t.spotTracking.spotTargets.t1 >= t.spotTracking.spotEntry ? 'LONG' : 'SHORT')
+            : (t.optionType === 'PE' ? 'SHORT' : t.direction));
+      const isLong = inferredCloudDir === 'LONG';
       const st = t.spotTracking;
       const curSL = st ? st.currentSpotSL : t.currentSL;
       const tgts = st ? st.spotTargets : t.targets;
@@ -1821,9 +1887,9 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         t.status = 'CLOSED';
         t.exitPrice = exitPx;
         t.exitReason = reason;
-        t.realizedPnL = gross;
+        t.realizedPnL = Number(((t.realizedPnL || 0) + gross).toFixed(2));
         t.charges = Number(brok.toFixed(2));
-        t.netPnL = Number((gross - t.charges).toFixed(2));
+        t.netPnL = Number((t.realizedPnL - t.charges).toFixed(2));
         t.remainingQuantity = 0;
         t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
         changed = true;
@@ -1849,11 +1915,25 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         alertEvent = { type: 'T2', title: `T2 Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} reached T2 · Spot SL trailed to T1 (${st ? st.currentSpotSL : t.currentSL})` };
       } else if ((isLong ? spotLtp >= tgts.t1 : spotLtp <= tgts.t1) && !t.achievedMilestones?.t1) {
         t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true };
-        if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
-        t.currentSL = Math.max(t.currentSL, t.originalEntry);
-        t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
-        changed = true;
-        alertEvent = { type: 'T1', title: `T1 Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} reached T1 · Spot SL trailed to Cost (${st ? st.currentSpotSL : t.currentSL})` };
+        const activeRule = String(cloudCfg.exitRule || t.exitRule || 'PARTIAL_T1_TRAIL').toUpperCase();
+        if (activeRule === 'BOOK_T1') {
+          closeTradeCloud('CLOUD_T1_BOOKED', optMark);
+          alertEvent = { type: 'T1', title: `T1 Booked 100% [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} hit T1 · Closed @ ₹${optMark} | Net ₹${t.netPnL}` };
+        } else {
+          const lotStp = Math.max(1, Number(t.lotSize) || Math.round((t.executedQuantity || 1) / Math.max(1, t.lots || 1)));
+          const curLots = Math.round((t.remainingQuantity || 0) / lotStp);
+          if (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) {
+            const bookQty = Math.floor(curLots / 2) * lotStp;
+            const partGross = Number(((optMark - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * bookQty).toFixed(2));
+            t.realizedPnL = Number(((t.realizedPnL || 0) + partGross).toFixed(2));
+            t.remainingQuantity = Math.max(0, t.remainingQuantity - bookQty);
+          }
+          if (st) st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, refEntry) : Math.min(st.currentSpotSL, refEntry);
+          t.currentSL = Math.max(t.currentSL, t.originalEntry);
+          t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+          changed = true;
+          alertEvent = { type: 'T1', title: `T1 Hit [Cloud]: ${t.instrument}`, body: `Spot ${spotLtp} reached T1 · Spot SL trailed to Cost (${st ? st.currentSpotSL : t.currentSL})` };
+        }
       }
 
       if (changed) {
@@ -2379,7 +2459,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.1.0',
+        version: '4.1.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

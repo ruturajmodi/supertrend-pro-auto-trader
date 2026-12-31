@@ -447,5 +447,20 @@ assert.ok(hzPick && (hzPick.ok || hzPick.reason), 'Hero-Zero strike selector mus
 const decodedEmpty = decodeUpstoxV3FeedFrame(new Uint8Array(0));
 assert.ok(decodedEmpty && typeof decodedEmpty.feeds === 'object', 'Upstox V3 Protobuf decoder must handle empty/binary frames safely');
 
-console.log('ALL v4.1.0 REDESIGN TESTS PASSED');
+// 31. Verify v4.1.1 IST Bucket Normalization eliminates off-grid flat ticks (09:16:04, 09:18, 09:21) on 5m charts
+const t0915 = Date.UTC(2026, 11, 31, 3, 45, 0); // 09:15:00 IST
+const messyBars = [
+  { time: t0915, open: 25080, high: 25115, low: 25075, close: 25105, volume: 1000 },
+  { time: t0915 + 64000, open: 25102, high: 25102, low: 25102, close: 25102, volume: 0 },     // 09:16:04 flat tick
+  { time: t0915 + 180000, open: 25110, high: 25110, low: 25110, close: 25110, volume: 0 },    // 09:18:00 flat tick
+  { time: t0915 + 360000, open: 25110, high: 25120, low: 25095, close: 25098, volume: 800 }   // 09:21:00 off-grid bar
+];
+const clean5m = normalizeIntradayBars(messyBars, 5, t0915 + 600000);
+assert.equal(clean5m.length, 2, 'normalizeIntradayBars must collapse 09:15/09:16/09:18 into 1 bar and snap 09:21 to 09:20');
+assert.equal(clean5m[0].time, t0915, 'First bucket must anchor cleanly at 09:15:00 IST');
+assert.equal(clean5m[0].high, 25115, 'Merged 09:15 bar must preserve real high/low wicks');
+assert.equal(clean5m[1].time, t0915 + 300000, 'Second bucket must snap cleanly to 09:20:00 IST');
+
+console.log('ALL v4.1.1 REDESIGN TESTS PASSED');
+
 
