@@ -519,8 +519,10 @@ export class UnifiedExecutionEngine {
       return { ok: false, reason: `Duplicate signal event blocked (${eventKey}).` };
     }
 
-    // Freshness gate applies to automated entries; manual ticket orders are explicitly verified by the user
-    const candleCloseMs = Number.isFinite(signal.timestamp) ? (signal.timestamp + 5 * 60 * 1000) : nowMs;
+    // Exact candle close time (supports both 1m ORB & 5m Supertrend/VWAP!)
+    const candleCloseMs = Number.isFinite(signal.signalCloseTime)
+      ? signal.signalCloseTime
+      : (Number.isFinite(signal.timestamp) ? (signal.timestamp + (signal.entryTimeframe === '1m' ? 60000 : 300000)) : nowMs);
     if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
       return { ok: false, reason: 'Signal is stale and expired before execution.' };
     }
@@ -529,25 +531,42 @@ export class UnifiedExecutionEngine {
       return { ok: false, reason: `New entries temporarily blocked for ${instrument.symbol} during reversal.` };
     }
 
-    const existing = this.tradeManager.getOpenTrades().find(
-      (t) => (t.structureType || 'SINGLE_OPT') === 'SINGLE_OPT' && (t.instrument === instrument.symbol || t.underlying === instrument.symbol)
-    );
-
-    if (existing && !allowMultiple) {
-      const sameDir = (existing.underlyingDirection || existing.direction) === signal.direction;
-      if (sameDir && !forceReplace) {
-        if (!isManual) this.processedEventIds.add(eventKey);
-        return this.tradeManager.handleSignalDuringOpenTrade(existing.tradeId, signal);
-      }
-
-      if (!isManual && !this.autoReversalEnabled) {
-        return { ok: false, reason: 'Opposite signal detected but automatic reversal is disabled.' };
-      }
-      return this.executeReversalWorkflow(existing, signal, instrument, optionQuote, nowMs, { isManual });
+    // Deduplicate exact same signal ID so a single signal never opens twice
+    if (!isManual && signal.id && this.tradeManager.getOpenTrades().some((t) => t.latestSignalId === signal.id)) {
+      this.processedEventIds.add(eventKey);
+      return { ok: false, reason: `Signal ${signal.id} already executed.` };
     }
 
+    // NEVER KEEP OPPOSITE TRADES OPEN: Close ALL open opposite-direction positions (Single Opt & Directional Spreads)
+    // on this underlying before entering the new direction!
+    const openOnSymbol = this.tradeManager.getOpenTrades().filter(
+      (t) => t.instrument === instrument.symbol || t.underlying === instrument.symbol
+    );
+    const oppositeTrades = openOnSymbol.filter((t) => {
+      if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
+      const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
+      return tDir && tDir !== signal.direction;
+    });
+    if (oppositeTrades.length) {
+      this.blockedInstruments.add(instrument.symbol);
+      try {
+        for (const opp of oppositeTrades) {
+          if (opp.structureType === 'SPREAD') {
+            await this.exitSpreadPosition(opp.tradeId, 'OPPOSITE_SIGNAL_EXIT');
+          } else {
+            const mark = this.tradeManager.getLastPrice(opp.tradeId) || opp.lastMarkedPrice || opp.originalEntry;
+            await this.exitPosition(opp.tradeId, mark, 'OPPOSITE_SIGNAL_EXIT');
+          }
+        }
+      } finally {
+        this.blockedInstruments.delete(instrument.symbol);
+      }
+    }
+
+    // COUNT EVERY SIGNAL AS AN INDEPENDENT SINGLE TRADE (NO AVERAGING / MERGING!)
+    // Allows up to `riskCfg.maxOpenPositions` (default 3) simultaneous standalone trades!
     const res = await this._openValidatedPosition(
-      allowMultiple ? { ...signal, allowDuplicateStrike: true } : signal,
+      { ...signal, allowDuplicateStrike: true },
       instrument,
       optionQuote,
       { overrideLots: Number(execOpts?.overrideLots) || null }
@@ -733,13 +752,22 @@ export class UnifiedExecutionEngine {
     const scopeCheck = this.isInstrumentAllowedForTrade(instrument);
     if (!isManual && !scopeCheck.ok) return scopeCheck;
 
-    const existingSpread = this.tradeManager.getOpenTrades().find((t) => t.structureType === 'SPREAD' && t.underlying === instrument.symbol);
-    if (existingSpread && !opts?.allowMultiple) {
-      if (opts?.forceReplace) {
-        const closeOld = await this.exitSpreadPosition(existingSpread.tradeId, 'SPREAD_REPLACE_EXIT');
-        if (!closeOld.ok) return { ok: false, reason: `Could not close existing spread first: ${closeOld.reason}` };
-      } else {
-        return { ok: false, reason: `Active spread already open on ${instrument.symbol} (${existingSpread.instrument}).` };
+    // Block exact duplicate signalId only; never average/block independent signals up to maxOpenPositions!
+    if (!isManual && opts?.signalId && this.tradeManager.getOpenTrades().some((t) => t.latestSignalId === opts.signalId)) {
+      return { ok: false, reason: `Signal ${opts.signalId} already executed.` };
+    }
+    // Close any open opposite-direction positions on this underlying first (never hold conflicting sides open!)
+    const spDir = spreadPlan.bias === 'BULLISH' ? 'LONG' : spreadPlan.bias === 'BEARISH' ? 'SHORT' : null;
+    if (spDir) {
+      const oppList = this.tradeManager.getOpenTrades().filter((t) => {
+        if (t.underlying !== instrument.symbol && t.instrument !== instrument.symbol) return false;
+        if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
+        const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
+        return tDir && tDir !== spDir;
+      });
+      for (const opp of oppList) {
+        if (opp.structureType === 'SPREAD') await this.exitSpreadPosition(opp.tradeId, 'OPPOSITE_SIGNAL_EXIT');
+        else await this.exitPosition(opp.tradeId, opp.lastMarkedPrice || opp.originalEntry, 'OPPOSITE_SIGNAL_EXIT');
       }
     }
 

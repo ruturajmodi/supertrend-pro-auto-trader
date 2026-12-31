@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v3.7.1)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.0.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -420,54 +420,65 @@ export function buildSignalNotificationMessages({ signal, gk = null, scenario = 
   const isLong = signal.direction === 'LONG';
   const dirIcon = isLong ? '🟢' : '🔴';
   const stratLabel = signal.strategyId === 'ORB_930_935'
-    ? 'ORB 9:30'
+    ? (signal.entryTimeframe === '1m' ? 'ORB 1m (Wick Retest)' : 'ORB 9:30')
     : signal.strategyId === 'VWAP_PRICE_ACTION'
-      ? 'VWAP PA'
-      : 'SUPERTREND V2';
+      ? 'VWAP Price Action'
+      : 'Supertrend Pro V2';
 
-  const closeMs = signal.signalCloseTime || (signal.timestamp + 300000);
+  const closeMs = signal.signalCloseTime || (signal.timestamp + (signal.entryTimeframe === '1m' ? 60000 : 300000));
   const entryMs = signal.entryTime || (closeMs + 1000);
   const dateStr = fmtISTDateShort(entryMs);
-  const closeStr = fmtISTTimeShort(closeMs, false);
   const entryStr = fmtISTTimeShort(entryMs, true);
   const riskPts = Math.abs(Number(signal.entry) - Number(signal.sl)).toFixed(1);
+  const rrParts = String(signal.riskReward || '1:1 / 1:2 / 1:3').split('/').map((s) => s.trim());
 
   const shortTitle = `${dirIcon} ${signal.tier} ${signal.direction} · ${signal.instrument} [${stratLabel}]`;
   const shortBody = gk
-    ? `${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.optEntry.toFixed(1)} (SL ₹${gk.optSL.toFixed(1)} · T1 ₹${gk.optT1.toFixed(1)}) | Spot ${signal.entry} | ${entryStr} IST`
-    : `Spot Entry ${signal.entry} · SL ${signal.sl} · T1 ${signal.t1} · ${signal.setup} (${entryStr} IST)`;
+    ? `${gk.leg.strike} ${gk.leg.optionType} @ ₹${gk.optEntry.toFixed(1)} | SL ₹${gk.optSL.toFixed(1)} | T1 ₹${gk.optT1.toFixed(1)} | Spot ${signal.entry}`
+    : `Spot ${signal.entry} | SL ${signal.sl} | T1 ${signal.t1} (${entryStr} IST)`;
 
+  // Clean New-Line Telegram HTML Format (1 field per line for instant mobile scanning)
   const htmlLines = [
-    `${dirIcon} <b>${escHtml(signal.tier)} ${escHtml(signal.direction)} · ${escHtml(signal.instrument)}</b>  <code>[${escHtml(stratLabel)}]</code>`,
-    `📅 <code>${dateStr}</code> · Close <code>${closeStr}</code> → <b>Entry <code>${entryStr} IST</code></b>`,
-    `Setup: <code>${escHtml(signal.setup)}</code> · Quality: <code>${escHtml(signal.quality?.label || '--')}</code> · Mode: <code>${escHtml(mode)}</code>`,
+    `${dirIcon} <b>${escHtml(signal.tier)} ${escHtml(signal.direction)} · ${escHtml(signal.instrument)}</b>`,
+    `Strategy: <code>${escHtml(stratLabel)}</code>`,
+    `Setup: <code>${escHtml(signal.setup)}</code>`,
+    `Date: <code>${dateStr}</code>`,
+    `Time: <code>${entryStr} IST</code>`,
+    `Mode: <code>${escHtml(mode)}</code>`,
     '',
-    `<b>📍 INDEX SPOT LEVELS</b>`,
-    `Entry: <code>${signal.entry}</code> · SL: <code>${signal.sl}</code> <i>(-${riskPts} pts)</i>`,
-    `T1: <code>${signal.t1}</code> · T2: <code>${signal.t2}</code> · T3: <code>${signal.t3}</code> <i>(${escHtml(signal.riskReward || '1:1 / 1:2 / 1:3')})</i>`
+    `<b>📍 SPOT LEVELS</b>`,
+    `Entry: <code>${fmtPx(signal.entry, 2)}</code>`,
+    `SL: <code>${fmtPx(signal.sl, 2)}</code> <i>(-${riskPts} pts)</i>`,
+    `T1: <code>${fmtPx(signal.t1, 2)}</code> <i>(${escHtml(rrParts[0] || '1:2')})</i>`,
+    `T2: <code>${fmtPx(signal.t2, 2)}</code> <i>(${escHtml(rrParts[1] || '1:3')})</i>`,
+    `T3: <code>${fmtPx(signal.t3, 2)}</code> <i>(${escHtml(rrParts[2] || '1:4')})</i>`
   ];
 
   if (gk) {
     htmlLines.push(
       '',
-      `<b>🎯 OPTION LEVELS (${escHtml(gk.sourceTag)})</b>`,
-      `Contract: <b><code>${gk.leg.strike} ${gk.leg.optionType}</code></b> · LTP <code>₹${gk.ltp.toFixed(1)}</code>`,
-      `Greeks: <code>Δ ${gk.delta.toFixed(2)}</code> · <code>Γ ${gk.gamma.toFixed(4)}</code> · <code>Θ ${gk.theta.toFixed(1)}/d</code> · <code>IV ${gk.iv.toFixed(1)}%</code>`,
-      `<b>Opt Entry:</b> <code>₹${gk.optEntry.toFixed(1)}</code> · <b>Opt SL:</b> <code>₹${gk.optSL.toFixed(1)}</code> · <b>Risk/Lot:</b> <code>₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')}</code>`,
-      `<b>Opt Targets:</b> T1 <code>₹${gk.optT1.toFixed(1)}</code> · T2 <code>₹${gk.optT2.toFixed(1)}</code> · T3 <code>₹${gk.optT3.toFixed(1)}</code>`
+      `<b>🎯 OPTION (${escHtml(gk.sourceTag)})</b>`,
+      `Contract: <b><code>${gk.leg.strike} ${gk.leg.optionType}</code></b>`,
+      `Opt Entry: <code>₹${gk.optEntry.toFixed(2)}</code>`,
+      `Opt SL: <code>₹${gk.optSL.toFixed(2)}</code>`,
+      `Opt T1: <code>₹${gk.optT1.toFixed(2)}</code>`,
+      `Opt T2: <code>₹${gk.optT2.toFixed(2)}</code>`,
+      `Opt T3: <code>₹${gk.optT3.toFixed(2)}</code>`,
+      `Risk / Lot: <code>₹${Math.round(gk.estRiskPerLot).toLocaleString('en-IN')}</code>`
     );
   }
 
-  const confItems = [];
+  const confLines = [];
+  if (gk) confLines.push(`Greeks: <code>Δ ${gk.delta.toFixed(2)} | Θ ${gk.theta.toFixed(1)} | IV ${gk.iv.toFixed(1)}%</code>`);
   if (Number.isFinite(signal.quality?.volRatio)) {
-    confItems.push(`Vol <code>${signal.quality.volRatio.toFixed(1)}×</code> (${escHtml(signal.quality.volState || 'OK')})`);
+    const srcTag = signal.quality.volSource === 'FUTURES' ? 'Futures' : (signal.quality.volSource === 'ETF_PROXY' ? 'ETF' : 'Exch');
+    confLines.push(`Volume: <code>${signal.quality.volRatio.toFixed(1)}× (${srcTag})</code>`);
   }
-  if (gk?.oiConfirm?.label) confItems.push(`Chain: <code>${escHtml(gk.oiConfirm.label)}</code>`);
-  if (signal.levelConfluence?.alignment) confItems.push(`Levels: <code>${escHtml(signal.levelConfluence.alignment)}</code>`);
-  if (scenario?.label) confItems.push(`Status: <code>${escHtml(scenario.label)}</code>`);
+  if (gk?.oiConfirm?.label) confLines.push(`Chain: <code>${escHtml(gk.oiConfirm.label)}</code>`);
+  if (signal.levelConfluence?.alignment) confLines.push(`Levels: <code>${escHtml(signal.levelConfluence.alignment)}</code>`);
 
-  if (confItems.length) {
-    htmlLines.push('', `<b>📊 CONFLUENCE</b>`, `• ${confItems.join(' · ')}`);
+  if (confLines.length) {
+    htmlLines.push('', `<b>📊 CONFLUENCE</b>`, ...confLines);
   }
 
   return {
@@ -583,8 +594,9 @@ export function renderChartWithLevelsCanvas({
   mode = 'PAPER'
 }) {
   const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
-  const W = 1280;
-  const H = 1120;
+  // PORTRAIT LAYOUT (Height > Width) so real captured moves, candle wicks & level bounces are huge on mobile!
+  const W = 960;
+  const H = 1480;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
@@ -612,29 +624,27 @@ export function renderChartWithLevelsCanvas({
   const sortedLvls = [...(levels || [])].sort((a, b) => b.price - a.price).slice(0, 6);
   const analysis = isPost ? analyzeSessionLevelReactions(plotBars, sortedLvls, dailyATR) : null;
 
-  // 1. Crisp Pure White Background
+  // 1. Crisp Pure WHITE Background
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, W, H);
-
-  drawRoundedRect(ctx, 16, 16, W - 32, H - 32, 22);
+  drawRoundedRect(ctx, 14, 14, W - 28, H - 28, 22);
   ctx.fillStyle = '#FFFFFF';
   ctx.fill();
   ctx.strokeStyle = '#CBD5E1';
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  // 2. Clean Light Header Card
-  const hdrX = 32, hdrY = 30, hdrW = W - 64, hdrH = 104;
+  // 2. Clean Header Card (Compact stacked portrait header)
+  const hdrX = 28, hdrY = 26, hdrW = W - 56, hdrH = 128;
   drawRoundedRect(ctx, hdrX, hdrY, hdrW, hdrH, 16);
   ctx.fillStyle = '#F8FAFC';
   ctx.fill();
   ctx.strokeStyle = isPost ? '#10B981' : '#0284C7';
-  ctx.lineWidth = 1.8;
+  ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Phase Pill
   const phaseLabel = isPost ? 'POST-MARKET  ·  HOW LEVELS WORKED' : 'PRE-MARKET  ·  DRAWN LEVELS CHART';
-  drawRoundedRect(ctx, hdrX + 20, hdrY + 14, isPost ? 344 : 338, 30, 15);
+  drawRoundedRect(ctx, hdrX + 18, hdrY + 14, isPost ? 344 : 338, 30, 15);
   ctx.fillStyle = isPost ? '#DCFCE7' : '#E0F2FE';
   ctx.fill();
   ctx.strokeStyle = isPost ? '#10B981' : '#0284C7';
@@ -643,30 +653,29 @@ export function renderChartWithLevelsCanvas({
   ctx.fillStyle = isPost ? '#047857' : '#0369A1';
   ctx.font = '800 13.5px Inter, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(phaseLabel, hdrX + 36, hdrY + 34);
+  ctx.fillText(phaseLabel, hdrX + 34, hdrY + 34);
 
-  // Title
-  ctx.fillStyle = '#0F172A';
-  ctx.font = '900 32px Inter, sans-serif';
-  ctx.fillText(`${name || symbol} · ${exchange} (5m)`, hdrX + 20, hdrY + 84);
-
-  // Right-side Session Stats
+  const dispDate = sessionDate || targetDay || fmtISTDateShort();
   ctx.textAlign = 'right';
   ctx.fillStyle = '#475569';
   ctx.font = '700 14.5px "JetBrains Mono", Consolas, monospace';
-  const dispDate = sessionDate || targetDay || fmtISTDateShort();
-  ctx.fillText(`Session: ${dispDate}  ·  ${fmtISTTimeShort()} IST  ·  ${mode}`, hdrX + hdrW - 20, hdrY + 34);
+  ctx.fillText(`${dispDate} · ${fmtISTTimeShort()} IST · ${mode}`, hdrX + hdrW - 18, hdrY + 34);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#0F172A';
+  ctx.font = '900 32px Inter, sans-serif';
+  ctx.fillText(`${name || symbol} · ${exchange} (5m)`, hdrX + 18, hdrY + 82);
 
   const chgColor = dayChg >= 0 ? '#047857' : '#BE123C';
-  ctx.font = '800 18px "JetBrains Mono", Consolas, monospace';
+  ctx.font = '800 16.5px "JetBrains Mono", Consolas, monospace';
   const statLine = isPost
     ? `O ${fmtPx(dayOpen, dec)}  H ${fmtPx(dayHigh, dec)}  L ${fmtPx(dayLow, dec)}  C ${fmtPx(dayClose, dec)}  (${dayChg >= 0 ? '+' : ''}${dayChgPct.toFixed(2)}%)`
     : `Spot Ref ${fmtPx(refSpot, dec)}  ·  Prev Close ${fmtPx(refPrev, dec)}  ·  Daily ATR ${dailyATR ? Math.round(dailyATR) + ' pts' : '--'}`;
   ctx.fillStyle = isPost ? chgColor : '#0369A1';
-  ctx.fillText(statLine, hdrX + hdrW - 20, hdrY + 80);
+  ctx.fillText(statLine, hdrX + 18, hdrY + 114);
 
-  // 3. Tall White Chart Plot Frame (`plotH = 738px`!)
-  const plotX = 40, plotY = 152, plotW = W - 216, plotH = 738;
+  // 3. TALL PORTRAIT Chart Plot (`plotH = 1020px` — huge vertical clarity!)
+  const plotX = 32, plotY = 170, plotW = W - 196, plotH = 1020;
   drawRoundedRect(ctx, plotX, plotY, plotW, plotH, 14);
   ctx.fillStyle = '#FFFFFF';
   ctx.fill();
@@ -679,12 +688,10 @@ export function renderChartWithLevelsCanvas({
   sortedLvls.forEach((lv) => { allPrices.push(lv.high ?? lv.price, lv.low ?? lv.price); });
   if (Number.isFinite(refSpot) && refSpot > 0) allPrices.push(refSpot);
 
-  let minP = Math.min(...allPrices);
-  let maxP = Math.max(...allPrices);
+  let minP = Math.min(...allPrices), maxP = Math.max(...allPrices);
   if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) { minP = refSpot - 100; maxP = refSpot + 100; }
-  const padP = (maxP - minP) * 0.08;
-  minP -= padP;
-  maxP += padP;
+  const padP = (maxP - minP) * 0.06;
+  minP -= padP; maxP += padP;
   const yOf = (p) => plotY + ((maxP - p) / (maxP - minP)) * plotH;
 
   ctx.save();
@@ -694,80 +701,78 @@ export function renderChartWithLevelsCanvas({
   // Soft Light Grid Lines
   ctx.strokeStyle = '#E2E8F0';
   ctx.lineWidth = 1;
-  for (let g = 1; g <= 7; g++) {
-    const gy = Math.round(plotY + (plotH * g) / 8) + 0.5;
+  for (let g = 1; g <= 9; g++) {
+    const gy = Math.round(plotY + (plotH * g) / 10) + 0.5;
     ctx.beginPath(); ctx.moveTo(plotX, gy); ctx.lineTo(plotX + plotW, gy); ctx.stroke();
   }
 
-  // Forward space for Pre-Market Chart
-  const candleAreaW = isPost ? (plotW - 24) : Math.round(plotW * 0.76);
+  const candleAreaW = isPost ? (plotW - 22) : Math.round(plotW * 0.77);
   if (!isPost) {
-    const splitX = plotX + candleAreaW + 10;
+    const splitX = plotX + candleAreaW + 8;
     ctx.fillStyle = '#F0F9FF';
     ctx.fillRect(splitX, plotY, plotW - (splitX - plotX), plotH);
     ctx.strokeStyle = '#0284C7';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.setLineDash([6, 5]);
     ctx.beginPath(); ctx.moveTo(splitX, plotY); ctx.lineTo(splitX, plotY + plotH); ctx.stroke();
     ctx.setLineDash([]);
     ctx.fillStyle = '#0369A1';
-    ctx.font = '800 13.5px Inter, sans-serif';
+    ctx.font = '800 13px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('TODAY SESSION LEVELS', splitX + (plotX + plotW - splitX) / 2, plotY + 26);
+    ctx.fillText('TODAY LEVELS', splitX + (plotX + plotW - splitX) / 2, plotY + 26);
   }
 
-  // Draw 6 Clean Level Zone Bands & Horizontal Lines (High Contrast on White!)
+  // Draw 6 Clean Level Bands & Horizontal Lines
   const refDivider = isPost ? dayOpen : refSpot;
   sortedLvls.forEach((lv, idx) => {
     const isRes = lv.price >= refDivider;
     const yMid = Math.round(yOf(lv.price)) + 0.5;
     const yTop = yOf(lv.high ?? (lv.price + 8));
     const yBot = yOf(lv.low ?? (lv.price - 8));
-    const bandH = Math.max(8, yBot - yTop);
+    const bandH = Math.max(10, yBot - yTop);
 
     ctx.fillStyle = isRes ? 'rgba(220, 38, 38, 0.11)' : 'rgba(5, 150, 105, 0.11)';
     ctx.fillRect(plotX, yTop, plotW, bandH);
 
     ctx.strokeStyle = isRes ? '#DC2626' : '#059669';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.2;
     ctx.setLineDash(idx === 0 || idx === 5 ? [] : [9, 5]);
     ctx.beginPath(); ctx.moveTo(plotX, yMid); ctx.lineTo(plotX + plotW, yMid); ctx.stroke();
     ctx.setLineDash([]);
 
-    // Crisp Readable Label Pill on Left of Line
     const statRow = analysis?.levelStats?.find((s) => s.id === lv.id);
     const leftTxt = isPost && statRow && statRow.touches > 0
       ? `${lv.id} · ${statRow.summaryTag}`
       : `${lv.id} ${isRes ? 'RES' : 'SUP'} (${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)})`;
-    ctx.font = '800 13px "JetBrains Mono", Consolas, monospace';
-    const lw = ctx.measureText(leftTxt).width + 14;
-    const ly = Math.max(plotY + 6, yMid - 24);
-    drawRoundedRect(ctx, plotX + 10, ly, lw, 20, 5);
-    ctx.fillStyle = isRes ? 'rgba(255, 241, 242, 0.94)' : 'rgba(236, 253, 245, 0.94)';
+    ctx.font = '800 13.5px "JetBrains Mono", Consolas, monospace';
+    const lw = ctx.measureText(leftTxt).width + 16;
+    const ly = Math.max(plotY + 8, yMid - 26);
+    drawRoundedRect(ctx, plotX + 10, ly, lw, 22, 6);
+    ctx.fillStyle = isRes ? 'rgba(255, 241, 242, 0.95)' : 'rgba(236, 253, 245, 0.95)';
     ctx.fill();
     ctx.strokeStyle = isRes ? '#FCA5A5' : '#6EE7B7';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.1;
     ctx.stroke();
     ctx.fillStyle = isRes ? '#B91C1C' : '#047857';
     ctx.textAlign = 'left';
-    ctx.fillText(leftTxt, plotX + 17, ly + 14.5);
+    ctx.fillText(leftTxt, plotX + 18, ly + 15.5);
   });
 
   // Prev Close reference dashed blue line
   if (Number.isFinite(refPrev) && refPrev >= minP && refPrev <= maxP) {
     const ry = Math.round(yOf(refPrev)) + 0.5;
     ctx.strokeStyle = '#0284C7';
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.8;
     ctx.setLineDash([5, 5]);
     ctx.beginPath(); ctx.moveTo(plotX, ry); ctx.lineTo(plotX + plotW, ry); ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  // Draw Crisp 5-Minute Candlesticks
+  // Draw Tall Crisp 5-Minute Candlesticks
   const nBars = Math.max(1, plotBars.length);
   const stepX = (candleAreaW - 18) / Math.max(nBars, 12);
-  const bodyW = Math.max(4, Math.min(12, Math.floor(stepX * 0.68)));
-  const xOf = (idx) => plotX + 14 + idx * stepX + stepX * 0.5;
+  const bodyW = Math.max(4, Math.min(11, Math.floor(stepX * 0.70)));
+  const xOf = (idx) => plotX + 12 + idx * stepX + stepX * 0.5;
 
   for (let i = 0; i < plotBars.length; i++) {
     const b = plotBars[i];
@@ -777,17 +782,17 @@ export function renderChartWithLevelsCanvas({
     const yH = yOf(b.high), yL = yOf(b.low);
     const yO = yOf(b.open), yC = yOf(b.close);
     const topY = Math.min(yO, yC);
-    const hBody = Math.max(2, Math.abs(yC - yO));
+    const hBody = Math.max(2.5, Math.abs(yC - yO));
 
     ctx.strokeStyle = col;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.8;
     ctx.beginPath(); ctx.moveTo(cx, yH); ctx.lineTo(cx, yL); ctx.stroke();
 
     ctx.fillStyle = col;
     ctx.fillRect(Math.round(cx - bodyW / 2), Math.round(topY), bodyW, Math.max(2.5, Math.round(hBody)));
   }
 
-  // Post-Market Reaction Callout Markers on Candles (High-Contrast White Cards!)
+  // Post-Market Reaction Callout Markers on Candles
   if (isPost && analysis?.events?.length) {
     analysis.events.forEach((ev) => {
       const cx = xOf(ev.barIdx);
@@ -802,11 +807,11 @@ export function renderChartWithLevelsCanvas({
       ctx.lineWidth = 2.4;
       ctx.stroke();
 
-      ctx.font = '800 12.5px "JetBrains Mono", Consolas, monospace';
+      ctx.font = '800 13px "JetBrains Mono", Consolas, monospace';
       const lblW = ctx.measureText(ev.label).width + 18;
       const boxX = Math.max(plotX + 6, Math.min(plotX + plotW - lblW - 6, cx - lblW / 2));
-      const boxY = ev.isBull ? Math.min(plotY + plotH - 30, cy + 16) : Math.max(plotY + 8, cy - 38);
-      drawRoundedRect(ctx, boxX, boxY, lblW, 24, 7);
+      const boxY = ev.isBull ? Math.min(plotY + plotH - 32, cy + 16) : Math.max(plotY + 8, cy - 40);
+      drawRoundedRect(ctx, boxX, boxY, lblW, 25, 7);
       ctx.fillStyle = '#FFFFFF';
       ctx.fill();
       ctx.strokeStyle = col;
@@ -814,21 +819,20 @@ export function renderChartWithLevelsCanvas({
       ctx.stroke();
       ctx.fillStyle = col;
       ctx.textAlign = 'center';
-      ctx.fillText(ev.label, boxX + lblW / 2, boxY + 16.5);
+      ctx.fillText(ev.label, boxX + lblW / 2, boxY + 17);
     });
   }
-
   ctx.restore();
 
   // 4. Right Price Axis + Large Bold Colored Level Price Pills
   const axisX = plotX + plotW + 10;
-  const tagW = W - axisX - 28;
+  const tagW = W - axisX - 24;
   ctx.fillStyle = '#475569';
   ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
   ctx.textAlign = 'left';
-  for (let g = 0; g <= 8; g++) {
-    const pVal = maxP - ((maxP - minP) * g) / 8;
-    const ty = plotY + (plotH * g) / 8;
+  for (let g = 0; g <= 10; g++) {
+    const pVal = maxP - ((maxP - minP) * g) / 10;
+    const ty = plotY + (plotH * g) / 10;
     ctx.fillText(fmtPx(pVal, dec), axisX + 6, ty + 4);
   }
 
@@ -836,25 +840,21 @@ export function renderChartWithLevelsCanvas({
   sortedLvls.forEach((lv) => {
     const isRes = lv.price >= refDivider;
     let ty = yOf(lv.price);
-    for (const py of placedYs) {
-      if (Math.abs(ty - py) < 32) ty = py + 32;
-    }
+    for (const py of placedYs) { if (Math.abs(ty - py) < 34) ty = py + 34; }
     ty = Math.max(plotY + 16, Math.min(plotY + plotH - 16, ty));
     placedYs.push(ty);
 
-    drawRoundedRect(ctx, axisX, ty - 14, tagW, 28, 7);
+    drawRoundedRect(ctx, axisX, ty - 15, tagW, 30, 7);
     ctx.fillStyle = isRes ? '#DC2626' : '#059669';
     ctx.fill();
-
     ctx.fillStyle = '#FFFFFF';
     ctx.font = '800 13.5px "JetBrains Mono", Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.fillText(`${lv.id} ${fmtPx(lv.price, dec)}`, axisX + tagW / 2, ty + 5);
   });
 
-  // Live/Close Spot Pill
   const spotY = Math.max(plotY + 16, Math.min(plotY + plotH - 16, yOf(dayClose)));
-  drawRoundedRect(ctx, axisX, spotY - 14, tagW, 28, 7);
+  drawRoundedRect(ctx, axisX, spotY - 15, tagW, 30, 7);
   ctx.fillStyle = '#0284C7';
   ctx.fill();
   ctx.fillStyle = '#FFFFFF';
@@ -863,23 +863,23 @@ export function renderChartWithLevelsCanvas({
   ctx.fillText(fmtPx(dayClose, dec), axisX + tagW / 2, spotY + 5);
 
   // X-Axis Time Labels
-  const timeTicks = Math.min(8, plotBars.length);
+  const timeTicks = Math.min(6, plotBars.length);
   ctx.fillStyle = '#334155';
-  ctx.font = '700 13px "JetBrains Mono", Consolas, monospace';
+  ctx.font = '700 13.5px "JetBrains Mono", Consolas, monospace';
   ctx.textAlign = 'center';
   for (let t = 0; t < timeTicks; t++) {
     const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, timeTicks - 1)));
-    ctx.fillText(fmtISTTimeShort(plotBars[bi].time, false), xOf(bi), plotY + plotH + 24);
+    ctx.fillText(fmtISTTimeShort(plotBars[bi].time, false), xOf(bi), plotY + plotH + 26);
   }
 
-  // 5. Spacious Bottom Summary Strip (Light Slate Card on White)
-  const ftrY = plotY + plotH + 40;
-  const ftrH = H - ftrY - 30;
+  // 5. Spacious Portrait Bottom Scorecard / Levels Grid (2x3 or 2x2 cards!)
+  const ftrY = plotY + plotH + 42;
+  const ftrH = H - ftrY - 26;
   drawRoundedRect(ctx, hdrX, ftrY, hdrW, ftrH, 16);
   ctx.fillStyle = '#F8FAFC';
   ctx.fill();
   ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.6;
   ctx.stroke();
 
   if (isPost && analysis) {
@@ -887,17 +887,20 @@ export function renderChartWithLevelsCanvas({
     ctx.font = '800 16px Inter, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `SESSION LEVELS SCORECARD  ·  ${analysis.testedCount}/6 Levels Tested  ·  Bounces: ${analysis.bounceCount}  ·  Rejections: ${analysis.rejectCount}  ·  Breakouts/Downs: ${analysis.breakCount}`,
-      hdrX + 20,
+      `SESSION REVIEW  ·  Tested ${analysis.testedCount}/6  ·  Bounces ${analysis.bounceCount}  ·  Rejections ${analysis.rejectCount}  ·  Breaks ${analysis.breakCount}`,
+      hdrX + 18,
       ftrY + 34
     );
     const activeStats = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 4);
-    const chipRowY = ftrY + 54;
     if (activeStats.length) {
-      const cw = (hdrW - 40 - (activeStats.length - 1) * 12) / activeStats.length;
+      const cols = 2, gapX = 12, gapY = 10;
+      const cw = (hdrW - 36 - gapX) / cols;
+      const ch = 64;
       activeStats.forEach((st, k) => {
-        const cx = hdrX + 20 + k * (cw + 12);
-        drawRoundedRect(ctx, cx, chipRowY, cw, 50, 10);
+        const col = k % cols, row = Math.floor(k / cols);
+        const cx = hdrX + 18 + col * (cw + gapX);
+        const cy = ftrY + 50 + row * (ch + gapY);
+        drawRoundedRect(ctx, cx, cy, cw, ch, 10);
         const goodHold = st.bounces > 0 || st.rejections > 0;
         ctx.fillStyle = goodHold ? '#ECFDF5' : '#E0F2FE';
         ctx.fill();
@@ -905,40 +908,44 @@ export function renderChartWithLevelsCanvas({
         ctx.lineWidth = 1.4;
         ctx.stroke();
         ctx.fillStyle = '#0F172A';
-        ctx.font = '800 13.5px "JetBrains Mono", Consolas, monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`${st.id} (${fmtPx(st.price, dec)})`, cx + cw / 2, chipRowY + 21);
+        ctx.font = '800 14.5px "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${st.id}  (${fmtPx(st.price, dec)})`, cx + 14, cy + 26);
         ctx.fillStyle = goodHold ? '#047857' : '#0369A1';
-        ctx.font = '700 12.5px Inter, sans-serif';
-        ctx.fillText(st.summaryTag, cx + cw / 2, chipRowY + 41);
+        ctx.font = '700 13.5px Inter, sans-serif';
+        ctx.fillText(st.summaryTag, cx + 14, cy + 49);
       });
     } else {
       ctx.fillStyle = '#475569';
       ctx.font = '600 15px Inter, sans-serif';
-      ctx.fillText('Session remained inside mid-range without major outer level test.', hdrX + 20, chipRowY + 30);
+      ctx.fillText('Session stayed range-bound between inner levels without outer zone test.', hdrX + 18, ftrY + 78);
     }
   } else {
     ctx.fillStyle = '#0369A1';
     ctx.font = '800 16px Inter, sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('LOCKED PRE-MARKET RESISTANCE & SUPPORT LEVELS (RED = RESISTANCE · GREEN = SUPPORT)', hdrX + 20, ftrY + 34);
-    const cw = (hdrW - 40 - 60) / Math.max(1, sortedLvls.length);
+    ctx.fillText('LOCKED PRE-MARKET LEVELS (RED = RESISTANCE  ·  GREEN = SUPPORT)', hdrX + 18, ftrY + 34);
+    const cols = 3, gapX = 12, gapY = 10;
+    const cw = (hdrW - 36 - gapX * 2) / cols;
+    const ch = 64;
     sortedLvls.forEach((lv, k) => {
       const isRes = lv.price >= refDivider;
-      const cx = hdrX + 20 + k * (cw + 12);
-      drawRoundedRect(ctx, cx, ftrY + 54, cw, 50, 10);
+      const col = k % cols, row = Math.floor(k / cols);
+      const cx = hdrX + 18 + col * (cw + gapX);
+      const cy = ftrY + 50 + row * (ch + gapY);
+      drawRoundedRect(ctx, cx, cy, cw, ch, 10);
       ctx.fillStyle = isRes ? '#FFF1F2' : '#ECFDF5';
       ctx.fill();
       ctx.strokeStyle = isRes ? '#FCA5A5' : '#6EE7B7';
       ctx.lineWidth = 1.5;
       ctx.stroke();
       ctx.fillStyle = isRes ? '#B91C1C' : '#047857';
-      ctx.font = '900 15px "JetBrains Mono", Consolas, monospace';
+      ctx.font = '900 16.5px "JetBrains Mono", Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(`${lv.id}  ${fmtPx(lv.price, dec)}`, cx + cw / 2, ftrY + 76);
+      ctx.fillText(`${lv.id}  ${fmtPx(lv.price, dec)}`, cx + cw / 2, cy + 28);
       ctx.fillStyle = '#475569';
-      ctx.font = '600 11.5px "JetBrains Mono", Consolas, monospace';
-      ctx.fillText(`${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)}`, cx + cw / 2, ftrY + 95);
+      ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
+      ctx.fillText(`${fmtPx(lv.low, dec)}–${fmtPx(lv.high, dec)}`, cx + cw / 2, cy + 50);
     });
   }
 

@@ -93,9 +93,26 @@ export class WorkstationChart {
 
   setData({ symbol, timeframe, bars, series, cleanLevels, orbRange = null, signals, trades, precision = 2, resetView = false }) {
     const symbolChanged = symbol !== this.symbol || timeframe !== this.timeframe;
+    const prevLastBar = (!symbolChanged && this.bars.length) ? this.bars[this.bars.length - 1] : null;
     this.symbol = symbol || '';
     this.timeframe = timeframe || '5m';
-    this.bars = Array.isArray(bars) ? bars.map((b) => ({ ...b })) : [];
+    const nextBars = Array.isArray(bars) ? bars.map((b) => ({ ...b })) : [];
+
+    // Preserve live forming candle OHLC ticks during market hours so boundary candle syncs never wipe live wicks!
+    if (prevLastBar && this.marketOpen && nextBars.length) {
+      const curBucket = this._getCurrentISTBucket(Date.now());
+      const incLast = nextBars[nextBars.length - 1];
+      if (prevLastBar.time === curBucket && incLast.time === curBucket) {
+        incLast.high = Math.max(incLast.high, prevLastBar.high);
+        incLast.low = Math.min(incLast.low, prevLastBar.low);
+        incLast.close = prevLastBar.close;
+        incLast.confirmed = false;
+      } else if (prevLastBar.time === curBucket && incLast.time < curBucket) {
+        // Broker intraday candle for current minute hasn't appeared yet — keep live forming candle seamlessly!
+        nextBars.push({ ...prevLastBar, confirmed: false });
+      }
+    }
+    this.bars = nextBars;
     this.series = series || (this._recomputeIndicators && this.bars.length ? this._recomputeIndicators(this.bars) : null);
     this.cleanLevels = Array.isArray(cleanLevels) ? cleanLevels : [];
     this.orbRange = orbRange || null;
@@ -113,6 +130,7 @@ export class WorkstationChart {
   }
 
   _tfMinutes() {
+    if (this.timeframe === '1m') return 1;
     if (this.timeframe === '15m') return 15;
     if (this.timeframe === '60m') return 60;
     if (this.timeframe === '1d') return 1440;

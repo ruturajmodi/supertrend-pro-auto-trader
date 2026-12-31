@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v3.9.1):
+// Cloudflare Worker (Production v4.0.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -516,20 +516,18 @@ function analyzeSessionLevelReactionsCloud(sessionBars = [], levels = [], dailyA
 
 async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null }) {
   const isPost = phase === 'POST';
-  const W = 1080, H = 880;
+  const W = 840, H = 1320;
   const g = _createCanvasBuf(W, H);
 
-  // 1. Crisp Pure WHITE Background + Clean Slate Border
   g.fillRect(0, 0, W, H, 255, 255, 255, 255);
   g.strokeRect(10, 10, W - 20, H - 20, 203, 213, 225, 255);
 
-  // 2. Light Slate Header Card
-  g.fillRect(22, 22, W - 44, 82, 248, 250, 252, 255);
-  g.strokeRect(22, 22, W - 44, 82, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
+  g.fillRect(22, 22, W - 44, 102, 248, 250, 252, 255);
+  g.strokeRect(22, 22, W - 44, 102, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
 
-  const badgeTxt = isPost ? 'POST-MARKET LEVELS REVIEW' : 'PRE-MARKET DRAWN LEVELS';
+  const badgeTxt = isPost ? 'POST-MARKET REVIEW' : 'PRE-MARKET LEVELS';
   g.drawText(`${symbol} - ${badgeTxt}`, 36, 34, isPost ? 4 : 3, isPost ? 120 : 105, isPost ? 87 : 161, 2, 'left');
-  g.drawText(`DATE: ${dateStr} | 5M`, W - 36, 38, 71, 85, 105, 2, 'right');
+  g.drawText(`${dateStr} | 5M`, W - 36, 38, 71, 85, 105, 1, 'right');
 
   const plotBars = bars5m.slice(-78);
   const lastB = plotBars[plotBars.length - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
@@ -541,14 +539,15 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
 
   const subHdr = isPost
     ? `O ${Math.round(firstB.open)}  H ${Math.round(dayHigh)}  L ${Math.round(dayLow)}  C ${Math.round(lastB.close)} (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
-    : `PREV CLOSE ${Math.round(prevClose || lastB.close)} | ATR ${Math.round(dailyATR)} PTS | 6 CLEAN ZONES`;
-  g.drawText(subHdr, 36, 72, 15, 23, 42, 2, 'left');
+    : `PREV CLOSE ${Math.round(prevClose || lastB.close)} | ATR ${Math.round(dailyATR)} PTS`;
+  g.drawText(subHdr, 36, 68, 15, 23, 42, 2, 'left');
   if (isPost && analysis) {
-    g.drawText(`TESTED ${analysis.testedCount}/6 | B:${analysis.bounceCount} R:${analysis.rejectCount} K:${analysis.breakCount}`, W - 36, 74, 4, 120, 87, 1, 'right');
+    g.drawText(`TESTED ${analysis.testedCount}/6  |  BOUNCE:${analysis.bounceCount}  REJECT:${analysis.rejectCount}  BREAK:${analysis.breakCount}`, 36, 98, 4, 120, 87, 1, 'left');
+  } else {
+    g.drawText('RED = RESISTANCE ZONE  |  GREEN = SUPPORT ZONE', 36, 98, 71, 85, 105, 1, 'left');
   }
 
-  // 3. Tall White Plot Area (`pH = 602px`!)
-  const pX = 28, pY = 120, pW = W - 186, pH = 602;
+  const pX = 24, pY = 140, pW = W - 180, pH = 920;
   g.fillRect(pX, pY, pW, pH, 255, 255, 255, 255);
   g.strokeRect(pX, pY, pW, pH, 203, 213, 225, 255);
 
@@ -558,23 +557,20 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   if (prevClose > 0) allP.push(prevClose);
   let minP = Math.min(...allP), maxP = Math.max(...allP);
   if (!Number.isFinite(minP) || maxP <= minP) { minP = (prevClose || 25000) - 100; maxP = (prevClose || 25000) + 100; }
-  const pad = (maxP - minP) * 0.08;
+  const pad = (maxP - minP) * 0.06;
   minP -= pad; maxP += pad;
   const yOf = (p) => pY + ((maxP - p) / (maxP - minP)) * pH;
 
-  // Soft Light Horizontal Grid Lines
-  for (let k = 1; k <= 7; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 8, 226, 232, 240, 255, 0);
+  for (let k = 1; k <= 9; k++) g.hLine(pX + 1, pX + pW - 1, pY + (pH * k) / 10, 226, 232, 240, 255, 0);
 
-  // Forward space divider on Pre-Market chart
-  const candleWArea = isPost ? (pW - 20) : Math.round(pW * 0.76);
+  const candleWArea = isPost ? (pW - 18) : Math.round(pW * 0.76);
   if (!isPost) {
     const sx = pX + candleWArea + 6;
     g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 240, 249, 255, 255);
     g.vLine(sx, pY + 1, pY + pH - 1, 2, 132, 199, 210, 5);
-    g.drawText('TODAY LEVELS', sx + Math.round((pX + pW - sx) / 2), pY + 14, 3, 105, 161, 1, 'center');
+    g.drawText('TODAY', sx + Math.round((pX + pW - sx) / 2), pY + 14, 3, 105, 161, 1, 'center');
   }
 
-  // Draw 6 Clean Level Bands & Bold Colored Right-Axis Price Pills
   const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
   const axisX = pX + pW + 8, tagW = W - axisX - 20;
   const usedYs = [];
@@ -583,36 +579,34 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
     const isRes = lv.price >= dividerRef;
     const yMid = yOf(lv.price);
     const yT = yOf(lv.high), yB = yOf(lv.low);
-    const bandH = Math.max(8, yB - yT);
+    const bandH = Math.max(10, yB - yT);
     g.fillRect(pX + 1, yT, pW - 2, bandH, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 28);
     g.hLine(pX + 1, pX + pW - 1, yMid, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 245, 7);
-    g.hLine(pX + 1, pX + pW - 1, yMid + 1, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 180, 7);
+    g.hLine(pX + 1, pX + pW - 1, yMid + 1, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 185, 7);
 
     const stRow = analysis?.levelStats?.find((x) => x.id === lv.id);
     const leftLabel = isPost && stRow && stRow.touches > 0 ? `${lv.id} ${stRow.summaryTag}` : `${lv.id} ${isRes ? 'RES' : 'SUP'}`;
     const lbW = leftLabel.length * 6 + 10;
-    const lbY = Math.max(pY + 4, Math.round(yMid) - 15);
-    g.fillRect(pX + 6, lbY, lbW, 13, 255, 255, 255, 230);
+    const lbY = Math.max(pY + 4, Math.round(yMid) - 16);
+    g.fillRect(pX + 6, lbY, lbW, 14, 255, 255, 255, 235);
     g.drawText(leftLabel, pX + 10, lbY + 3, isRes ? 185 : 4, isRes ? 28 : 120, isRes ? 28 : 87, 1, 'left');
 
     let ty = Math.round(yMid);
-    for (const py of usedYs) if (Math.abs(ty - py) < 28) ty = py + 28;
-    ty = Math.max(pY + 14, Math.min(pY + pH - 14, ty));
+    for (const py of usedYs) if (Math.abs(ty - py) < 30) ty = py + 30;
+    ty = Math.max(pY + 16, Math.min(pY + pH - 16, ty));
     usedYs.push(ty);
-    g.fillRect(axisX, ty - 12, tagW, 24, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 255);
+    g.fillRect(axisX, ty - 13, tagW, 26, isRes ? 220 : 5, isRes ? 38 : 150, isRes ? 38 : 105, 255);
     g.drawText(`${lv.id} ${lv.price}`, axisX + tagW / 2, ty - 6, 255, 255, 255, 2, 'center');
   });
 
-  // Prev Close reference dashed blue line
   if (prevClose > 0 && prevClose >= minP && prevClose <= maxP) {
     g.hLine(pX + 1, pX + pW - 1, yOf(prevClose), 2, 132, 199, 200, 5);
   }
 
-  // Draw Crisp 5m Candlesticks
   const nB = Math.max(1, plotBars.length);
-  const stepX = (candleWArea - 16) / Math.max(nB, 10);
-  const bodyW = Math.max(4, Math.min(10, Math.floor(stepX * 0.68)));
-  const xOf = (idx) => pX + 12 + idx * stepX + stepX * 0.5;
+  const stepX = (candleWArea - 14) / Math.max(nB, 10);
+  const bodyW = Math.max(3, Math.min(9, Math.floor(stepX * 0.68)));
+  const xOf = (idx) => pX + 10 + idx * stepX + stepX * 0.5;
 
   for (let i = 0; i < plotBars.length; i++) {
     const b = plotBars[i];
@@ -624,13 +618,12 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
     g.fillRect(cx - Math.floor(bodyW / 2), Math.min(y1, y2), bodyW, Math.max(2, Math.abs(y2 - y1)), r, gr, bl, 255);
   }
 
-  // Post-Market Reaction Diamonds & White-Card Labels on Candles
   if (isPost && analysis?.events?.length) {
     analysis.events.forEach((ev) => {
       const cx = Math.round(xOf(ev.barIdx));
       const cy = Math.round(yOf(ev.price));
       const col = ev.kind === 'BREAKOUT' ? [2, 132, 199] : ev.kind === 'BREAKDOWN' ? [217, 119, 6] : ev.isBull ? [5, 150, 105] : [220, 38, 38];
-      g.drawDiamond(cx, cy, 7, col[0], col[1], col[2]);
+      g.drawDiamond(cx, cy, 8, col[0], col[1], col[2]);
       const lw = ev.label.length * 6 + 12;
       const bx = Math.max(pX + 4, Math.min(pX + pW - lw - 4, cx - Math.round(lw / 2)));
       const by = ev.isBull ? Math.min(pY + pH - 22, cy + 12) : Math.max(pY + 6, cy - 26);
@@ -640,8 +633,7 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
     });
   }
 
-  // X-Axis Time Labels
-  const nTicks = Math.min(7, plotBars.length);
+  const nTicks = Math.min(6, plotBars.length);
   for (let t = 0; t < nTicks; t++) {
     const bi = Math.min(plotBars.length - 1, Math.round((t * (plotBars.length - 1)) / Math.max(1, nTicks - 1)));
     const dt = new Date(plotBars[bi].time + 19800000);
@@ -649,21 +641,25 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
     g.drawText(tStr, Math.round(xOf(bi)), pY + pH + 10, 51, 65, 85, 1, 'center');
   }
 
-  // 4. Spacious Light Footer Summary Strip
   const fY = pY + pH + 30;
   g.fillRect(22, fY, W - 44, H - fY - 22, 248, 250, 252, 255);
   g.strokeRect(22, fY, W - 44, H - fY - 22, 203, 213, 225, 255);
   if (isPost && analysis) {
-    const tested = analysis.levelStats.filter((x) => x.touches > 0).slice(0, 3);
-    const line1 = tested.length
-      ? tested.map((x) => `${x.id}(${x.price}): ${x.summaryTag}`).join('  |  ')
-      : 'RANGE-BOUND SESSION INSIDE INNER LEVELS';
-    g.drawText('HOW LEVELS WORKED TODAY:', 36, fY + 14, 4, 120, 87, 2, 'left');
-    g.drawText(line1.slice(0, 155), 36, fY + 46, 15, 23, 42, 1, 'left');
-    g.drawText(`BOUNCES: ${analysis.bounceCount}   REJECTIONS: ${analysis.rejectCount}   BREAKOUTS/DOWNS: ${analysis.breakCount}`, 36, fY + 68, 71, 85, 105, 1, 'left');
+    const tested = analysis.levelStats.filter((x) => x.touches > 0);
+    g.drawText('HOW LEVELS WORKED TODAY:', 36, fY + 18, 4, 120, 87, 2, 'left');
+    if (tested.length) {
+      tested.slice(0, 4).forEach((x, idx) => {
+        g.drawText(`${x.id} (${x.price}): ${x.summaryTag}`, 36, fY + 54 + idx * 32, 15, 23, 42, 2, 'left');
+      });
+    } else {
+      g.drawText('RANGE-BOUND SESSION INSIDE INNER LEVELS', 36, fY + 60, 71, 85, 105, 2, 'left');
+    }
   } else {
-    g.drawText('PRE-MARKET 6 CLEAN LEVELS (RED=RES  GREEN=SUP):', 36, fY + 14, 3, 105, 161, 2, 'left');
-    g.drawText(levels.map((x) => `${x.id}:${x.price}`).join('   '), 36, fY + 48, 15, 23, 42, 2, 'left');
+    g.drawText('LOCKED PRE-MARKET 6 LEVELS:', 36, fY + 18, 3, 105, 161, 2, 'left');
+    const row1 = levels.slice(0, 3).map((x) => `${x.id}:${x.price}`).join('    ');
+    const row2 = levels.slice(3, 6).map((x) => `${x.id}:${x.price}`).join('    ');
+    g.drawText(row1, 36, fY + 62, 185, 28, 28, 2, 'left');
+    g.drawText(row2, 36, fY + 104, 4, 120, 87, 2, 'left');
   }
 
   return _encodeRgbaToPngBlob(W, H, g.buf);
@@ -868,8 +864,15 @@ async function sendEmail(env, to, subject, text) {
 async function dispatchNotifications(env, payload) {
   const { eventId, type, title, body, telegramHtml = '', telegram, email, ntfyTopic, includeWebPush = true } = payload;
   if (env?.DB && eventId) {
-    const exists = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(eventId).first();
-    if (exists) return { ok: true, duplicate: true };
+    try {
+      const claim = await env.DB.prepare(
+        'INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)'
+      ).bind(eventId, type || 'EVENT', 'CLAIMED', Date.now()).run();
+      if ((claim?.meta?.changes ?? 0) === 0) return { ok: true, duplicate: true };
+    } catch (_) {
+      const exists = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(eventId).first().catch(() => null);
+      if (exists) return { ok: true, duplicate: true };
+    }
   }
 
   // Save latest alert in D1 so SW background push wakes up and displays the exact message!
@@ -901,8 +904,12 @@ async function dispatchNotifications(env, payload) {
   }
 
   if (env?.DB && eventId) {
-    await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)')
-      .bind(eventId, type || 'EVENT', channels.join(',') || 'NONE', Date.now()).run();
+    if (channels.length) {
+      await env.DB.prepare('UPDATE notifications_sent SET channel_summary = ? WHERE event_id = ?')
+        .bind(channels.join(','), eventId).run().catch(() => {});
+    } else if (telegram && results.telegram && !results.telegram.ok) {
+      await env.DB.prepare('DELETE FROM notifications_sent WHERE event_id = ?').bind(eventId).run().catch(() => {});
+    }
   }
   return results;
 }
@@ -1475,6 +1482,82 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
  * 24x7 Autonomous Cloud Background Engine (Runs every 1 minute via Cloudflare Cron Trigger
  * even when the user's phone is locked or the app is completely closed!).
  */
+
+function wEvaluateLatestClosedOrb1mSignal(symbol, bars5m = [], bars1m = [], userCfg = {}) {
+  if (!Array.isArray(bars1m) || bars1m.length < 15) return null;
+  const meta = INDEX_META[symbol] || { strikeStep: 50, lotSize: 65 };
+  const useAtrSl = String(userCfg.orbSlMode || 'WICK_STRUCT').toUpperCase() === 'ATR';
+  const atrSlMult = Math.max(0.5, Math.min(3.0, Number(userCfg.orbAtrSlMult) || 1.2));
+  const minRR = Math.max(2.0, Number(userCfg.orbMinRR) || 2.0);
+  const getIST = (ts) => {
+    const d = new Date(ts + 19800000);
+    return { dateKey: d.toISOString().slice(0, 10), mins: d.getUTCHours() * 60 + d.getUTCMinutes() };
+  };
+  const todayKey = getIST(bars1m[bars1m.length - 1].time).dateKey;
+  const day1m = bars1m.filter((b) => getIST(b.time).dateKey === todayKey && b.confirmed !== false);
+  if (day1m.length < 8) return null;
+
+  const orbBars = day1m.filter((b) => { const m = getIST(b.time).mins; return m >= 570 && m <= 574; });
+  if (orbBars.length < 5) return null;
+  const orbHigh = Math.max(...orbBars.map((b) => b.high));
+  const orbLow = Math.min(...orbBars.map((b) => b.low));
+
+  let atr5 = Math.max(15, (orbHigh - orbLow) * 0.5);
+  if (Array.isArray(bars5m) && bars5m.length >= 16) {
+    const tr = bars5m.slice(-15).map((b, i, arr) => i === 0 ? (b.high - b.low) : Math.max(b.high - b.low, Math.abs(b.high - arr[i - 1].close), Math.abs(b.low - arr[i - 1].close)));
+    atr5 = tr.reduce((a, b) => a + b, 0) / tr.length;
+  }
+
+  let armedUp = false, armedDn = false, armedUpIdx = -1, armedDnIdx = -1;
+  let latestSig = null;
+  const touchTol = Math.max(2, atr5 * 0.14);
+
+  for (let i = 1; i < day1m.length; i++) {
+    const b = day1m[i];
+    const m = getIST(b.time).mins;
+    if (m < 575 || m > 885) continue;
+    const rng = Math.max(0.05, b.high - b.low);
+    const upWick = ((b.high - Math.max(b.open, b.close)) / rng) * 100;
+    const loWick = ((Math.min(b.open, b.close) - b.low) / rng) * 100;
+    const closeLoc = ((b.close - b.low) / rng) * 100;
+    let isLong = null, structSL = 0, tier = 'NORMAL';
+
+    if (armedUp && i > armedUpIdx && b.low <= (orbHigh + touchTol) && b.close > orbHigh && loWick >= 30 && (b.close > b.open || closeLoc >= 58)) {
+      isLong = true;
+      tier = (loWick >= 45 && closeLoc >= 65) ? 'STRONG' : 'NORMAL';
+      const lows = [b.low, day1m[i - 1].low, i >= 2 ? day1m[i - 2].low : b.low];
+      structSL = Math.min(...lows) - Math.max(2, Math.min(6, atr5 * 0.08));
+    } else if (armedDn && i > armedDnIdx && b.high >= (orbLow - touchTol) && b.close < orbLow && upWick >= 30 && (b.close < b.open || closeLoc <= 42)) {
+      isLong = false;
+      tier = (upWick >= 45 && closeLoc <= 35) ? 'STRONG' : 'NORMAL';
+      const highs = [b.high, day1m[i - 1].high, i >= 2 ? day1m[i - 2].high : b.high];
+      structSL = Math.max(...highs) + Math.max(2, Math.min(6, atr5 * 0.08));
+    }
+
+    if (b.close > orbHigh && !armedUp) { armedUp = true; armedUpIdx = i; }
+    if (b.close < orbLow && !armedDn) { armedDn = true; armedDnIdx = i; }
+
+    if (isLong !== null) {
+      const entry = Number(b.close.toFixed(2));
+      let dist = useAtrSl ? Math.max(8, atr5 * atrSlMult) : (isLong ? (entry - structSL) : (structSL - entry));
+      if (!useAtrSl) dist = Math.max(Math.max(8, atr5 * 0.30), Math.min(atr5 * 1.85, dist));
+      const sl = Number((isLong ? entry - dist : entry + dist).toFixed(2));
+      const t1 = Number((isLong ? entry + dist * minRR : entry - dist * minRR).toFixed(2));
+      const t2 = Number((isLong ? entry + dist * (minRR + 1) : entry - dist * (minRR + 1)).toFixed(2));
+      const t3 = Number((isLong ? entry + dist * (minRR + 2) : entry - dist * (minRR + 2)).toFixed(2));
+      latestSig = {
+        id: `${symbol}_${b.time}_ORB1M_${isLong ? 'LONG' : 'SHORT'}_ORB_WICK_RETEST`,
+        strategyId: 'ORB_930_935', entryTimeframe: '1m', instrument: symbol,
+        direction: isLong ? 'LONG' : 'SHORT', optionBias: isLong ? 'CE' : 'PE',
+        tier, setup: 'ORB_WICK_RETEST', timestamp: b.time, signalCloseTime: b.time + 60000,
+        entry, sl, t1, t2, t3, riskReward: `1:${minRR} / 1:${minRR + 1} / 1:${minRR + 2}`,
+        refStrike: Math.round(entry / meta.strikeStep) * meta.strikeStep, adx: 24
+      };
+    }
+  }
+  return latestSig;
+}
+
 async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   const ist = new Date(Date.now() + 19800000);
   const dateKey = ist.toISOString().slice(0, 10);
@@ -1557,6 +1640,20 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   report.monitoredOpenTrades = openTrades.length;
 
   const spotCache = new Map();
+  const upstoxCloudTok = await getUpstoxToken(env);
+  if (upstoxCloudTok) {
+    try {
+      const allCloudSyms = Array.from(new Set([...(cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']), ...openTrades.map((t) => t.underlying || t.instrument)])).filter((s) => SYMBOL_TO_UPSTOX_INDEX[s]);
+      const uKeys = allCloudSyms.map((s) => SYMBOL_TO_UPSTOX_INDEX[s]);
+      const uBatch = await fetchUpstoxBatchLtp(env, uKeys);
+      if (uBatch) {
+        allCloudSyms.forEach((s) => {
+          const ltpVal = uBatch[SYMBOL_TO_UPSTOX_INDEX[s]]?.ltp;
+          if (Number.isFinite(ltpVal) && ltpVal > 0) spotCache.set(s, ltpVal);
+        });
+      }
+    } catch (_) {}
+  }
   const getSpot = async (sym) => {
     if (spotCache.has(sym)) return spotCache.get(sym);
     const meta = INDEX_META[sym];
@@ -1696,43 +1793,105 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
     }
   }
 
-  // 2. Evaluate Confirmed 5m Signals on Synced Index Spot Trading List & Auto-Execute in Background!
+  // 2. Evaluate Confirmed LIVE Upstox V3 Signals (5m Supertrend + 1m ORB Wick) & Auto-Execute in Background!
   const tradeList = (cloudCfg.tradingInstruments || ['NIFTY', 'SENSEX']).filter((s) => Boolean(INDEX_META[s])).slice(0, 5);
-  const currentOpenCount = openTrades.filter((t) => t.status !== 'CLOSED').length;
+  let currentOpenCount = openTrades.filter((t) => t.status !== 'CLOSED').length;
   const maxOpen = cloudCfg.riskCfg?.maxOpenPositions || 3;
 
   if (cloudCfg.enabled !== false && tradeList.length) {
     for (const sym of tradeList) {
       try {
         const meta = INDEX_META[sym];
-        const fetched = await fetchYahooBars(meta.yahoo, '5m', '5d');
+        const uKey = SYMBOL_TO_UPSTOX_INDEX[sym];
+        let bars5m = [], bars1m = [];
+        if (upstoxCloudTok && uKey) {
+          const [u5, u1] = await Promise.all([
+            fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 7 }).catch(() => null),
+            fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 2 }).catch(() => null)
+          ]);
+          if (u5?.ok && u5.bars?.length >= 30) bars5m = u5.bars;
+          if (u1?.ok && u1.bars?.length >= 15) bars1m = u1.bars;
+        }
+        if (bars5m.length < 30) {
+          const y5 = await fetchYahooBars(meta.yahoo, '5m', '5d').catch(() => null);
+          if (y5?.bars?.length) bars5m = y5.bars;
+        }
+        if (!bars5m.length) continue;
         report.evaluatedSymbols.push(sym);
-        const sig = wEvaluateLatestClosedSignal(sym, fetched.bars, cloudCfg.strategyCfg || {});
+
+        const stSig = wEvaluateLatestClosedSignal(sym, bars5m, cloudCfg.strategyCfg || {});
+        const orbSig = bars1m.length >= 15 ? wEvaluateLatestClosedOrb1mSignal(sym, bars5m, bars1m, cloudCfg.strategyCfg || {}) : null;
+        const freshCandidates = [stSig, orbSig].filter(Boolean).sort((a, b) => (b.signalCloseTime || b.timestamp) - (a.signalCloseTime || a.timestamp));
+        const sig = freshCandidates[0];
         if (!sig) continue;
 
-        // Freshness check: within 20 min of candle close
-        const closeMs = sig.timestamp + 5 * 60 * 1000;
-        if (!manualTrigger && (Date.now() - closeMs) > 20 * 60 * 1000) continue;
+        const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
+        if (!manualTrigger && (Date.now() - closeMs) > 4 * 60 * 1000) continue;
 
-        // Deduplicate signal across Cron runs via notifications_sent
-        const sigEvtId = `CLD_SIG_${sig.id}`;
-        const seen = await env.DB.prepare('SELECT event_id FROM notifications_sent WHERE event_id = ?').bind(sigEvtId).first();
-        if (seen) continue;
+        const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
+        const sigEvtId = `SIG_${sym}_${stratKey}_${sig.direction}_${sig.timestamp}`;
 
-        // Notify Signal immediately (even when phone screen is off / app closed!)
-        await dispatchNotifications(env, {
+        const dIst = new Date(closeMs + 1000 + 19800000);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const dtStr = `${String(dIst.getUTCDate()).padStart(2, '0')} ${months[dIst.getUTCMonth()]} ${dIst.getUTCFullYear()}`;
+        const tmStr = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}:${String(dIst.getUTCSeconds()).padStart(2, '0')} IST`;
+        const riskPts = Math.abs(Number(sig.entry) - Number(sig.sl)).toFixed(1);
+        const rrParts = String(sig.riskReward || '1:1 / 1:2 / 1:3').split('/').map((s) => s.trim());
+        const stratName = stratKey === 'ORB_930_935' ? 'ORB 1m (Wick Retest)' : 'Supertrend Pro V2';
+        const dirIcon = sig.direction === 'LONG' ? '🟢' : '🔴';
+        const tgHtml = [
+          `${dirIcon} <b>${sig.tier} ${sig.direction} · ${sym}</b>`,
+          `Strategy: <code>${stratName}</code>`,
+          `Setup: <code>${sig.setup}</code>`,
+          `Date: <code>${dtStr}</code>`,
+          `Time: <code>${tmStr}</code>`,
+          `Mode: <code>${cloudCfg.executionMode || 'PAPER'}</code>`,
+          '',
+          `<b>📍 SPOT LEVELS</b>`,
+          `Entry: <code>${sig.entry}</code>`,
+          `SL: <code>${sig.sl}</code> <i>(-${riskPts} pts)</i>`,
+          `T1: <code>${sig.t1}</code> <i>(${rrParts[0] || '1:2'})</i>`,
+          `T2: <code>${sig.t2}</code> <i>(${rrParts[1] || '1:3'})</i>`,
+          `T3: <code>${sig.t3}</code> <i>(${rrParts[2] || '1:4'})</i>`,
+          '',
+          `<b>🎯 OPTION REF</b>`,
+          `Strike: <b><code>${sig.refStrike} ${sig.optionBias}</code></b>`
+        ].join('\n');
+
+        const notifOut = await dispatchNotifications(env, {
           eventId: sigEvtId,
           type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-          title: `[Cloud Signal] ${sig.tier} ${sig.direction} ${sym}`,
-          body: `${sig.setup} @ ${sig.entry} | Spot SL ${sig.sl} | T1 ${sig.t1} | Strike ${sig.refStrike}${sig.optionBias}`,
+          title: `${dirIcon} ${sig.tier} ${sig.direction} · ${sym} [${stratName}]`,
+          body: `Spot ${sig.entry} | SL ${sig.sl} | T1 ${sig.t1} | ${sig.refStrike}${sig.optionBias}`,
+          telegramHtml: tgHtml,
           ...notifTarget
         });
+        if (notifOut?.duplicate) continue;
         report.actions.push(`Signal ${sym} ${sig.direction} @ ${sig.entry}`);
+
+        const oppTrades = openTrades.filter((t) => {
+          if (t.status === 'CLOSED' || (t.underlying !== sym && t.instrument !== sym)) return false;
+          if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
+          const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
+          return tDir && tDir !== sig.direction;
+        });
+        for (const opp of oppTrades) {
+          opp.status = 'CLOSED';
+          opp.exitReason = 'OPPOSITE_SIGNAL_EXIT';
+          opp.exitPrice = opp.lastMarkedPrice || opp.originalEntry;
+          opp.remainingQuantity = 0;
+          opp.timestamps = { ...(opp.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+          await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
+            .bind(opp.status, JSON.stringify(opp), opp.timestamps.updatedAt, opp.tradeId).run();
+          currentOpenCount = Math.max(0, currentOpenCount - 1);
+          report.actions.push(`Closed opposite ${opp.instrument}`);
+        }
 
         const spCfg = cloudCfg.spreadCfg || { singleOptEnabled: true, spreadEnabled: true, coExecMode: 'SMART_AUTO', spreadPreference: 'AUTO_BEST', creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
         const singleOn = spCfg.singleOptEnabled !== false, spreadOn = Boolean(spCfg.spreadEnabled);
-        const alreadyOpenSingle = openTrades.some((t) => t.status !== 'CLOSED' && (t.structureType || 'SINGLE_OPT') === 'SINGLE_OPT' && (t.underlying === sym || t.instrument === sym));
-        const alreadyOpenSpread = openTrades.some((t) => t.status !== 'CLOSED' && t.structureType === 'SPREAD' && t.underlying === sym);
+        const alreadyExecThisSig = openTrades.some((t) => t.status !== 'CLOSED' && t.latestSignalId === sig.id);
+        const alreadyOpenSingle = alreadyExecThisSig;
+        const alreadyOpenSpread = alreadyExecThisSig;
 
         let wantSingle = false, wantSpread = false, preferCredit = true;
         if (singleOn && !spreadOn) wantSingle = true;
@@ -2144,7 +2303,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '3.9.1',
+        version: '4.0.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

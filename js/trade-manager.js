@@ -144,6 +144,99 @@ export class CentralTradeManager {
     return { ok: true, action: 'OPENED', trade };
   }
 
+  modifyTradeLevels(tradeId, {
+    spotSL = null, spotT1 = null, spotT2 = null, spotT3 = null,
+    optSL = null, optT1 = null, optT2 = null, optT3 = null,
+    rangeLowerSL = null, rangeUpperSL = null,
+    currentSpot = null, currentOptLtp = null
+  } = {}) {
+    const trade = this.trades.find((t) => t.tradeId === tradeId);
+    if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Trade is not active.' };
+
+    // 1. Iron Condor / Neutral Spread Range Guardrails
+    if (trade.structureType === 'SPREAD' && trade.spreadMeta?.bias === 'NEUTRAL' && trade.spotTracking) {
+      const lo = Number(rangeLowerSL);
+      const hi = Number(rangeUpperSL);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo >= hi) {
+        return { ok: false, reason: 'Range guardrails must have Lower < Upper.' };
+      }
+      trade.spotTracking.rangeLowerSL = Number(lo.toFixed(2));
+      trade.spotTracking.rangeUpperSL = Number(hi.toFixed(2));
+      trade.spotTracking.currentSpotSL = Number(lo.toFixed(2));
+      trade.timestamps.updatedAt = Date.now();
+      this._log('SL_TP_MODIFIED', trade.tradeId, `Neutral Spread Range updated: ${lo} – ${hi}`, { trade });
+      this.persist();
+      return { ok: true, trade };
+    }
+
+    // 2. Spot-Tracked Option Position (Modify Spot SL + Spot T1/T2/T3, plus optional synced Option levels)
+    if (trade.spotTracking && (spotSL != null || spotT1 != null || spotT2 != null || spotT3 != null)) {
+      const st = trade.spotTracking;
+      const inferredSpotDir = trade.underlyingDirection
+        || (Number.isFinite(st.spotTargets?.t1) && Number.isFinite(st.spotEntry)
+            ? (st.spotTargets.t1 >= st.spotEntry ? 'LONG' : 'SHORT')
+            : (trade.optionType === 'PE' ? 'SHORT' : trade.direction));
+      const isSpotLong = inferredSpotDir === 'LONG';
+      const refSpot = Number.isFinite(Number(currentSpot)) ? Number(currentSpot) : st.spotEntry;
+
+      const nextSL = spotSL != null && spotSL !== '' ? Number(spotSL) : st.currentSpotSL;
+      const nextT1 = spotT1 != null && spotT1 !== '' ? Number(spotT1) : st.spotTargets?.t1;
+      const nextT2 = spotT2 != null && spotT2 !== '' ? Number(spotT2) : st.spotTargets?.t2;
+      const nextT3 = spotT3 != null && spotT3 !== '' ? Number(spotT3) : st.spotTargets?.t3;
+
+      if (!Number.isFinite(nextSL) || nextSL <= 0) return { ok: false, reason: 'Invalid Spot SL.' };
+      if (isSpotLong && nextSL >= refSpot) return { ok: false, reason: `Spot LONG SL (${nextSL}) must be below Spot (${refSpot.toFixed(2)}).` };
+      if (!isSpotLong && nextSL <= refSpot) return { ok: false, reason: `Spot SHORT SL (${nextSL}) must be above Spot (${refSpot.toFixed(2)}).` };
+
+      if (Number.isFinite(nextT1) && Number.isFinite(nextT2) && Number.isFinite(nextT3)) {
+        if (isSpotLong && !(nextT1 > nextSL && nextT2 >= nextT1 && nextT3 >= nextT2)) {
+          return { ok: false, reason: 'Spot LONG targets must satisfy SL < T1 <= T2 <= T3.' };
+        }
+        if (!isSpotLong && !(nextT1 < nextSL && nextT2 <= nextT1 && nextT3 <= nextT2)) {
+          return { ok: false, reason: 'Spot SHORT targets must satisfy SL > T1 >= T2 >= T3.' };
+        }
+        st.spotTargets = { t1: Number(nextT1.toFixed(2)), t2: Number(nextT2.toFixed(2)), t3: Number(nextT3.toFixed(2)) };
+      }
+
+      st.currentSpotSL = Number(nextSL.toFixed(2));
+      if (Number.isFinite(Number(optSL)) && Number(optSL) > 0) trade.currentSL = Number(Number(optSL).toFixed(2));
+      if (Number.isFinite(Number(optT1)) && Number(optT1) > 0) trade.targets.t1 = Number(Number(optT1).toFixed(2));
+      if (Number.isFinite(Number(optT2)) && Number(optT2) > 0) trade.targets.t2 = Number(Number(optT2).toFixed(2));
+      if (Number.isFinite(Number(optT3)) && Number(optT3) > 0) trade.targets.t3 = Number(Number(optT3).toFixed(2));
+      trade.timestamps.updatedAt = Date.now();
+      this._log('SL_TP_MODIFIED', trade.tradeId, `Spot SL/TP updated on ${trade.instrument}: SL ${st.currentSpotSL} | T1 ${st.spotTargets?.t1} / T2 ${st.spotTargets?.t2} / T3 ${st.spotTargets?.t3}`, { trade });
+      this.persist();
+      return { ok: true, trade };
+    }
+
+    // 3. Direct Option / Equity SL & Targets
+    const isLong = trade.direction === 'LONG';
+    const refPx = Number.isFinite(Number(currentOptLtp)) ? Number(currentOptLtp) : trade.originalEntry;
+    const nextSL = optSL != null && optSL !== '' ? Number(optSL) : trade.currentSL;
+    const nextT1 = optT1 != null && optT1 !== '' ? Number(optT1) : trade.targets?.t1;
+    const nextT2 = optT2 != null && optT2 !== '' ? Number(optT2) : trade.targets?.t2;
+    const nextT3 = optT3 != null && optT3 !== '' ? Number(optT3) : trade.targets?.t3;
+
+    if (!Number.isFinite(nextSL) || nextSL <= 0) return { ok: false, reason: 'Invalid Stop-Loss.' };
+    if (isLong && nextSL >= refPx) return { ok: false, reason: `LONG SL (${nextSL}) must be below LTP (${refPx.toFixed(2)}).` };
+    if (!isLong && nextSL <= refPx) return { ok: false, reason: `SHORT SL (${nextSL}) must be above LTP (${refPx.toFixed(2)}).` };
+
+    if (Number.isFinite(nextT1) && Number.isFinite(nextT2) && Number.isFinite(nextT3)) {
+      if (isLong && !(nextT1 > nextSL && nextT2 >= nextT1 && nextT3 >= nextT2)) {
+        return { ok: false, reason: 'LONG targets must satisfy SL < T1 <= T2 <= T3.' };
+      }
+      if (!isLong && !(nextT1 < nextSL && nextT2 <= nextT1 && nextT3 <= nextT2)) {
+        return { ok: false, reason: 'SHORT targets must satisfy SL > T1 >= T2 >= T3.' };
+      }
+      trade.targets = { t1: Number(nextT1.toFixed(2)), t2: Number(nextT2.toFixed(2)), t3: Number(nextT3.toFixed(2)) };
+    }
+    trade.currentSL = Number(nextSL.toFixed(2));
+    trade.timestamps.updatedAt = Date.now();
+    this._log('SL_TP_MODIFIED', trade.tradeId, `SL/TP updated on ${trade.instrument}: SL ${trade.currentSL} | T1 ${trade.targets?.t1} / T2 ${trade.targets?.t2} / T3 ${trade.targets?.t3}`, { trade });
+    this.persist();
+    return { ok: true, trade };
+  }
+
   modifyStopLoss(tradeId, newSL, currentMarketPrice = null, { isSpotSL = false } = {}) {
     const trade = this.trades.find((t) => t.tradeId === tradeId);
     if (!trade || trade.status === 'CLOSED') return { ok: false, reason: 'Trade is not active.' };

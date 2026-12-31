@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v3.9.1)
+// js/app.js — Institutional Workstation Controller (v4.0.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -872,7 +872,7 @@ function reEvaluateAllCachedSymbols() {
   for (const [sym, cache] of state.barsBySymbol.entries()) {
     const inst = getInstrumentBySymbol(sym);
     if (!inst || !cache.bars5m?.length) continue;
-    runUnifiedEvaluation(inst, cache.bars5m, cache.bars60m || resampleToHTF(cache.bars5m, 60), cache.bars1d || resampleToDaily(cache.bars5m), cache.ltp, cache.source);
+    runUnifiedEvaluation(inst, cache.bars5m, cache.bars60m || resampleToHTF(cache.bars5m, 60), cache.bars1d || resampleToDaily(cache.bars5m), cache.ltp, cache.source, cache.bars1m || null);
   }
   renderAll();
 }
@@ -1445,94 +1445,110 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
   const ex = activeExec();
   const tm = activeTM();
   const nowMs = Date.now();
-  const maxAgeMs = Math.max(2 * 60 * 1000, (Number(uiPrefs.signalFreshnessMin) || 25) * 60 * 1000);
-  const telegramMaxDelayMs = Math.min(maxAgeMs, 10 * 60 * 1000); // Never send 24-min stale delayed alerts to Telegram!
+  const maxAgeMs = Math.max(2 * 60 * 1000, (Number(uiPrefs.signalFreshnessMin) || 20) * 60 * 1000);
+  const telegramMaxDelayMs = Math.min(maxAgeMs, 4 * 60 * 1000); // Strict 4-min cutoff: zero delayed Telegram alerts!
   ex.signalMaxAgeMs = maxAgeMs;
 
-  // Check up to the last 4 confirmed signals so simultaneous 1m ORB + 5m ST/VWAP signals are NEVER missed!
   const recentSigs = stRes.signals.slice(-4).filter((s) => s && s.confirmed);
-  let latestSig = null;
+  if (!recentSigs.length) return;
 
+  // Ensure Option Chain is warm once for all fresh signals (zero redundant fetches!)
+  const hasAnyFresh = recentSigs.some((s) => {
+    const closeMs = s.signalCloseTime || (s.timestamp + (s.entryTimeframe === '1m' ? 60000 : 300000));
+    return (nowMs - closeMs) <= maxAgeMs;
+  });
+  if (!hasAnyFresh) return;
+
+  let warmChain = state.optionChainsBySymbol.get(inst.symbol) || null;
+  if (inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && (!warmChain || !warmChain.isLiveBrokerData || (nowMs - (warmChain.fetchedAt || 0)) >= 15000)) {
+    warmChain = await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => warmChain);
+  }
+
+  // Helper: execute a single fresh signal immediately (independent trade up to maxOpenPositions, closing opposite first!)
+  const runInstantExecForSignal = async (sig) => {
+    if (!allowAutoExec || ex.automationPaused) return;
+    if (state.rejectedSignalIds.has(sig.id)) return;
+    if (tm.getOpenTrades().some((t) => t.latestSignalId === sig.id)) return;
+    const scopeCheck = ex.isInstrumentAllowedForTrade(inst);
+    if (!scopeCheck.ok) { ex._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason); return; }
+
+    const chain = warmChain || await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => null);
+    if (!chain) { ex._log('WARN', 'CHAIN_SKIP', `Auto-exec skipped ${inst.symbol}: Option chain unavailable.`); return; }
+    if (isLiveActive() && !chain.isLiveBrokerData) {
+      ex._log('WARN', 'LIVE_CHAIN_REQ', `LIVE auto-exec skipped ${inst.symbol}: Connect Upstox Free API for verified live chain.`);
+      return;
+    }
+
+    const latestAdx = Number(stRes?.metrics?.adx ?? 22);
+    const plan = selectBestBenefitExecutionPlan({
+      chain, instrument: inst, signal: sig,
+      regime: { adx: latestAdx, atmIV: chain.analytics?.atmIV ?? 14.5, dteDays: chain.dteDays },
+      cleanLevels: state.cleanLevels, spreadCfg: uiPrefs.spreadCfg, isLiveMode: isLiveActive()
+    });
+    if (!plan.ok || !plan.decisions?.length) {
+      ex._log('INFO', 'COEXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${plan.reason || 'Both engines disabled'}`);
+      return;
+    }
+
+    for (const dec of plan.decisions) {
+      if (dec.structureType === 'SPREAD' && dec.spreadPlan) {
+        const spRes = await ex.executeSpreadPlan(dec.spreadPlan, inst, {
+          budgetSharePct: dec.budgetSharePct || 100, signalId: sig.id, reason: dec.reason
+        });
+        if (!spRes.ok && spRes.reason && !spRes.reason.includes('already')) {
+          ex._log('WARN', 'AUTO_SPREAD_SKIP', `Auto-Spread skipped ${inst.symbol}: ${spRes.reason}`);
+        }
+      } else if (dec.structureType === 'SINGLE_OPT') {
+        const gk = await resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerChain: isLiveActive() });
+        if (!gk.ok) { ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Single Option skipped ${inst.symbol}: ${gk.reason}`); continue; }
+        const res = await ex.processConfirmedSignal(sig, inst, gk.quote, Date.now());
+        if (res.ok && res.trade) {
+          res.trade.underlyingEntryRef = sig.entry;
+          res.trade.lastMarkedPrice = res.trade.originalEntry;
+          tm.persist(); ex.saveConfig();
+        } else if (!res.ok && res.reason && !res.reason.includes('Duplicate') && !res.reason.includes('already')) {
+          ex._log('WARN', 'AUTO_EXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${res.reason}`);
+        }
+      }
+    }
+  };
+
+  // Fire Telegram Notification AND Trade Auto-Execution IN PARALLEL the instant each fresh signal confirms!
   for (const sig of recentSigs) {
     const closeMs = sig.signalCloseTime || (sig.timestamp + (sig.entryTimeframe === '1m' ? 60000 : 300000));
     const ageMs = nowMs - closeMs;
-    const isFresh = ageMs <= maxAgeMs;
-    const isTimelyForTelegram = ageMs <= telegramMaxDelayMs;
+    if (ageMs > maxAgeMs) continue;
+
+    const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
+    // Exact canonical eventId shared with Cloudflare Worker D1 -> ZERO duplicate Telegram messages!
+    const canonicalEvtId = `SIG_${inst.symbol}_${stratKey}_${sig.direction}_${sig.timestamp}`;
+
+    const tasks = [];
 
     if (!state.seenAlertSignalIds.has(sig.id)) {
       state.seenAlertSignalIds.add(sig.id);
-      if (isFresh && isTimelyForTelegram) {
-        if (inst.category === 'INDEX' && inst.symbol !== 'INDIAVIX' && !state.optionChainsBySymbol.has(inst.symbol)) {
-          await getOrFetchOptionChain(inst.symbol, { forceRefresh: false }).catch(() => {});
-        }
-        // Locks the exact Option Contract & Entry/SL/T1-T3 snapshot permanently for this signal ID!
+      if (ageMs <= telegramMaxDelayMs) {
         const gkPreview = buildSignalRealOptionGreeksPreview(sig, { allowLock: true });
         const scPreview = evaluateSignalScenario(sig);
         const formatted = buildSignalNotificationMessages({ signal: sig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
-        await notifMgr.notify({
-          eventId: `SIG_${sig.id}`,
-          type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-          title: formatted.title,
-          body: formatted.body,
-          telegramHtml: formatted.telegramHtml
-        });
+        tasks.push(
+          notifMgr.notify({
+            eventId: canonicalEvtId,
+            type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+            title: formatted.title,
+            body: formatted.body,
+            telegramHtml: formatted.telegramHtml
+          })
+        );
       }
     }
-    if (isFresh) latestSig = sig;
-  }
 
-  if (!latestSig) return;
-  const latestCloseMs = latestSig.signalCloseTime || (latestSig.timestamp + (latestSig.entryTimeframe === '1m' ? 60000 : 300000));
-  const isFresh = (nowMs - latestCloseMs) <= maxAgeMs;
+    if (allowAutoExec && !ex.automationPaused) {
+      tasks.push(runInstantExecForSignal(sig));
+    }
 
-  if (!allowAutoExec || ex.automationPaused || !isFresh) return;
-  if (state.rejectedSignalIds.has(latestSig.id)) return;
-  const scopeCheck = ex.isInstrumentAllowedForTrade(inst);
-  if (!scopeCheck.ok) {
-    ex._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason);
-    return;
-  }
-
-  const chain = await getOrFetchOptionChain(inst.symbol, { forceRefresh: false });
-  if (!chain) {
-    ex._log('WARN', 'CHAIN_SKIP', `Auto-exec skipped ${inst.symbol}: Option chain unavailable.`);
-    return;
-  }
-  if (isLiveActive() && !chain.isLiveBrokerData) {
-    ex._log('WARN', 'LIVE_CHAIN_REQ', `LIVE auto-exec skipped ${inst.symbol}: Connect Upstox Free API for verified live chain.`);
-    return;
-  }
-  const latestAdx = Number(stRes?.metrics?.adx ?? 22);
-  const plan = selectBestBenefitExecutionPlan({
-    chain, instrument: inst, signal: latestSig,
-    regime: { adx: latestAdx, atmIV: chain.analytics?.atmIV ?? 14.5, dteDays: chain.dteDays },
-    cleanLevels: state.cleanLevels, spreadCfg: uiPrefs.spreadCfg, isLiveMode: isLiveActive()
-  });
-
-  if (!plan.ok || !plan.decisions?.length) {
-    ex._log('INFO', 'COEXEC_SKIP', `Auto-exec skipped ${inst.symbol}: ${plan.reason || 'Both engines disabled'}`);
-    return;
-  }
-
-  for (const dec of plan.decisions) {
-    if (dec.structureType === 'SPREAD' && dec.spreadPlan) {
-      const spRes = await ex.executeSpreadPlan(dec.spreadPlan, inst, {
-        budgetSharePct: dec.budgetSharePct || 100, signalId: latestSig.id, reason: dec.reason
-      });
-      if (!spRes.ok && spRes.reason && !spRes.reason.includes('already open')) {
-        ex._log('WARN', 'AUTO_SPREAD_SKIP', `Auto-Spread skipped ${inst.symbol}: ${spRes.reason}`);
-      }
-    } else if (dec.structureType === 'SINGLE_OPT') {
-      const gk = await resolveGreeksOptionQuoteForSignal(latestSig, inst, { requireLiveBrokerChain: isLiveActive() });
-      if (!gk.ok) { ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Single Option skipped ${inst.symbol}: ${gk.reason}`); continue; }
-      const res = await ex.processConfirmedSignal(latestSig, inst, gk.quote, nowMs);
-      if (res.ok && res.trade) {
-        res.trade.underlyingEntryRef = latestSig.entry;
-        res.trade.lastMarkedPrice = res.trade.originalEntry;
-        tm.persist(); ex.saveConfig();
-      } else if (!res.ok && res.reason && !res.reason.includes('Duplicate signal event')) {
-        ex._log('WARN', 'AUTO_EXEC_SKIP', `Single Option skipped ${inst.symbol}: ${res.reason}`);
-      }
+    if (tasks.length) {
+      await Promise.allSettled(tasks);
     }
   }
 }
@@ -1692,7 +1708,8 @@ function syncMainChart(resetView = false) {
   } else {
     const cache = state.barsBySymbol.get(sym);
     if (cache) {
-      bars = state.activeTimeframe === '5m' ? cache.bars5m
+      bars = state.activeTimeframe === '1m' ? (cache.bars1m?.length ? cache.bars1m : cache.bars5m)
+        : state.activeTimeframe === '5m' ? cache.bars5m
         : state.activeTimeframe === '15m' ? cache.bars15m
         : state.activeTimeframe === '60m' ? cache.bars60m
         : cache.bars1d;
@@ -4959,32 +4976,109 @@ function renderOpenTrades() {
       b.onclick = () => {
         const t = open.find((x) => x.tradeId === b.dataset.trdSl);
         if (!t) return;
+
+        // Neutral Iron Condor Range Editor
         if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL' && t.spotTracking) {
-          const val = prompt(`Modify Iron Condor Spot Range Guardrails for ${t.instrument}\nFormat: LOWER-UPPER (e.g. ${t.spotTracking.rangeLowerSL}-${t.spotTracking.rangeUpperSL}):`, `${t.spotTracking.rangeLowerSL}-${t.spotTracking.rangeUpperSL}`);
-          if (!val) return;
-          const parts = val.split(/[-,\s]+/).map(Number).filter(Number.isFinite);
-          if (parts.length !== 2 || parts[0] >= parts[1]) { alert('Enter two valid numbers: LOWER-UPPER (with Lower < Upper).'); return; }
-          t.spotTracking.rangeLowerSL = parts[0];
-          t.spotTracking.rangeUpperSL = parts[1];
-          t.spotTracking.currentSpotSL = parts[0];
-          t.timestamps.updatedAt = Date.now();
-          tm.persist();
-          showToast({ type: 'SL_TO_COST', title: 'Spread Range SL Updated', body: `${t.underlying} Range: ${parts[0]} – ${parts[1]}` });
-        } else if (t.spotTracking) {
-          const spotLtp = state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry;
-          const val = prompt(`Modify ${t.underlying} SPOT Stop-Loss for ${t.instrument}\n(Spot Dir: ${t.underlyingDirection || t.direction} · Current Spot SL: ${t.spotTracking.currentSpotSL} · Spot LTP: ${spotLtp}):`, String(t.spotTracking.currentSpotSL));
-          if (!val) return;
-          const res = tm.modifyStopLoss(t.tradeId, Number(val), spotLtp, { isSpotSL: true });
-          if (!res.ok) alert(`Spot SL Modification Rejected: ${res.reason}`);
-          else showToast({ type: 'SL_TO_COST', title: 'Spot Stop-Loss Modified', body: `${t.underlying} Spot SL -> ${res.newSL}` });
-        } else {
-          const val = prompt(`Modify Stop-Loss for ${t.instrument} (${t.direction}, Current SL: ${t.currentSL}):`, String(t.currentSL));
-          if (!val) return;
-          const res = tm.modifyStopLoss(t.tradeId, Number(val), getTradeMarkPrice(t));
-          if (!res.ok) alert(`SL Modification Rejected: ${res.reason}`);
-          else showToast({ type: 'SL_TO_COST', title: 'Stop-Loss Modified', body: `${t.instrument} SL updated to ${res.newSL}` });
+          openModal(`Modify Spread Range — ${t.instrument}`, `
+            <div class="grid-2" style="gap:10px;">
+              <div><label class="field-lbl">Lower Spot Guardrail</label><input id="mod-rng-lo" type="number" step="0.05" class="inp num" value="${t.spotTracking.rangeLowerSL}" /></div>
+              <div><label class="field-lbl">Upper Spot Guardrail</label><input id="mod-rng-hi" type="number" step="0.05" class="inp num" value="${t.spotTracking.rangeUpperSL}" /></div>
+            </div>
+          `, `<button id="btn-mod-save-levels" class="btn btn-sm btn-bull">Save Range Guardrails</button><button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Cancel</button>`);
+          document.getElementById('btn-mod-save-levels')?.addEventListener('click', () => {
+            const res = tm.modifyTradeLevels(t.tradeId, {
+              rangeLowerSL: document.getElementById('mod-rng-lo')?.value,
+              rangeUpperSL: document.getElementById('mod-rng-hi')?.value
+            });
+            if (!res.ok) { alert(res.reason); return; }
+            closeModal('modal-generic');
+            showToast({ type: 'SL_TO_COST', title: 'Range SL Updated', body: `${t.underlying}: ${t.spotTracking.rangeLowerSL} – ${t.spotTracking.rangeUpperSL}` });
+            renderAll();
+          });
+          return;
         }
-        renderAll();
+
+        const isSpotTracked = Boolean(t.spotTracking);
+        const spotLtp = isSpotTracked ? (state.marketQuotes.get(t.underlying)?.ltp ?? t.spotTracking.lastSpot ?? t.spotTracking.spotEntry) : null;
+        const optLtp = getTradeMarkPrice(t);
+        const dirLbl = isSpotTracked ? (t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction)) : t.direction;
+
+        openModal(`Modify SL & Targets — ${t.instrument}`, `
+          <div class="panel" style="background:var(--bg-subtle);padding:8px 10px;margin-bottom:10px;font-size:11.5px;">
+            <div class="row">
+              <span><strong>${t.instrument}</strong> · <span class="badge ${dirLbl === 'LONG' ? 'b-bull' : 'b-bear'}">${isSpotTracked ? 'Spot ' + dirLbl : dirLbl}</span></span>
+              <span class="num">${isSpotTracked ? `${t.underlying} Spot: <strong>${Number(spotLtp).toFixed(2)}</strong> · ` : ''}Opt LTP: <strong>₹${Number(optLtp).toFixed(2)}</strong></span>
+            </div>
+          </div>
+          ${isSpotTracked ? `
+            <div class="grid-2" style="gap:8px;margin-bottom:8px;">
+              <div><label class="field-lbl">Spot Stop-Loss (SL)</label><input id="mod-spot-sl" type="number" step="0.05" class="inp num" value="${t.spotTracking.currentSpotSL}" /></div>
+              <div><label class="field-lbl">Spot Target 1 (T1)</label><input id="mod-spot-t1" type="number" step="0.05" class="inp num" value="${t.spotTracking.spotTargets?.t1 ?? ''}" /></div>
+              <div><label class="field-lbl">Spot Target 2 (T2)</label><input id="mod-spot-t2" type="number" step="0.05" class="inp num" value="${t.spotTracking.spotTargets?.t2 ?? ''}" /></div>
+              <div><label class="field-lbl">Spot Target 3 (T3)</label><input id="mod-spot-t3" type="number" step="0.05" class="inp num" value="${t.spotTracking.spotTargets?.t3 ?? ''}" /></div>
+            </div>
+            <div id="mod-opt-preview" class="muted num" style="font-size:11px;margin-bottom:6px;">Projected Option levels will update as you type…</div>
+          ` : `
+            <div class="grid-2" style="gap:8px;">
+              <div><label class="field-lbl">Stop-Loss (SL)</label><input id="mod-opt-sl" type="number" step="0.05" class="inp num" value="${t.currentSL}" /></div>
+              <div><label class="field-lbl">Target 1 (T1)</label><input id="mod-opt-t1" type="number" step="0.05" class="inp num" value="${t.targets?.t1 ?? ''}" /></div>
+              <div><label class="field-lbl">Target 2 (T2)</label><input id="mod-opt-t2" type="number" step="0.05" class="inp num" value="${t.targets?.t2 ?? ''}" /></div>
+              <div><label class="field-lbl">Target 3 (T3)</label><input id="mod-opt-t3" type="number" step="0.05" class="inp num" value="${t.targets?.t3 ?? ''}" /></div>
+            </div>
+          `}
+        `, `<button id="btn-mod-save-levels" class="btn btn-sm btn-bull">Save SL &amp; Targets</button><button class="btn btn-sm btn-ghost" data-close-modal="modal-generic">Cancel</button>`);
+
+        const calcProjOpt = (spotTarget) => {
+          const sNum = Number(spotTarget);
+          if (!Number.isFinite(sNum) || !Number.isFinite(spotLtp)) return null;
+          const dS = sNum - spotLtp;
+          const dlt = Number.isFinite(t.greeks?.delta) ? t.greeks.delta : (dirLbl === 'LONG' ? 0.52 : -0.52);
+          const gam = Number.isFinite(t.greeks?.gamma) ? t.greeks.gamma : 0;
+          return Math.max(0.5, Number((optLtp + dlt * dS + 0.5 * gam * dS * dS).toFixed(2)));
+        };
+
+        const updatePreview = () => {
+          const pv = document.getElementById('mod-opt-preview');
+          if (!pv || !isSpotTracked) return;
+          const pSL = calcProjOpt(document.getElementById('mod-spot-sl')?.value);
+          const pT1 = calcProjOpt(document.getElementById('mod-spot-t1')?.value);
+          const pT2 = calcProjOpt(document.getElementById('mod-spot-t2')?.value);
+          const pT3 = calcProjOpt(document.getElementById('mod-spot-t3')?.value);
+          pv.innerHTML = `Est. Option Levels: SL <strong class="bear">₹${pSL ?? '--'}</strong> · T1 <strong class="bull">₹${pT1 ?? '--'}</strong> · T2 <strong class="bull">₹${pT2 ?? '--'}</strong> · T3 <strong class="bull">₹${pT3 ?? '--'}</strong>`;
+        };
+        if (isSpotTracked) {
+          ['mod-spot-sl', 'mod-spot-t1', 'mod-spot-t2', 'mod-spot-t3'].forEach((id) => {
+            document.getElementById(id)?.addEventListener('input', updatePreview);
+          });
+          updatePreview();
+        }
+
+        document.getElementById('btn-mod-save-levels')?.addEventListener('click', () => {
+          const payload = isSpotTracked
+            ? {
+                spotSL: document.getElementById('mod-spot-sl')?.value,
+                spotT1: document.getElementById('mod-spot-t1')?.value,
+                spotT2: document.getElementById('mod-spot-t2')?.value,
+                spotT3: document.getElementById('mod-spot-t3')?.value,
+                optSL: calcProjOpt(document.getElementById('mod-spot-sl')?.value),
+                optT1: calcProjOpt(document.getElementById('mod-spot-t1')?.value),
+                optT2: calcProjOpt(document.getElementById('mod-spot-t2')?.value),
+                optT3: calcProjOpt(document.getElementById('mod-spot-t3')?.value),
+                currentSpot: spotLtp
+              }
+            : {
+                optSL: document.getElementById('mod-opt-sl')?.value,
+                optT1: document.getElementById('mod-opt-t1')?.value,
+                optT2: document.getElementById('mod-opt-t2')?.value,
+                optT3: document.getElementById('mod-opt-t3')?.value,
+                currentOptLtp: optLtp
+              };
+          const res = tm.modifyTradeLevels(t.tradeId, payload);
+          if (!res.ok) { alert(`Modification Rejected: ${res.reason}`); return; }
+          closeModal('modal-generic');
+          showToast({ type: 'SL_TO_COST', title: 'SL & Targets Updated', body: `${t.instrument} updated & synced.` });
+          renderAll();
+        });
       };
     });
 
@@ -5063,7 +5157,7 @@ function renderOpenTrades() {
           <td><span class="badge ${t.status === 'REVERSAL_PENDING' ? 'b-warn' : 'b-bull'}">${t.status}</span></td>
           <td>
             <div class="flex">
-              <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL</button>
+              <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL / TP</button>
               <button class="btn btn-sm btn-ghost" data-trd-tick="${t.tradeId}">Tick</button>
               <button class="btn btn-sm btn-ghost" data-trd-info="${t.tradeId}">Orders</button>
               <button class="btn btn-sm btn-bear" data-trd-exit="${t.tradeId}">Exit</button>
@@ -5114,7 +5208,7 @@ function renderOpenTrades() {
               <div style="grid-column:1/-1;"><span class="lbl">${t.structureType === 'SPREAD' ? `Spread Payoff (MaxP ₹${Math.round(t.spreadMeta?.maxProfitTotal || 0)} · MaxL ₹${Math.round(t.spreadMeta?.maxLossTotal || 0)} · ${t.lastProfitPctOfMax ?? 0}% MaxP)` : (t.spotTracking ? 'Spot Targets (T1 / T2 / T3)' : 'Targets (T1 / T2 / T3)')}</span>${t.structureType === 'SPREAD' && t.legs?.length ? `<div class="spread-legs-strip">${t.legs.map((l) => `<span class="spread-leg-chip ${l.side === 'BUY' ? 'is-buy' : 'is-sell'} num">${l.side} ${l.strike}${l.optionType} @₹${l.entryPrice}→${(l.lastLtp ?? l.entryPrice).toFixed(1)}</span>`).join('')}</div>` : tDisp}</div>
             </div>
             <div class="pos-card-actions">
-              <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL</button>
+              <button class="btn btn-sm btn-ghost" data-trd-sl="${t.tradeId}">Mod SL / TP</button>
               <button class="btn btn-sm btn-ghost" data-trd-tick="${t.tradeId}">Tick</button>
               <button class="btn btn-sm btn-ghost" data-trd-info="${t.tradeId}">Orders</button>
               <button class="btn btn-sm btn-bear" data-trd-exit="${t.tradeId}">Exit</button>
@@ -6190,7 +6284,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v3.9.1)',
+    'Complete Operations & User Manual (v4.0.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -6200,7 +6294,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v3.9.1.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.0.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -6362,8 +6456,17 @@ async function runCandleBoundarySync() {
   candlePollInFlight = true;
   try {
     const syms = Array.from(new Set([state.activeSymbol, ...(uiPrefs.tradingInstruments || [])])).filter(Boolean);
-    await Promise.allSettled(syms.map((s) => fetchInstrumentData(s, true, true)));
+    // Pre-warm TradeList Option Chains in parallel with candle fetch so signals execute & notify INSTANTLY (<1s)!
+    const chainWarmTasks = (uiPrefs.tradingInstruments || []).map((s) => {
+      const ch = state.optionChainsBySymbol.get(s);
+      if (!ch || !ch.isLiveBrokerData || (Date.now() - (ch.fetchedAt || 0)) >= 20000) {
+        return getOrFetchOptionChain(s, { forceRefresh: false }).catch(() => null);
+      }
+      return Promise.resolve(ch);
+    });
+    await Promise.allSettled([...syms.map((s) => fetchInstrumentData(s, true, true)), ...chainWarmTasks]);
     renderAll();
+    if (state.activePage === 'dashboard') syncMainChart(false);
   } catch (_) {}
   finally { candlePollInFlight = false; }
 }
@@ -7176,6 +7279,18 @@ function updateChartScheduleBadge() {
   });
 });
 
+
+document.getElementById('btn-save-orb-cfg')?.addEventListener('click', () => {
+  const mode = document.getElementById('cfg-orb-sl-mode')?.value || 'WICK_STRUCT';
+  const mult = Math.max(0.5, Math.min(3.0, Number(document.getElementById('cfg-orb-atr-mult')?.value) || 1.2));
+  const minRR = Math.max(2.0, Math.min(5.0, Number(document.getElementById('cfg-orb-min-rr')?.value) || 2.0));
+  strategyCfgOverrides = { ...strategyCfgOverrides, orbSlMode: mode, orbAtrSlMult: mult, orbMinRR: minRR };
+  localStorage.setItem(STRAT_CFG_KEY, JSON.stringify(strategyCfgOverrides));
+  reEvaluateAllCachedSymbols();
+  syncCloudAutomationConfig(true);
+  showToast({ type: 'NEW_SIGNAL', title: 'ORB 1m Settings Saved', body: `SL: ${mode === 'ATR' ? mult + '× ATR' : 'Candle/Wick'} · Min T1 1:${minRR}` });
+});
+
 document.getElementById('btn-save-notif')?.addEventListener('click', () => {
   notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
   const soundOn = document.getElementById('notif-sound')?.checked ?? true;
@@ -7509,7 +7624,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v3.9.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.0.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

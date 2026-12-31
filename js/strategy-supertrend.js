@@ -58,7 +58,10 @@ export const DEFAULT_STRATEGY_CONFIG = Object.freeze({
   targetMode: 'R_MULTIPLE',
   strictVolumeGate: false,
   minBreakoutVolRatio: 1.10,
-  orbUse1mEntry: true
+  orbUse1mEntry: true,
+  orbSlMode: 'WICK_STRUCT', // 'WICK_STRUCT' | 'ATR'
+  orbAtrSlMult: 1.2,
+  orbMinRR: 2.0
 });
 
 // Stop-Loss Strategy Models shared identically between Backtester & Live/Paper Engine
@@ -843,7 +846,17 @@ export function evaluateSupertrendStrategy(instrument, bars, htfBars, userCfg = 
  * Entry executes strictly on next candle open (HH:MM:01).
  */
 export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = null) {
-  const cfg = { ...DEFAULT_STRATEGY_CONFIG, strikeStp: instrument?.strikeStep || 50, maxOrbTradesPerSide: 1, wideRangeAtrMult: 1.8, orbUse1mEntry: true, ...userCfg };
+  const cfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    strikeStp: instrument?.strikeStep || 50,
+    maxOrbTradesPerSide: 2,
+    wideRangeAtrMult: 1.8,
+    orbUse1mEntry: true,
+    orbSlMode: 'WICK_STRUCT', // 'WICK_STRUCT' | 'ATR'
+    orbAtrSlMult: 1.2,
+    orbMinRR: 2.0,
+    ...userCfg
+  };
   const n5 = Array.isArray(bars) ? bars.length : 0;
   if (n5 < 5) return { signals: [], orbRanges: [], latestOrb: null };
 
@@ -851,7 +864,7 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
   const precision = instrument?.precision ?? 2;
   const r = (v) => Number(v.toFixed(precision));
 
-  // Step 1: Lock the 09:30–09:35 5-minute Opening Range (ORB High / Low / Mid / Range) per trading day!
+  // Step 1: Lock the 09:30–09:35 5-minute Opening Range (ORB High / Low / Mid / Range) per trading day
   const orbByDay = new Map();
   const atr5mByDay = new Map();
   for (let i = 0; i < n5; i++) {
@@ -863,12 +876,12 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
       orbByDay.set(info.dateKey, {
         date: info.dateKey, barIndex: i, barTime: b.time,
         high: r(b.high), low: r(b.low), mid: r(mid), range: r(b.high - b.low),
-        atr5m: Number.isFinite(atr5mArr[i]) && atr5mArr[i] > 0 ? atr5mArr[i] : Math.max(10, (b.high - b.low) * 0.5)
+        atr5m: Number.isFinite(atr5mArr[i]) && atr5mArr[i] > 0 ? atr5mArr[i] : Math.max(12, (b.high - b.low) * 0.5)
       });
     }
   }
 
-  // Also allow building today's 09:30–09:35 ORB range directly from 1m bars (09:30..09:34) if 5m bar hasn't arrived yet!
+  // Also build today's 09:30–09:35 ORB directly from 1m candles (09:30..09:34) if 5m bar hasn't closed/arrived yet
   const has1m = Boolean(cfg.orbUse1mEntry && Array.isArray(bars1m) && bars1m.length >= 10);
   const daysWith1m = new Set();
   if (has1m) {
@@ -898,7 +911,17 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
     }
   }
 
-  // Helper: evaluate ORB signals on a bar stream (`tfMinutes = 1` for 1m days, `tfMinutes = 5` for older 5m days)
+  /**
+   * 2-Step ORB Price-Action Engine (`1m` entry timeframe on live/recent days, `5m` on older history):
+   * 1. Arm: Any closed candle after 09:35 closes OUTSIDE the ORB range (`close > ORB High` for LONG; `close < ORB Low` for SHORT).
+   * 2. Trigger: A subsequent closed candle TOUCHES that ORB line, forms a REJECTION WICK (`>= 30%` of candle range),
+   *    and CLOSES CLEANLY OUTSIDE the ORB line (`close > ORB High` for LONG; `close < ORB Low` for SHORT).
+   * 3. Strength Grading: `STRONG` vs `NORMAL` based on wick %, close location, and VWAP / EMA 8-13 alignment.
+   * 4. SL Mode:
+   *    - `WICK_STRUCT` (default): Valid candle/wick low (LONG) or high (SHORT) of rejection bar + previous 1-2 closed candles (+ tiny buffer).
+   *    - `ATR`: `5m ATR × orbAtrSlMult` (configurable, default 1.2×).
+   * 5. Targets: Minimum `1:2` (`T1 = orbMinRR`, `T2 = orbMinRR + 1`, `T3 = orbMinRR + 2`).
+   */
   const evaluateOnStream = (streamBars, tfMinutes, filterDayFn) => {
     const n = streamBars.length;
     if (n < 5) return [];
@@ -916,6 +939,9 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
     const dayState = new Map();
     const is1m = tfMinutes === 1;
     const minSigGap = is1m ? 5 : 2;
+    const minRR = Math.max(2.0, Number(cfg.orbMinRR) || 2.0);
+    const useAtrSl = String(cfg.orbSlMode || 'WICK_STRUCT').toUpperCase() === 'ATR';
+    const atrSlMult = Math.max(0.5, Math.min(3.0, Number(cfg.orbAtrSlMult) || 1.2));
 
     for (let i = 1; i < n; i++) {
       const b = streamBars[i];
@@ -928,16 +954,13 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
 
       let ds = dayState.get(info.dateKey);
       if (!ds) {
-        ds = { longCount: 0, shortCount: 0, brokeUp: false, brokeDn: false, brokeUpBar: -1, brokeDnBar: -1, lastSigBar: -999 };
+        ds = { longCount: 0, shortCount: 0, armedUp: false, armedDn: false, armedUpBar: -1, armedDnBar: -1, lastSigBar: -999 };
         dayState.set(info.dateKey, ds);
       }
 
-      // Always anchor SL & wide-range guard to 5m ATR so 1m entries never get stopped out by tiny 1m noise!
       const atr5 = Number.isFinite(orb.atr5m) && orb.atr5m > 0
         ? orb.atr5m
         : (Number.isFinite(atrLocal[i]) && atrLocal[i] > 0 ? atrLocal[i] * (is1m ? 2.1 : 1) : Math.max(12, orb.range * 0.5));
-      const atr = is1m ? atr5 : (Number.isFinite(atrLocal[i]) && atrLocal[i] > 0 ? atrLocal[i] : atr5);
-
       const barRng = Math.max(0.05, b.high - b.low);
       const bodyPct = (Math.abs(b.close - b.open) / barRng) * 100;
       const upperWickPct = ((b.high - Math.max(b.open, b.close)) / barRng) * 100;
@@ -945,64 +968,85 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
       const closeLoc = ((b.close - b.low) / barRng) * 100;
       const bullBar = b.close > b.open;
       const bearBar = b.close < b.open;
-      const lineTol = atr * (is1m ? 0.16 : 0.22);
-      const prevB = streamBars[i - 1];
-      const wideOrb = orb.range > atr * cfg.wideRangeAtrMult;
-      const minBody = is1m ? 42 : 45;
+      const touchTol = Math.max(2, atr5 * (is1m ? 0.14 : 0.20));
+      const vwapVal = chartVwap.values[i];
 
       let chosen = null;
 
-      // 1. ORB_BREAKOUT (1m close cleanly above ORB High or below ORB Low!)
-      if (!ds.brokeUp && b.close > orb.high && bullBar && bodyPct >= minBody && closeLoc >= 58 && ds.longCount < cfg.maxOrbTradesPerSide) {
-        ds.brokeUp = true; ds.brokeUpBar = i;
-        const rawSL = wideOrb ? (orb.mid - atr * 0.15) : Math.max(orb.low - atr * 0.1, b.close - atr * 1.5);
-        chosen = { isLong: true, setup: 'ORB_BREAKOUT', tier: (bodyPct >= 60 && (adx[i] || 0) >= 18) ? 'STRONG' : 'NORMAL', rawSL, qualityScore: 5, note: `Clean 09:30–09:35 ORB Upside Breakout (${tfMinutes}m entry)` };
-      } else if (!ds.brokeDn && b.close < orb.low && bearBar && bodyPct >= minBody && closeLoc <= 42 && ds.shortCount < cfg.maxOrbTradesPerSide) {
-        ds.brokeDn = true; ds.brokeDnBar = i;
-        const rawSL = wideOrb ? (orb.mid + atr * 0.15) : Math.min(orb.high + atr * 0.1, b.close + atr * 1.5);
-        chosen = { isLong: false, setup: 'ORB_BREAKOUT', tier: (bodyPct >= 60 && (adx[i] || 0) >= 18) ? 'STRONG' : 'NORMAL', rawSL, qualityScore: 5, note: `Clean 09:30–09:35 ORB Downside Breakout (${tfMinutes}m entry)` };
-      }
+      // Step 2: Check for Line-Touch Wick Rejection + Close Outside on an ALREADY-ARMED side!
+      if ((i - ds.lastSigBar) >= minSigGap) {
+        // LONG: Previously closed above ORB High -> Current candle touches ORB High, leaves lower wick >= 30%, closes cleanly above ORB High
+        const longTouch = ds.armedUp && i > ds.armedUpBar
+          && b.low <= (orb.high + touchTol)
+          && b.close > orb.high
+          && lowerWickPct >= 30
+          && (bullBar || closeLoc >= 58);
 
-      if (!ds.brokeUp && b.close > orb.high) { ds.brokeUp = true; ds.brokeUpBar = i; }
-      if (!ds.brokeDn && b.close < orb.low)  { ds.brokeDn = true; ds.brokeDnBar = i; }
+        // SHORT: Previously closed below ORB Low -> Current candle touches ORB Low, leaves upper wick >= 30%, closes cleanly below ORB Low
+        const shortTouch = ds.armedDn && i > ds.armedDnBar
+          && b.high >= (orb.low - touchTol)
+          && b.close < orb.low
+          && upperWickPct >= 30
+          && (bearBar || closeLoc <= 42);
 
-      // 2. ORB_RETEST_REJECTION (Post-Breakout retest & rejection at ORB line)
-      if (!chosen && (i - ds.lastSigBar) >= minSigGap) {
-        if (ds.brokeUp && i > ds.brokeUpBar && b.low <= (orb.high + lineTol) && b.close > orb.high && (bullBar || lowerWickPct >= 35) && ds.longCount < cfg.maxOrbTradesPerSide) {
-          chosen = { isLong: true, setup: 'ORB_RETEST_REJECTION', tier: lowerWickPct >= 40 ? 'STRONG' : 'NORMAL', rawSL: Math.min(b.low, orb.high) - atr * 0.18, qualityScore: 6, note: `Post-Breakout Retest Rejection at ORB High (${tfMinutes}m)` };
-        } else if (ds.brokeDn && i > ds.brokeDnBar && b.high >= (orb.low - lineTol) && b.close < orb.low && (bearBar || upperWickPct >= 35) && ds.shortCount < cfg.maxOrbTradesPerSide) {
-          chosen = { isLong: false, setup: 'ORB_RETEST_REJECTION', tier: upperWickPct >= 40 ? 'STRONG' : 'NORMAL', rawSL: Math.max(b.high, orb.low) + atr * 0.18, qualityScore: 6, note: `Post-Breakout Retest Rejection at ORB Low (${tfMinutes}m)` };
+        if (longTouch && ds.longCount < cfg.maxOrbTradesPerSide) {
+          const vwapOk = !Number.isFinite(vwapVal) || b.close >= vwapVal;
+          const emaOk = !Number.isFinite(ema8[i]) || !Number.isFinite(ema13[i]) || ema8[i] >= ema13[i];
+          const strongWick = lowerWickPct >= 45 && closeLoc >= 65;
+          const isStrong = strongWick && (vwapOk || emaOk);
+          // Valid candle/wick SL from current rejection bar & previous 1-2 closed candles
+          const lookbackLows = [b.low];
+          if (i >= 1 && getISTInfo(streamBars[i - 1].time).dateKey === info.dateKey) lookbackLows.push(streamBars[i - 1].low);
+          if (i >= 2 && getISTInfo(streamBars[i - 2].time).dateKey === info.dateKey) lookbackLows.push(streamBars[i - 2].low);
+          const structLow = Math.min(...lookbackLows);
+          const structBuf = Math.max(2, Math.min(6, atr5 * 0.08));
+          chosen = {
+            isLong: true,
+            setup: 'ORB_WICK_RETEST',
+            tier: isStrong ? 'STRONG' : 'NORMAL',
+            rawStructSL: structLow - structBuf,
+            qualityScore: isStrong ? 6 : 5,
+            wickPct: Number(lowerWickPct.toFixed(0)),
+            note: `ORB High Touch + ${lowerWickPct.toFixed(0)}% Lower Rejection Wick (${tfMinutes}m)`
+          };
+        } else if (shortTouch && ds.shortCount < cfg.maxOrbTradesPerSide) {
+          const vwapOk = !Number.isFinite(vwapVal) || b.close <= vwapVal;
+          const emaOk = !Number.isFinite(ema8[i]) || !Number.isFinite(ema13[i]) || ema8[i] <= ema13[i];
+          const strongWick = upperWickPct >= 45 && closeLoc <= 35;
+          const isStrong = strongWick && (vwapOk || emaOk);
+          const lookbackHighs = [b.high];
+          if (i >= 1 && getISTInfo(streamBars[i - 1].time).dateKey === info.dateKey) lookbackHighs.push(streamBars[i - 1].high);
+          if (i >= 2 && getISTInfo(streamBars[i - 2].time).dateKey === info.dateKey) lookbackHighs.push(streamBars[i - 2].high);
+          const structHigh = Math.max(...lookbackHighs);
+          const structBuf = Math.max(2, Math.min(6, atr5 * 0.08));
+          chosen = {
+            isLong: false,
+            setup: 'ORB_WICK_RETEST',
+            tier: isStrong ? 'STRONG' : 'NORMAL',
+            rawStructSL: structHigh + structBuf,
+            qualityScore: isStrong ? 6 : 5,
+            wickPct: Number(upperWickPct.toFixed(0)),
+            note: `ORB Low Touch + ${upperWickPct.toFixed(0)}% Upper Rejection Wick (${tfMinutes}m)`
+          };
         }
       }
 
-      // 3. ORB_LINE_REJECTION (Fakeout rejection at ORB line)
-      if (!chosen && (i - ds.lastSigBar) >= minSigGap) {
-        const sweptHighReject = (b.high >= orb.high - lineTol * 0.35) && b.close < orb.high && (
-          (upperWickPct >= 38 && (bearBar || closeLoc <= 42)) ||
-          (prevB.close > orb.high && b.close < orb.high && bearBar && bodyPct >= 45)
-        );
-        const sweptLowReject = (b.low <= orb.low + lineTol * 0.35) && b.close > orb.low && (
-          (lowerWickPct >= 38 && (bullBar || closeLoc >= 58)) ||
-          (prevB.close < orb.low && b.close > orb.low && bullBar && bodyPct >= 45)
-        );
-        if (sweptHighReject && ds.shortCount < cfg.maxOrbTradesPerSide) {
-          chosen = { isLong: false, setup: 'ORB_LINE_REJECTION', tier: upperWickPct >= 48 ? 'STRONG' : 'REVERSAL', rawSL: Math.max(b.high, orb.high) + atr * 0.18, qualityScore: 5, note: `Fakeout Rejection at ORB High (${tfMinutes}m)` };
-        } else if (sweptLowReject && ds.longCount < cfg.maxOrbTradesPerSide) {
-          chosen = { isLong: true, setup: 'ORB_LINE_REJECTION', tier: lowerWickPct >= 48 ? 'STRONG' : 'REVERSAL', rawSL: Math.min(b.low, orb.low) - atr * 0.18, qualityScore: 5, note: `Fakeout Rejection at ORB Low (${tfMinutes}m)` };
-        }
+      // Step 1: Arm breakout side whenever any closed candle finishes cleanly outside ORB High or ORB Low
+      if (b.close > orb.high) {
+        if (!ds.armedUp) { ds.armedUp = true; ds.armedUpBar = i; }
+      } else if (b.close < orb.low) {
+        if (!ds.armedDn) { ds.armedDn = true; ds.armedDnBar = i; }
       }
 
       if (!chosen) continue;
-      const orbVr = volM.volRatio[i];
-      if (cfg.strictVolumeGate && chosen.setup === 'ORB_BREAKOUT' && Number.isFinite(orbVr) && orbVr < (cfg.minBreakoutVolRatio || 1.1)) continue;
 
+      const orbVr = volM.volRatio[i];
       const nextBar = (i + 1 < n) ? streamBars[i + 1] : null;
       const sameDayNext = nextBar && (getISTInfo(nextBar.time).dateKey === info.dateKey);
       const rawEntry = sameDayNext ? nextBar.open : b.close;
       const signalCloseTime = b.time + tfMinutes * 60 * 1000;
       const entryTime = signalCloseTime + 1000;
 
-      // Map 1m signal cleanly onto its corresponding 5m bar index for chart markers & 5m Scorecard tracking!
       let mappedBarIdx = i;
       let mappedEntryIdx = sameDayNext ? (i + 1) : i;
       if (is1m) {
@@ -1012,15 +1056,24 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
         mappedEntryIdx = mappedBarIdx;
       }
 
-      let dist = chosen.isLong ? (rawEntry - chosen.rawSL) : (chosen.rawSL - rawEntry);
-      const minSlDist = Math.max(1, atr * 0.45), maxSlDist = Math.max(minSlDist + 1, atr * 1.65);
-      if (!Number.isFinite(dist) || dist < minSlDist) dist = Math.max(minSlDist, atr * 0.85);
-      if (dist > maxSlDist) dist = maxSlDist;
+      // Compute Stop-Loss distance from selected ORB SL Mode (`WICK_STRUCT` vs `ATR`)
+      let dist;
+      if (useAtrSl) {
+        dist = Math.max(8, atr5 * atrSlMult);
+      } else {
+        dist = chosen.isLong ? (rawEntry - chosen.rawStructSL) : (chosen.rawStructSL - rawEntry);
+        const minSlDist = Math.max(8, atr5 * 0.30);
+        const maxSlDist = Math.max(minSlDist + 5, atr5 * 1.85);
+        if (!Number.isFinite(dist) || dist < minSlDist) dist = minSlDist;
+        if (dist > maxSlDist) dist = maxSlDist;
+      }
 
       const finalSL = chosen.isLong ? (rawEntry - dist) : (rawEntry + dist);
-      const t1 = chosen.isLong ? (rawEntry + dist * cfg.t1R) : (rawEntry - dist * cfg.t1R);
-      const t2 = chosen.isLong ? (rawEntry + dist * cfg.t2R) : (rawEntry - dist * cfg.t2R);
-      const t3 = chosen.isLong ? (rawEntry + dist * cfg.t3R) : (rawEntry - dist * cfg.t3R);
+      // Minimum Target 1:2 (T1 = minRR, T2 = minRR+1, T3 = minRR+2)
+      const r1 = minRR, r2 = minRR + 1, r3 = minRR + 2;
+      const t1 = chosen.isLong ? (rawEntry + dist * r1) : (rawEntry - dist * r1);
+      const t2 = chosen.isLong ? (rawEntry + dist * r2) : (rawEntry - dist * r2);
+      const t3 = chosen.isLong ? (rawEntry + dist * r3) : (rawEntry - dist * r3);
       const baseStrike = Math.round(rawEntry / cfg.strikeStp) * cfg.strikeStp;
       const sigId = `${instrument.symbol}_${b.time}_ORB${tfMinutes}M_${chosen.isLong ? 'LONG' : 'SHORT'}_${chosen.setup}`;
       if (seenIds.has(sigId)) continue;
@@ -1029,7 +1082,6 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
       if (chosen.isLong) ds.longCount++; else ds.shortCount++;
       ds.lastSigBar = i;
 
-      const vwapVal = chartVwap.values[i];
       const vwapAligned = Number.isFinite(vwapVal) ? (chosen.isLong ? b.close >= vwapVal : b.close <= vwapVal) : true;
       const emaAligned = Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (chosen.isLong ? ema8[i] >= ema13[i] : ema8[i] <= ema13[i]) : true;
       const score = Math.min(6, chosen.qualityScore + (vwapAligned ? 1 : 0));
@@ -1041,13 +1093,13 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
         tier: chosen.tier, setup: chosen.setup, timestamp: b.time, signalCloseTime, entryTime,
         barIndex: mappedBarIdx, entryBarIndex: mappedEntryIdx, confirmed: true, signalClosePrice: r(b.close),
         entry: r(rawEntry), sl: r(finalSL), t1: r(t1), t2: r(t2), t3: r(t3),
-        riskDistance: r(dist), slModel: wideOrb ? 'ORB_MID_GUARD' : 'ORB_STRUCT',
-        riskReward: `1:${cfg.t1R} / 1:${cfg.t2R} / 1:${cfg.t3R}`, refStrike: baseStrike, orbRef: orb,
+        riskDistance: r(dist), slModel: useAtrSl ? `ORB_ATR_${atrSlMult}x` : 'ORB_WICK_STRUCT',
+        riskReward: `1:${r1} / 1:${r2} / 1:${r3}`, refStrike: baseStrike, orbRef: orb,
         quality: {
           score, maxScore: 6, label: `${score}/6`, trendOk: emaAligned, htfOk: vwapAligned,
-          adx: Number((adx[i] || 0).toFixed(2)), atr: Number(atr.toFixed(2)), rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
+          adx: Number((adx[i] || 0).toFixed(2)), atr: Number(atr5.toFixed(2)), rsi: Number.isFinite(rsiV[i]) ? Number(rsiV[i].toFixed(1)) : null,
           ema8Bias: Number.isFinite(ema8[i]) && Number.isFinite(ema13[i]) ? (ema8[i] >= ema13[i] ? 'BULL' : 'BEAR') : 'N/A',
-          atrState: wideOrb ? 'WIDE_ORB' : 'NORMAL',
+          atrState: useAtrSl ? `ATR_${atrSlMult}x` : `WICK_${chosen.wickPct}%`,
           vwapState: !Number.isFinite(vwapVal) ? 'N/A' : (b.close >= vwapVal ? 'BULLISH' : 'BEARISH'),
           momentumOk: true, extOk: true, note: chosen.note,
           volRatio: Number.isFinite(orbVr) ? orbVr : null,
@@ -1059,7 +1111,6 @@ export function evaluateORB930Strategy(instrument, bars, userCfg = {}, bars1m = 
     return out;
   };
 
-  // Run 1m entry engine on days where 1m candles are loaded (including LIVE today!), and 5m on older historical days!
   const sigs5mOlder = evaluateOnStream(bars, 5, (dKey) => !has1m || !daysWith1m.has(dKey));
   const sigs1mLive = has1m ? evaluateOnStream(bars1m, 1, (dKey) => daysWith1m.has(dKey)) : [];
   const signals = [...sigs5mOlder, ...sigs1mLive].sort((a, b) => a.timestamp - b.timestamp);

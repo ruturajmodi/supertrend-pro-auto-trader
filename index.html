@@ -4,18 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#FFFFFF" />
-  <title>Supertrend Pro Auto Trader — Trading Workstation v3.9</title>
+  <title>Supertrend Pro Auto Trader — Trading Workstation v4.0</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=3.9.1" />
-  <link rel="stylesheet" href="./css/workstation.css?v=3.9.1" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.0.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.0.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v3.9.1) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.0.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v3.9.1</div>
+        <div class="splash-sub">AUTO TRADER · v4.0.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -208,7 +208,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v3.9.1</span>
+          <span class="num">v4.0.0</span>
         </div>
       </div>
     </aside>
@@ -302,6 +302,7 @@
                 <select id="chart-sym-select" class="sel sel-sm num" style="font-weight:700;"></select>
                 <input id="chart-sym-search" class="inp inp-sm" placeholder="Filter symbol..." style="width:112px;" />
                 <div class="flex" id="chart-tf-group">
+                  <button class="chip-toggle" data-tf="1m" title="1-Minute Live Candles (ORB 1m Entry)">1m</button>
                   <button class="chip-toggle on" data-tf="5m">5m</button>
                   <button class="chip-toggle" data-tf="15m">15m</button>
                   <button class="chip-toggle" data-tf="60m">60m</button>
@@ -1407,6 +1408,30 @@
               <label class="row" style="padding:6px 0;"><span>Clean Levels — Multi-Day Swing Setups</span><input type="checkbox" id="eng-cleanLevelsSwing" /></label>
               <label class="row" style="padding:6px 0;"><span>09:30–09:35 5m ORB Strategy (Breakout + Post-Breakout &amp; Pre-Momentum Rejections)</span><input type="checkbox" id="eng-orb930" checked /></label>
               <label class="row" style="padding:6px 0;"><span>VWAP Price Action Strategy (Pullback, Reclaim &amp; EMA 8/13 Confluence)</span><input type="checkbox" id="eng-vwapPA" checked /></label>
+              <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin-top:8px;">
+                <div class="row" style="margin-bottom:6px;">
+                  <strong style="font-size:12px;">09:30–09:35 ORB (1m Retest Wick) — SL &amp; Target Mode</strong>
+                  <span class="badge b-accent" style="font-size:10px;">Min Target 1:2</span>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-bottom:8px;">
+                  <div>
+                    <label class="field-lbl">ORB Stop-Loss Mode</label>
+                    <select id="cfg-orb-sl-mode" class="sel sel-sm">
+                      <option value="WICK_STRUCT" selected>Candle / Wick Structure (Prev Closed)</option>
+                      <option value="ATR">ATR-Based SL &amp; Targets</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-lbl">ORB ATR SL Multiplier</label>
+                    <input id="cfg-orb-atr-mult" type="number" step="0.1" min="0.5" max="3.0" value="1.2" class="inp inp-sm num" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">ORB Minimum T1 R:R</label>
+                    <input id="cfg-orb-min-rr" type="number" step="0.5" min="2.0" max="5.0" value="2.0" class="inp inp-sm num" />
+                  </div>
+                </div>
+                <button id="btn-save-orb-cfg" class="btn btn-sm">Save ORB SL/Target Settings &amp; Sync Cloud</button>
+              </div>
             </div>
 
             <!-- 7. Risk Management -->
@@ -1871,6 +1896,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=3.9.1"></script>
+  <script type="module" src="./js/app.js?v=4.0.0"></script>
 </body>
 </html>
