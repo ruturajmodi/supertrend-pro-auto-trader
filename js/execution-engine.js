@@ -10,7 +10,9 @@ import {
   applySpreadAndSlippage,
   estimateTransactionCosts,
   estimateSpreadTransactionCosts,
-  evaluateSpreadAndLimitGuard
+  evaluateSpreadAndLimitGuard,
+  evaluateAntiChaseGuard,
+  canonicalSignalKey
 } from './quantity-risk.js';
 import { buildTradeEventNotificationMessages } from './levels-poster.js';
 
@@ -232,6 +234,7 @@ export class UnifiedExecutionEngine {
       : null;
 
     this.processedEventIds = new Set();
+    this.inFlightSignalKeys = new Set();
     this.blockedInstruments = new Set();
     this.executionLogs = [];
     this.dailyStats = this._freshDailyStats();
@@ -579,6 +582,30 @@ export class UnifiedExecutionEngine {
     return { ok: true };
   }
 
+  hasSignalBeenExecuted(signal, fallbackSymbol = '') {
+    if (!signal) return false;
+    const canonKey = canonicalSignalKey(signal, fallbackSymbol);
+    const legacyKey = `${signal.id}_${signal.direction}`;
+    if (this.inFlightSignalKeys.has(canonKey)) return true;
+    if (this.processedEventIds.has(canonKey) || this.processedEventIds.has(legacyKey)) return true;
+    return this.tradeManager.trades.some((t) => {
+      if (!t) return false;
+      if (signal.id && t.latestSignalId === signal.id) return true;
+      if (canonKey && t.canonicalSignalKey === canonKey) return true;
+      if (canonKey && t.latestSignalId && t.underlying) {
+        const tDir = t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction);
+        const tStrat = String(t.strategyId || 'SUPERTREND_PRO_V2').toUpperCase();
+        if (String(t.underlying).toUpperCase() === String(signal.instrument || fallbackSymbol || '').toUpperCase() &&
+            tDir === signal.direction &&
+            tStrat === String(signal.strategyId || 'SUPERTREND_PRO_V2').toUpperCase() &&
+            String(t.latestSignalId).includes(`_${signal.timestamp}_`)) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
   async processConfirmedSignal(signal, instrument, optionQuote = null, nowMs = Date.now(), execOpts = {}) {
     this._ensureTodayStats();
     const isManual = Boolean(execOpts?.isManual);
@@ -597,28 +624,36 @@ export class UnifiedExecutionEngine {
       return scopeCheck;
     }
 
+    const canonKey = canonicalSignalKey(signal, instrument.symbol);
     const eventKey = `${signal.id}_${signal.direction}`;
-    if (!isManual && this.processedEventIds.has(eventKey)) {
-      return { ok: false, reason: `Duplicate signal event blocked (${eventKey}).` };
+    if (!isManual && this.hasSignalBeenExecuted(signal, instrument.symbol)) {
+      this.processedEventIds.add(canonKey);
+      this.processedEventIds.add(eventKey);
+      return { ok: false, reason: `Duplicate signal blocked (1 Signal = Max 1 Trade: ${canonKey}).` };
     }
 
-    // Exact candle close time (supports both 1m ORB & 5m Supertrend/VWAP!)
-    const candleCloseMs = Number.isFinite(signal.signalCloseTime)
-      ? signal.signalCloseTime
-      : (Number.isFinite(signal.timestamp) ? (signal.timestamp + (signal.entryTimeframe === '1m' ? 60000 : 300000)) : nowMs);
-    if (!isManual && this.signalMaxAgeMs > 0 && (nowMs - candleCloseMs) > this.signalMaxAgeMs) {
-      return { ok: false, reason: 'Signal is stale and expired before execution.' };
+    if (!isManual) {
+      const chase = evaluateAntiChaseGuard({
+        signal,
+        liveSpot: execOpts?.liveSpot ?? null,
+        liveOptPx: optionQuote?.ask || optionQuote?.premium || null,
+        refOptPx: execOpts?.refOptPx ?? null,
+        nowMs,
+        riskCfg: this.riskCfg
+      });
+      if (!chase.ok) {
+        this.processedEventIds.add(canonKey);
+        this.saveConfig();
+        this._log('WARN', chase.code || 'ANTI_CHASE_BLOCK', `${instrument.symbol}: ${chase.reason}`);
+        return { ok: false, code: chase.code, reason: chase.reason };
+      }
     }
 
     if (this.blockedInstruments.has(instrument.symbol)) {
       return { ok: false, reason: `New entries temporarily blocked for ${instrument.symbol} during reversal.` };
     }
 
-    // Deduplicate exact same signal ID so a single signal never opens twice
-    if (!isManual && signal.id && this.tradeManager.getOpenTrades().some((t) => t.latestSignalId === signal.id)) {
-      this.processedEventIds.add(eventKey);
-      return { ok: false, reason: `Signal ${signal.id} already executed.` };
-    }
+    this.inFlightSignalKeys.add(canonKey);
 
     // NEVER KEEP OPPOSITE TRADES OPEN: Close ALL open opposite-direction positions (Single Opt & Directional Spreads)
     // on this underlying before entering the new direction!
@@ -646,16 +681,22 @@ export class UnifiedExecutionEngine {
       }
     }
 
-    // COUNT EVERY SIGNAL AS AN INDEPENDENT SINGLE TRADE (NO AVERAGING / MERGING!)
-    // Allows up to `riskCfg.maxOpenPositions` (default 3) simultaneous standalone trades!
-    const res = await this._openValidatedPosition(
-      { ...signal, allowDuplicateStrike: true },
-      instrument,
-      optionQuote,
-      { overrideLots: Number(execOpts?.overrideLots) || null, isExpiryTrade: Boolean(execOpts?.isExpiryTrade), exitRule: execOpts?.exitRule || null }
-    );
-    if (res.ok && !isManual) this.processedEventIds.add(eventKey);
-    return res;
+    try {
+      const res = await this._openValidatedPosition(
+        { ...signal, canonicalSignalKey: canonKey, allowDuplicateStrike: true },
+        instrument,
+        optionQuote,
+        { overrideLots: Number(execOpts?.overrideLots) || null, isExpiryTrade: Boolean(execOpts?.isExpiryTrade), exitRule: execOpts?.exitRule || null }
+      );
+      if (res.ok && !isManual) {
+        this.processedEventIds.add(canonKey);
+        this.processedEventIds.add(eventKey);
+        this.saveConfig();
+      }
+      return res;
+    } finally {
+      this.inFlightSignalKeys.delete(canonKey);
+    }
   }
 
   async executeReversalWorkflow(existingTrade, oppositeSignal, instrument, optionQuote, nowMs = Date.now(), revOpts = {}) {
@@ -844,9 +885,25 @@ export class UnifiedExecutionEngine {
     const scopeCheck = this.isInstrumentAllowedForTrade(instrument);
     if (!isManual && !scopeCheck.ok) return scopeCheck;
 
-    // Block exact duplicate signalId only; never average/block independent signals up to maxOpenPositions!
-    if (!isManual && opts?.signalId && this.tradeManager.getOpenTrades().some((t) => t.latestSignalId === opts.signalId)) {
-      return { ok: false, reason: `Signal ${opts.signalId} already executed.` };
+    const spCanonKey = opts?.canonicalSignalKey || (opts?.signal ? canonicalSignalKey(opts.signal, instrument.symbol) : (opts?.signalId || ''));
+    if (!isManual && spCanonKey) {
+      if (this.inFlightSignalKeys.has(spCanonKey) || this.processedEventIds.has(spCanonKey) ||
+          this.tradeManager.trades.some((t) => t && (t.canonicalSignalKey === spCanonKey || (opts?.signalId && t.latestSignalId === opts.signalId)))) {
+        return { ok: false, reason: `Duplicate spread signal blocked (${spCanonKey}).` };
+      }
+    }
+    if (!isManual && opts?.signal) {
+      const spChase = evaluateAntiChaseGuard({
+        signal: opts.signal,
+        liveSpot: opts?.liveSpot ?? null,
+        nowMs: Date.now(),
+        riskCfg: this.riskCfg
+      });
+      if (!spChase.ok) {
+        if (spCanonKey) { this.processedEventIds.add(spCanonKey); this.saveConfig(); }
+        this._log('WARN', spChase.code || 'ANTI_CHASE_BLOCK', `${instrument.symbol} Spread: ${spChase.reason}`);
+        return { ok: false, code: spChase.code, reason: spChase.reason };
+      }
     }
     // Close any open opposite-direction positions on this underlying first (never hold conflicting sides open!)
     const spDir = spreadPlan.bias === 'BULLISH' ? 'LONG' : spreadPlan.bias === 'BEARISH' ? 'SHORT' : null;
@@ -893,9 +950,11 @@ export class UnifiedExecutionEngine {
     }
 
     const opened = this.tradeManager.openSpreadTrade(spreadPlan, qtyRes.lots, filledLegs, {
-      strategyId: `SPREAD_${spreadPlan.presetType}`, quantityMode: qtyRes.mode, signalId: opts?.signalId || null, reason: opts?.reason || ''
+      strategyId: `SPREAD_${spreadPlan.presetType}`, quantityMode: qtyRes.mode, signalId: opts?.signalId || null,
+      canonicalSignalKey: spCanonKey || null, reason: opts?.reason || ''
     });
     if (!opened.ok) return opened;
+    if (!isManual && spCanonKey) this.processedEventIds.add(spCanonKey);
 
     this.dailyStats.tradesToday++;
     this.tradeManager.persist();
@@ -958,7 +1017,8 @@ export class UnifiedExecutionEngine {
           dailyStats: this.dailyStats,
           executionLogs: this.executionLogs.slice(0, 150),
           paperOrders: savedOrders,
-          paperPositions: savedPositions
+          paperPositions: savedPositions,
+          processedEventIds: Array.from(this.processedEventIds).slice(-400)
         }));
       }
     } catch (_) {}
@@ -974,6 +1034,7 @@ export class UnifiedExecutionEngine {
           if (typeof p.autoReversalEnabled === 'boolean') this.autoReversalEnabled = p.autoReversalEnabled;
           if (p.dailyStats) this.dailyStats = p.dailyStats;
           if (Array.isArray(p.executionLogs)) this.executionLogs = p.executionLogs;
+          if (Array.isArray(p.processedEventIds)) { p.processedEventIds.slice(-400).forEach((k) => this.processedEventIds.add(k)); }
           if (Array.isArray(p.paperOrders)) {
             this.paperAdapter.orders.clear();
             p.paperOrders.forEach((o) => { if (o?.orderId) this.paperAdapter.orders.set(o.orderId, o); });

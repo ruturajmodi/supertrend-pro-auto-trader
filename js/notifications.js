@@ -14,7 +14,7 @@ export const DEFAULT_NOTIF_PREFS = Object.freeze({
   inAppEnabled: true,
   soundEnabled: true,
   pushEnabled: false,
-  telegramEnabled: false,
+  telegramEnabled: true,
   telegramChatId: '',
   autoChartBriefings: true,
   preMarketChartEnabled: true,

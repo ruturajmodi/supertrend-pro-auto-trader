@@ -259,6 +259,7 @@ export class CentralTradeManager {
       targets: { t1: signal.t1, t2: signal.t2, t3: signal.t3 },
       achievedMilestones: { t1: false, t2: false, t3: false },
       latestSignalId: signal.id,
+      canonicalSignalKey: signal.canonicalSignalKey || null,
       orderIds: orderId ? [orderId] : [`${this.modeTag}_${now}`],
       executions: [{ orderId: orderId || `${this.modeTag}_${now}`, side: signal.direction === 'LONG' ? 'BUY' : 'SELL', qty: quantity, price: signal.entry, time: now, tag: 'ENTRY' }],
       status: 'OPEN',
@@ -646,6 +647,7 @@ export class CentralTradeManager {
       targets: { t1: spreadPlan.spotTracking?.spotTargets?.t1 ?? 0, t2: spreadPlan.spotTracking?.spotTargets?.t2 ?? 0, t3: spreadPlan.spotTracking?.spotTargets?.t3 ?? 0 },
       achievedMilestones: { t1: false, t2: false, t3: false },
       latestSignalId: meta.signalId || `SPD_SIG_${now}`,
+      canonicalSignalKey: meta.canonicalSignalKey || null,
       orderIds: filledLegs.map((l) => l.entryOrderId).filter(Boolean),
       legs: filledLegs.map((l) => ({ ...l })),
       spreadMeta: {

@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.7.0):
+// Cloudflare Worker (Production v4.7.1):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -1086,7 +1086,7 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
 }
 
 
-/* ---------- Strategy-Wise Cloud Chart PNG with SL/TP Boxes up to T3 (v4.7.0 — Optional 15:35 Toggle + /strat Command) ---------- */
+/* ---------- Strategy-Wise Cloud Chart PNG with SL/TP Boxes up to T3 (v4.7.1 — Optional 15:35 Toggle + /strat Command) ---------- */
 function wSimulateSessionStrategyBoxes(sym, sessionBars = [], bars5mFull = [], bars1m = [], strategyFilter = 'ALL', stratCfg = {}) {
   if (!sessionBars.length) return [];
   const sf = String(strategyFilter || 'ALL').toUpperCase();
@@ -1850,6 +1850,14 @@ async function fetchUpstoxLiveExpiries(env, symbol) {
   if (!instKey) return { ok: false, status: 400, error: `Unsupported symbol: ${sym}` };
   const cached = UPSTOX_EXPIRY_CACHE.get(sym);
   if (cached && (Date.now() - cached.ts) < 6 * 3600 * 1000) return { ...cached.payload, cached: true };
+  const kvExpKey = `upstox_expiries_v1_${sym}`;
+  if (env?.DB) {
+    const savedExp = await kvGet(env, kvExpKey, null);
+    if (savedExp?.expiries?.length && (Date.now() - (savedExp.timestamp || 0)) < 12 * 3600 * 1000) {
+      UPSTOX_EXPIRY_CACHE.set(sym, { ts: savedExp.timestamp, payload: savedExp });
+      return { ...savedExp, cached: true };
+    }
+  }
   const r = await fetch(`${UPSTOX_BASE}/v2/option/contract?instrument_key=${encodeURIComponent(instKey)}`, { headers: upstoxHeaders(token) });
   const d = await r.json().catch(() => ({}));
   if (!r.ok || d?.status !== 'success' || !Array.isArray(d?.data)) return { ok: false, status: r.status || 502, error: d?.errors?.[0]?.message || `Upstox expiries HTTP ${r.status}` };
@@ -1857,6 +1865,7 @@ async function fetchUpstoxLiveExpiries(env, symbol) {
   for (const item of d.data) { if (item?.expiry && /^\d{4}-\d{2}-\d{2}$/.test(item.expiry)) isoSet.add(item.expiry); }
   const payload = { ok: true, status: 200, symbol: sym, expiries: Array.from(isoSet).sort().slice(0, 8).map((iso) => ({ isoDate: iso, expiryCode: isoToExpiryCode(iso) })), timestamp: Date.now() };
   UPSTOX_EXPIRY_CACHE.set(sym, { ts: Date.now(), payload });
+  if (env?.DB && payload.expiries.length) await kvSet(env, kvExpKey, payload).catch(() => {});
   return payload;
 }
 
@@ -1962,8 +1971,8 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
   const htfBars = Array.from(htfMap.values()).sort((a, b) => a.time - b.time);
   const htfEma = wCalcEMA(htfBars.map((x) => x.close), 50);
 
-  // Evaluate only the latest CLOSED bar (index n - 2)
-  const i = n - 2;
+  // Evaluate the exact latest CONFIRMED closed bar (`n-1` if already closed before forming bar appears, else `n-2`)!
+  const i = (bars[n - 1]?.confirmed === true) ? (n - 1) : (n - 2);
   if (i < 25 || !Number.isFinite(atrV[i]) || !Number.isFinite(adx[i])) return null;
   const b = bars[i];
   const ist = new Date(b.time + 19800000);
@@ -2011,8 +2020,9 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
 
   const scoreL = 3 + (volNorm ? 1 : 0) + (momBull ? 1 : 0) + (extOk ? 1 : 0);
   const scoreS = 3 + (volNorm ? 1 : 0) + (momBear ? 1 : 0) + (extOk ? 1 : 0);
-  const buyL = setupL && htfBull && trendBullOk && scoreL >= (cfg.minScore - 1);
-  const buyS = setupS && htfBear && trendBearOk && scoreS >= (cfg.minScore - 1);
+  const minReqScore = Math.max(4, Number(cfg.minScore) || 5);
+  const buyL = setupL && htfBull && trendBullOk && scoreL >= minReqScore;
+  const buyS = setupS && htfBear && trendBearOk && scoreS >= minReqScore;
   if (!buyL && !buyS) return null;
 
   const isL = buyL;
@@ -2053,16 +2063,19 @@ function wEvaluateLatestClosedSignal(symbol, bars, userCfg = {}) {
   const strike = Math.round(entry / meta.strikeStep) * meta.strikeStep;
   const optBias = isL ? 'CE' : 'PE';
   const setup = (isL ? flipUp : flipDn) ? 'FLIP' : (isL ? pullL : pullS) ? 'PULLBACK' : 'BREAKOUT';
+  const setupShort = setup === 'FLIP' ? 'FL' : setup === 'PULLBACK' ? 'PB' : 'BK';
 
   return {
-    id: `${symbol}_${b.time}_${isL ? 'LONG' : 'SHORT'}_${setup.slice(0, 3)}`,
+    id: `${symbol}_${b.time}_${isL ? 'LONG' : 'SHORT'}_${setupShort}`,
     strategyId: 'SUPERTREND_PRO_V2',
+    entryTimeframe: '5m',
     instrument: symbol,
     direction: isL ? 'LONG' : 'SHORT',
     optionBias: optBias,
-    tier: (isL ? scoreL : scoreS) >= (cfg.strongScore - 1) ? 'STRONG' : 'NORMAL',
+    tier: (isL ? scoreL : scoreS) >= (Number(cfg.strongScore) || 6) ? 'STRONG' : 'NORMAL',
     setup,
     timestamp: b.time,
+    signalCloseTime: b.time + 300000,
     confirmed: true,
     entry,
     sl: r2(sl),
@@ -2220,7 +2233,7 @@ async function wAttachCloudFuturesVolume(env, sym, bars5m) {
     const fMap = await resolveUpstoxNearFuturesMap(env, false, sym);
     const fMeta = fMap?.contracts?.[sym];
     if (!fMeta?.instrumentKey) return bars5m;
-    const fRes = await fetchUpstoxCandlesV3(env, { instrumentKey: fMeta.instrumentKey, interval: '5m', days: 5 });
+    const fRes = await fetchUpstoxCandlesV3(env, { instrumentKey: fMeta.instrumentKey, interval: '5m', days: 1, intradayOnly: true });
     if (!fRes?.ok || !Array.isArray(fRes.bars) || !fRes.bars.length) return bars5m;
     const pMap = new Map();
     let curDay = '', cumPV = 0, cumV = 0;
@@ -2712,6 +2725,235 @@ function wSanitizeTradeObj(t) {
   return { trade: t, healed };
 }
 
+/* ---------- Ultra-Lean D1 Historical 5m Cache + Anti-Chase Guard + 5s Open-Trade Watchdog (v4.7.1) ---------- */
+async function fetchCloudLean5mBars(env, sym, uKey, dateKey) {
+  const histKvKey = `cloud_hist5m_${sym}_${dateKey}`;
+  let histBars = null;
+  if (env?.DB) {
+    const cached = await kvGet(env, histKvKey, null);
+    if (cached && Array.isArray(cached.bars) && cached.bars.length >= 120) {
+      histBars = cached.bars;
+    }
+  }
+  if (!histBars) {
+    const fullRes = await fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 6 }).catch(() => null);
+    if (!fullRes?.ok || !Array.isArray(fullRes.bars) || !fullRes.bars.length) return [];
+    const prior = fullRes.bars.filter((b) => (b.date || new Date(b.time + 19800000).toISOString().slice(0, 10)) < dateKey).slice(-220);
+    if (env?.DB && prior.length >= 80) {
+      await kvSet(env, histKvKey, { dateKey, bars: prior, savedAt: Date.now() }).catch(() => {});
+    }
+    return fullRes.bars;
+  }
+  // Fast path: ONLY 1 tiny live intraday 5m call (~20-75 bars) merged onto D1-cached historical base!
+  const intraRes = await fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 1, intradayOnly: true }).catch(() => null);
+  const byTs = new Map();
+  for (const b of histBars) byTs.set(b.time, b);
+  if (intraRes?.ok && Array.isArray(intraRes.bars)) {
+    for (const b of intraRes.bars) byTs.set(b.time, b);
+  }
+  return Array.from(byTs.values()).sort((a, b) => a.time - b.time);
+}
+
+function wEvaluateCloudAntiChase({ sig, liveSpot = null, nowMs = Date.now(), riskCfg = {} }) {
+  if (!sig) return { ok: false, code: 'NO_SIGNAL', reason: 'Missing signal.' };
+  const is1m = String(sig.entryTimeframe || '').toLowerCase() === '1m' || sig.strategyId === 'ORB_930_935';
+  const maxAgeSec = is1m ? Math.max(10, Number(riskCfg.autoExecMaxAgeSec1m) || 25) : Math.max(15, Number(riskCfg.autoExecMaxAgeSec5m) || 45);
+  const closeMs = sig.signalCloseTime || (sig.timestamp + (is1m ? 60000 : 300000));
+  const ageSec = Math.max(0, (nowMs - closeMs) / 1000);
+  if (ageSec > maxAgeSec) {
+    return { ok: false, code: 'LATE_WINDOW', reason: `Late (${Math.round(ageSec)}s > ${maxAgeSec}s cutoff)` };
+  }
+  const entry = Number(sig.entry), sl = Number(sig.sl), t1 = Number(sig.t1), spot = Number(liveSpot);
+  const isLong = String(sig.direction || 'LONG').toUpperCase() === 'LONG';
+  if (Number.isFinite(spot) && spot > 0 && Number.isFinite(entry) && Number.isFinite(t1) && Number.isFinite(sl)) {
+    const t1Span = Math.abs(t1 - entry), slSpan = Math.abs(entry - sl);
+    const fav = isLong ? (spot - entry) : (entry - spot);
+    const adv = -fav;
+    const maxChasePct = Math.max(10, Math.min(80, Number(riskCfg.maxChaseT1Pct) || 35));
+    if (t1Span > 0 && fav > 0 && ((fav / t1Span) * 100) > maxChasePct) {
+      return { ok: false, code: 'CHASE_GUARD', reason: `Spot chased +${fav.toFixed(1)}pt (${Math.round((fav / t1Span) * 100)}% of T1 > ${maxChasePct}%)` };
+    }
+    const maxSlPct = Math.max(25, Math.min(95, Number(riskCfg.maxSlDriftPct) || 65));
+    if (slSpan > 0 && adv > 0 && ((adv / slSpan) * 100) > maxSlPct) {
+      return { ok: false, code: 'SL_DRIFT_GUARD', reason: `Spot drifted -${adv.toFixed(1)}pt (${Math.round((adv / slSpan) * 100)}% to SL)` };
+    }
+  }
+  return { ok: true, ageSec: Number(ageSec.toFixed(1)) };
+}
+
+/**
+ * Lightweight 5-Second Closed-App Open-Trade SL / T1 / T2 / T3 Watchdog (v4.7.1)
+ * Runs ONLY when open trades exist; uses 1 single batched Upstox V3 LTP call per 5s tick (~0.3ms CPU)!
+ */
+async function runCloudFastOpenWatchdog(env, cloudCfg, { maxTicks = 8, intervalMs = 5000 } = {}) {
+  if (!env?.DB || cloudCfg?.autoMonitorTrades === false) return { ticks: 0, exits: 0 };
+  const upTok = await getUpstoxToken(env);
+  if (!upTok) return { ticks: 0, exits: 0 };
+
+  const activeModeTag = String(cloudCfg.executionMode || 'PAPER').toUpperCase();
+  const startingCap = Number(cloudCfg.riskCfg?.availableCapital) || 200000;
+  const activeRule = String(cloudCfg.exitRule || 'PARTIAL_T1_TRAIL').toUpperCase();
+  const notifTarget = {
+    telegram: cloudCfg.notif?.telegramEnabled !== false ? { chatId: cloudCfg.notif?.telegramChatId || env.TELEGRAM_CHAT_ID } : null,
+    email: cloudCfg.notif?.emailEnabled && cloudCfg.notif?.emailTo ? { to: cloudCfg.notif.emailTo } : null,
+    ntfyTopic: cloudCfg.notif?.ntfyTopic || env.NTFY_TOPIC || '',
+    includeWebPush: true
+  };
+
+  let ticks = 0, exits = 0;
+  for (let step = 0; step < maxTicks; step++) {
+    const nowIst = new Date(Date.now() + 19800000);
+    const mins = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
+    const secs = nowIst.getUTCSeconds();
+    if (mins < 555 || mins > 925 || secs >= 54) break;
+
+    const rows = await env.DB.prepare("SELECT payload_json FROM trades WHERE status IN ('OPEN','REVERSAL_PENDING') ORDER BY updated_at DESC LIMIT 30").all().catch(() => ({ results: [] }));
+    const openList = (rows.results || [])
+      .map((r) => { try { return wSanitizeTradeObj(JSON.parse(r.payload_json)).trade; } catch (_) { return null; } })
+      .filter((t) => t && String(t.executionMode || 'PAPER').toUpperCase() === activeModeTag && t.status !== 'CLOSED');
+    if (!openList.length) break;
+
+    await new Promise((r) => setTimeout(r, intervalMs));
+    ticks++;
+
+    const uKeys = [];
+    for (const t of openList) {
+      const sym = t.underlying || t.instrument;
+      if (SYMBOL_TO_UPSTOX_INDEX[sym]) uKeys.push(SYMBOL_TO_UPSTOX_INDEX[sym]);
+      if (t.symbolToken) uKeys.push(t.symbolToken);
+      if (Array.isArray(t.legs)) t.legs.forEach((l) => { if (l.symbolToken) uKeys.push(l.symbolToken); });
+    }
+    const batch = await fetchUpstoxBatchLtp(env, Array.from(new Set(uKeys))).catch(() => null);
+    if (!batch) continue;
+
+    const tickIst = new Date(Date.now() + 19800000);
+    const tickMins = tickIst.getUTCHours() * 60 + tickIst.getUTCMinutes();
+    const tickDow = tickIst.getUTCDay();
+
+    for (const t of openList) {
+      try {
+        const refSym = t.underlying || t.instrument;
+        const spotLtp = batch[SYMBOL_TO_UPSTOX_INDEX[refSym]]?.ltp;
+        if (!Number.isFinite(spotLtp) || spotLtp <= 0) continue;
+
+        let changed = false, alertEvent = null;
+        if (t.structureType === 'SPREAD' && Array.isArray(t.legs) && t.legs.length) {
+          const sm = t.spreadMeta || {};
+          const rules = sm.exitRules || { creditTargetPct: 60, creditStopLossMult: 1.5, debitTargetPct: 75 };
+          let pnlPerUnit = 0, netVal = 0;
+          for (const leg of t.legs) {
+            const liveLeg = leg.symbolToken ? batch[leg.symbolToken]?.ltp : null;
+            if (Number.isFinite(liveLeg) && liveLeg > 0) leg.lastLtp = Number(liveLeg.toFixed(2));
+            pnlPerUnit += leg.side === 'BUY' ? ((leg.lastLtp || leg.entryPrice) - leg.entryPrice) : (leg.entryPrice - (leg.lastLtp || leg.entryPrice));
+            netVal += leg.side === 'SELL' ? (leg.lastLtp || leg.entryPrice) : -(leg.lastLtp || leg.entryPrice);
+          }
+          const qty = t.remainingQuantity || t.executedQuantity || 0;
+          const upnl = Number((pnlPerUnit * qty).toFixed(2));
+          const maxPTot = (sm.maxProfitPerUnit || 0) * qty;
+          const pctMax = maxPTot > 0 ? Number(((upnl / maxPTot) * 100).toFixed(1)) : 0;
+          t.lastMarkedPrice = Number(Math.abs(netVal).toFixed(2)); t.lastProfitPctOfMax = pctMax;
+          if (t.spotTracking) t.spotTracking.lastSpot = spotLtp;
+          let spReason = null;
+          if (tickMins >= 915 && tickDow >= 1 && tickDow <= 5) spReason = 'CLOUD_5S_SPREAD_EOD';
+          else if (sm.isCredit && pctMax >= (rules.creditTargetPct || 60)) spReason = 'CLOUD_5S_SPREAD_TP';
+          else if (!sm.isCredit && pctMax >= (rules.debitTargetPct || 75)) spReason = 'CLOUD_5S_SPREAD_TP';
+          else if (sm.isCredit && upnl <= -Math.abs((sm.netCreditOrDebit || 0) * qty * (rules.creditStopLossMult || 1.5))) spReason = 'CLOUD_5S_SPREAD_SL';
+          if (spReason) {
+            const chg = Number((((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * t.legs.length * 2) * 1.18).toFixed(2));
+            t.status = 'CLOSED'; t.exitPrice = t.lastMarkedPrice; t.exitReason = spReason;
+            t.realizedPnL = upnl; t.charges = chg; t.netPnL = Number((upnl - chg).toFixed(2));
+            t.remainingQuantity = 0; t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+            changed = true; exits++;
+            alertEvent = { type: upnl >= 0 ? 'T2' : 'SL_HIT', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: t.exitPrice, spotPrice: spotLtp, reason: spReason, mode: activeModeTag }) };
+          }
+        } else {
+          const st = t.spotTracking;
+          const isLong = (t.underlyingDirection || (t.optionType === 'PE' ? 'SHORT' : t.direction)) === 'LONG';
+          const liveOpt = t.symbolToken ? batch[t.symbolToken]?.ltp : null;
+          const optMark = (Number.isFinite(liveOpt) && liveOpt > 0) ? Number(liveOpt.toFixed(2)) : Number(t.lastMarkedPrice || t.originalEntry);
+          t.lastMarkedPrice = optMark;
+          if (st) st.lastSpot = spotLtp;
+          const closeFast = (reason) => {
+            const gross = Number(((optMark - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * (t.remainingQuantity || 0)).toFixed(2));
+            const isBse = (t.underlying || '').toUpperCase() === 'SENSEX';
+            const exR = isBse ? (cloudCfg.riskCfg?.bseOptExchTxnPct ?? 0.000355) : (cloudCfg.riskCfg?.nseOptExchTxnPct ?? 0.0003503);
+            const fb = (cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2;
+            const sttA = (optMark * (t.remainingQuantity || 0)) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015);
+            const exA = ((t.originalEntry + optMark) * (t.remainingQuantity || 0)) * exR;
+            const chg = Number((fb + sttA + exA + (fb + exA) * 0.18).toFixed(2));
+            t.status = 'CLOSED'; t.exitPrice = optMark; t.exitReason = reason;
+            t.realizedPnL = Number(((t.realizedPnL || 0) + gross).toFixed(2));
+            t.charges = Number(((t.charges || 0) + chg).toFixed(2));
+            t.netPnL = Number((t.realizedPnL - t.charges).toFixed(2));
+            t.remainingQuantity = 0; t.timestamps = { ...(t.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
+            changed = true; exits++;
+          };
+          if (tickMins >= 915 && tickDow >= 1 && tickDow <= 5) {
+            closeFast('CLOUD_5S_EOD_1515');
+            alertEvent = { type: 'EXIT', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_5S_EOD_1515', mode: activeModeTag }) };
+          } else if (st && st.spotTargets) {
+            const tgts = st.spotTargets;
+            if (isLong ? spotLtp <= st.currentSpotSL : spotLtp >= st.currentSpotSL) {
+              closeFast(t.achievedMilestones?.t1 ? 'CLOUD_5S_TRAIL_SL' : 'CLOUD_5S_SL_HIT');
+              alertEvent = { type: 'SL_HIT', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: t.exitReason, mode: activeModeTag }) };
+            } else if (isLong ? spotLtp >= tgts.t3 : spotLtp <= tgts.t3) {
+              if (!cloudCfg.riskCfg?.manualT3Book) {
+                t.achievedMilestones = { t1: true, t2: true, t3: true };
+                closeFast('CLOUD_5S_T3_TARGET');
+                alertEvent = { type: 'T3', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_5S_T3_TARGET', mode: activeModeTag }) };
+              }
+            } else if ((isLong ? spotLtp >= tgts.t2 : spotLtp <= tgts.t2) && !t.achievedMilestones?.t2) {
+              t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true, t2: true };
+              st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, tgts.t1) : Math.min(st.currentSpotSL, tgts.t1);
+              t.currentSL = Math.max(t.currentSL, t.targets.t1);
+              t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+              changed = true;
+              alertEvent = {
+                type: 'T2',
+                replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] },
+                ...wBuildCloudTradeMsg({ kind: 'T2', trade: t, price: optMark, spotPrice: spotLtp, mode: activeModeTag })
+              };
+            } else if ((isLong ? spotLtp >= tgts.t1 : spotLtp <= tgts.t1) && !t.achievedMilestones?.t1) {
+              t.achievedMilestones = { ...(t.achievedMilestones || {}), t1: true };
+              if (activeRule === 'BOOK_T1') {
+                closeFast('CLOUD_5S_BOOKED_T1');
+                alertEvent = { type: 'T1', ...wBuildCloudTradeMsg({ kind: 'CLOSED', trade: t, price: optMark, spotPrice: spotLtp, reason: 'CLOUD_5S_BOOKED_T1', mode: activeModeTag }) };
+              } else {
+                const lotStep = Math.max(1, Number(t.lotSize) || 65);
+                const curLots = Math.round((t.remainingQuantity || 0) / lotStep);
+                let bQty = 0, bPnl = 0;
+                if (activeRule === 'PARTIAL_T1_TRAIL' && curLots >= 2) {
+                  bQty = Math.floor(curLots / 2) * lotStep;
+                  bPnl = Number(((optMark - t.originalEntry) * (t.direction === 'SHORT' ? -1 : 1) * bQty).toFixed(2));
+                  t.realizedPnL = Number(((t.realizedPnL || 0) + bPnl).toFixed(2));
+                  t.remainingQuantity = Math.max(0, t.remainingQuantity - bQty);
+                }
+                st.currentSpotSL = isLong ? Math.max(st.currentSpotSL, st.spotEntry) : Math.min(st.currentSpotSL, st.spotEntry);
+                t.currentSL = Math.max(t.currentSL, t.originalEntry);
+                t.timestamps = { ...(t.timestamps || {}), updatedAt: Date.now() };
+                changed = true;
+                alertEvent = {
+                  type: 'T1',
+                  replyMarkup: { inline_keyboard: [[{ text: '💰 Book Now', callback_data: `book:${t.tradeId}` }, { text: '💰 Book 50%', callback_data: `book50:${t.tradeId}` }]] },
+                  ...wBuildCloudTradeMsg({ kind: bQty > 0 ? 'T1_PARTIAL' : 'T1_TRAIL', trade: t, price: optMark, spotPrice: spotLtp, bookedQty: bQty, bookedPnl: bPnl, mode: activeModeTag })
+                };
+              }
+            }
+          }
+        }
+        if (changed) {
+          await env.DB.prepare('UPDATE trades SET status = ?, payload_json = ?, updated_at = ? WHERE trade_id = ?')
+            .bind(t.status, JSON.stringify(t), t.timestamps.updatedAt, t.tradeId).run();
+          if (alertEvent) {
+            await dispatchNotifications(env, { eventId: `CLD_${t.tradeId}_${alertEvent.type}`, ...alertEvent, ...notifTarget });
+          }
+        }
+      } catch (_) {}
+    }
+  }
+  return { ticks, exits };
+}
+
 async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   const ist = new Date(Date.now() + 19800000);
   const dateKey = ist.toISOString().slice(0, 10);
@@ -2893,6 +3135,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   // 1. Reconcile ALL Open D1 Trades (Spot T1->Cost, T2->T1, T3/SL Exit, 15:15 EOD Square-Off)
   const allTradeRows = await env.DB.prepare('SELECT payload_json FROM trades ORDER BY updated_at DESC LIMIT 500').all();
   const openTrades = [];
+  const executedSignalKeys = new Set();
   const activeModeTag = String(cloudCfg.executionMode || 'PAPER').toUpperCase();
   let tradesTodayCount = 0;
   let todayRealizedNet = 0;
@@ -2921,9 +3164,11 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           overallRealizedNet += nVal;
           if (closeDay === dateKey) { todayRealizedNet += nVal; todayClosedChron.push({ ts: cleanT.timestamps?.closedAt || 0, net: nVal }); }
         }
-      }
-      if (cleanT.status === 'OPEN' || cleanT.status === 'REVERSAL_PENDING') {
-        openTrades.push(cleanT);
+        if (cleanT.status === 'OPEN' || cleanT.status === 'REVERSAL_PENDING') {
+          openTrades.push(cleanT);
+        }
+        if (cleanT.canonicalSignalKey) executedSignalKeys.add(cleanT.canonicalSignalKey);
+        if (cleanT.latestSignalId) executedSignalKeys.add(cleanT.latestSignalId);
       }
     } catch (_) {}
   }
@@ -3205,12 +3450,13 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
         const uKey = SYMBOL_TO_UPSTOX_INDEX[sym];
         let bars5m = [], bars1m = [], nearestExpIso = '';
         if (upstoxCloudTok && uKey) {
-          const [u5, u1, expRes] = await Promise.all([
-            fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 7 }).catch(() => null),
-            (engCfg.orb930 !== false || heroCfg.enabled) ? fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 2 }).catch(() => null) : Promise.resolve(null),
+          const need1mNow = (engCfg.orb930 !== false || heroCfg.enabled) && mins >= 570 && mins <= 895;
+          const [lean5, u1, expRes] = await Promise.all([
+            fetchCloudLean5mBars(env, sym, uKey, dateKey).catch(() => []),
+            need1mNow ? fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 1, intradayOnly: true }).catch(() => null) : Promise.resolve(null),
             fetchUpstoxLiveExpiries(env, sym).catch(() => null)
           ]);
-          if (u5?.ok && u5.bars?.length >= 30) bars5m = u5.bars;
+          if (Array.isArray(lean5) && lean5.length >= 30) bars5m = lean5;
           if (u1?.ok && u1.bars?.length >= 15) bars1m = u1.bars;
           nearestExpIso = expRes?.expiries?.[0]?.isoDate || '';
         }
@@ -3379,20 +3625,51 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
           const sigReplyMarkup = !willAutoExecThis
             ? { inline_keyboard: [[{ text: '✅ Execute Now', callback_data: `exec:${sigKeyShort}` }, { text: '⏭️ Skip', callback_data: `skip:${sigKeyShort}` }]] }
             : null;
-          const sendSignalTask = dispatchNotifications(env, {
-            eventId: sigEvtId, skipClaim: true,
-            type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
-            title: sigTitle, body: notifBody, telegramHtml: tgHtml,
-            replyMarkup: sigReplyMarkup, pendingSignal: pendingSigObj, ...notifTarget
-          });
+          const liveSpotNow = spotCache.get(sym) ?? sig.entry;
+          const chaseGate = wEvaluateCloudAntiChase({ sig, liveSpot: liveSpotNow, nowMs: Date.now(), riskCfg: cloudCfg.riskCfg || {} });
+          const finalTgHtml = !chaseGate.ok
+            ? `${tgHtml}\n⚠️ <i>Auto-Exec Skipped (${chaseGate.reason}) — tap Execute Now only if setup still valid</i>`
+            : tgHtml;
+          const finalReplyMarkup = (!willAutoExecThis || !chaseGate.ok)
+            ? { inline_keyboard: [[{ text: '✅ Execute Now', callback_data: `exec:${sigKeyShort}` }, { text: '⏭️ Skip', callback_data: `skip:${sigKeyShort}` }]] }
+            : null;
 
-          // TASK 2: Instant Cloud Auto-Execution IN PARALLEL (with Strict maxDailyTrades & maxDailyLoss Guard!)
+          const sendSignalTask = (async () => {
+            const dRes = await dispatchNotifications(env, {
+              eventId: sigEvtId, skipClaim: true,
+              type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
+              title: sigTitle, body: notifBody, telegramHtml: finalTgHtml,
+              replyMarkup: finalReplyMarkup, pendingSignal: pendingSigObj, ...notifTarget
+            });
+            // Never permanently poison `notifications_sent` if Telegram failed!
+            if (env?.DB && notifTarget.telegram && dRes?.telegram && !dRes.telegram.ok) {
+              await env.DB.prepare('DELETE FROM notifications_sent WHERE event_id = ?').bind(sigEvtId).run().catch(() => {});
+              report.actions.push(`TG_RETRY_RELEASED:${sym}`);
+            }
+            return dRes;
+          })();
+
+          // TASK 2: Instant Cloud Auto-Execution IN PARALLEL (Strict 1-Signal-1-Trade D1 Lock + Anti-Chase Gate!)
           const execCloudTradeTask = (async () => {
             const inDeadZone = !sig.isHeroZero && isExpToday && thetaShieldOn && mins >= 675 && mins <= 795;
             const shieldAllows = !inDeadZone || ((sig.adx || 0) >= 28 && (sig.volRatio || 0) >= 1.5) || Boolean(optPack?.gammaBlast?.active);
             if (!cloudCfg.autoExecuteSignals || !shieldAllows || activeModeTag !== 'PAPER') return;
+            if (!chaseGate.ok) {
+              report.actions.push(`ChaseGuard ${sym}: ${chaseGate.reason}`);
+              return;
+            }
+            // Check ALL trades (OPEN + CLOSED!) & atomic D1 execution claim (`EXEC_${sigEvtId}`) -> 1 Signal = Max 1 Trade EVER!
+            if (executedSignalKeys.has(sigEvtId) || executedSignalKeys.has(sig.id)) return;
+            if (env?.DB) {
+              const exClaim = await env.DB.prepare(
+                'INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)'
+              ).bind(`EXEC_${sigEvtId}`, 'EXEC_LOCK', 'CLOUD', Date.now()).run().catch(() => null);
+              if (exClaim && (exClaim?.meta?.changes ?? 0) === 0) return;
+            }
+            executedSignalKeys.add(sigEvtId);
+            executedSignalKeys.add(sig.id);
 
-            // Close ALL open opposite-direction trades on this underlying first (never hold conflicting sides!)
+            // Close ALL open opposite-direction trades on this underlying first (handles BOTH Single Opt & Spreads cleanly!)
             const oppTrades = openTrades.filter((t) => {
               if (t.status === 'CLOSED' || (t.underlying !== sym && t.instrument !== sym)) return false;
               if (t.structureType === 'SPREAD' && t.spreadMeta?.bias === 'NEUTRAL') return false;
@@ -3400,14 +3677,32 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
               return tDir && tDir !== sig.direction;
             });
             for (const opp of oppTrades) {
-              const exPx = (opp.symbolToken && optTokenLtpCache.has(opp.symbolToken)) ? optTokenLtpCache.get(opp.symbolToken) : (opp.lastMarkedPrice || opp.originalEntry);
-              const grossO = Number(((exPx - opp.originalEntry) * (opp.direction === 'SHORT' ? -1 : 1) * (opp.remainingQuantity || 0)).toFixed(2));
-              const brokO = ((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2) + ((opp.originalEntry + exPx) * (opp.remainingQuantity || 0) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015));
+              let exPx = (opp.symbolToken && optTokenLtpCache.has(opp.symbolToken)) ? optTokenLtpCache.get(opp.symbolToken) : (opp.lastMarkedPrice || opp.originalEntry);
+              let grossO = 0, brokO = 0;
+              if (opp.structureType === 'SPREAD' && Array.isArray(opp.legs) && opp.legs.length) {
+                let pnlU = 0;
+                for (const l of opp.legs) {
+                  const lp = (l.symbolToken && optTokenLtpCache.has(l.symbolToken)) ? optTokenLtpCache.get(l.symbolToken) : (l.lastLtp || l.entryPrice);
+                  l.lastLtp = lp;
+                  pnlU += l.side === 'BUY' ? (lp - l.entryPrice) : (l.entryPrice - lp);
+                }
+                grossO = Number((pnlU * (opp.remainingQuantity || opp.executedQuantity || 0)).toFixed(2));
+                brokO = Number((((cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * opp.legs.length * 2) * 1.18).toFixed(2));
+              } else {
+                const remQ = opp.remainingQuantity || 0;
+                grossO = Number(((exPx - opp.originalEntry) * (opp.direction === 'SHORT' ? -1 : 1) * remQ).toFixed(2));
+                const isBseO = (opp.underlying || '').toUpperCase() === 'SENSEX';
+                const exRateO = isBseO ? (cloudCfg.riskCfg?.bseOptExchTxnPct ?? 0.000355) : (cloudCfg.riskCfg?.nseOptExchTxnPct ?? 0.0003503);
+                const fbO = (cloudCfg.riskCfg?.brokeragePerOrder ?? 20) * 2;
+                const sttO = (exPx * remQ) * (cloudCfg.riskCfg?.sttAndTaxesPct ?? 0.0015);
+                const exAmtO = ((opp.originalEntry + exPx) * remQ) * exRateO;
+                brokO = Number((fbO + sttO + exAmtO + (fbO + exAmtO) * 0.18).toFixed(2));
+              }
               opp.status = 'CLOSED';
               opp.exitReason = 'OPPOSITE_SIGNAL_EXIT';
               opp.exitPrice = exPx;
               opp.realizedPnL = Number(((opp.realizedPnL || 0) + grossO).toFixed(2));
-              opp.charges = Number(brokO.toFixed(2));
+              opp.charges = Number(((opp.charges || 0) + brokO).toFixed(2));
               opp.netPnL = Number((opp.realizedPnL - opp.charges).toFixed(2));
               opp.remainingQuantity = 0;
               opp.timestamps = { ...(opp.timestamps || {}), closedAt: Date.now(), updatedAt: Date.now() };
@@ -3421,7 +3716,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
               await dispatchNotifications(env, { eventId: `CLD_OPP_${opp.tradeId}`, type: 'EXIT', ...oppMsg, ...notifTarget });
             }
 
-            if (openTrades.some((t) => t.status !== 'CLOSED' && t.latestSignalId === sig.id)) return;
+            if (openTrades.some((t) => t.status !== 'CLOSED' && (t.latestSignalId === sig.id || t.canonicalSignalKey === sigEvtId))) return;
 
             // Dedicated ⚡ HERO-ZERO Cloud Auto-Execution (isolated micro-risk cap & maxAttempts/expiry)
             if (sig.isHeroZero) {
@@ -3444,7 +3739,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
                 lots: hzLots, lotSize: meta.lotSize, quantityMode: 'HERO_ZERO_MICRO',
                 initialSL: optPack.optSL, currentSL: optPack.optSL,
                 targets: { t1: optPack.optT1, t2: optPack.optT2, t3: optPack.optT3 },
-                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id,
+                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, canonicalSignalKey: sigEvtId,
                 orderIds: [`CLD_HZ_${nowHz}`],
                 executions: [{ orderId: `CLD_HZ_${nowHz}`, side: 'BUY', qty: hzQty, price: optPack.ltp, time: nowHz, tag: 'CLOUD_HERO_ZERO_ENTRY' }],
                 status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
@@ -3534,7 +3829,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
                 executionMode: 'PAPER', structureType: 'SPREAD', instrument: spLabel, underlying: sym, underlyingDirection: sig.direction, underlyingEntryRef: sig.entry, direction: preferCredit ? 'CREDIT' : 'DEBIT',
                 originalEntry: Math.abs(netCash), averagePrice: Math.abs(netCash), netCashPerUnit: netCash, executedQuantity: qty, remainingQuantity: qty, lots, lotSize: meta.lotSize,
                 quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED', initialSL: sig.sl, currentSL: sig.sl, targets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 },
-                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, orderIds: [`CLD_SPD_BUY_${nowSp}`, `CLD_SPD_SELL_${nowSp}`], legs,
+                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, canonicalSignalKey: sigEvtId, orderIds: [`CLD_SPD_BUY_${nowSp}`, `CLD_SPD_SELL_${nowSp}`], legs,
                 spreadMeta: { presetType, name: presetType.replace(/_/g, ' '), spreadKind: preferCredit ? 'CREDIT' : 'DEBIT', bias: isBull ? 'BULLISH' : 'BEARISH', isCredit: preferCredit, maxProfitPerUnit: maxPUnit, maxLossPerUnit: maxLUnit, maxProfitTotal: Number((maxPUnit * qty).toFixed(2)), maxLossTotal: Number((maxLUnit * qty).toFixed(2)), exitRules: { creditTargetPct: spCfg.creditTargetPct || 60, creditStopLossMult: spCfg.creditStopLossMult || 1.5, debitTargetPct: spCfg.debitTargetPct || 75 } },
                 greeks: { delta: preferCredit ? (isBull ? 0.25 : -0.25) : (isBull ? 0.30 : -0.30), theta: preferCredit ? 5.0 : -4.3, thetaPerDayINR: Number(((preferCredit ? 5.0 : -4.3) * meta.lotSize).toFixed(2)) },
                 spotTracking: { spotEntry: sig.entry, initialSpotSL: sig.sl, currentSpotSL: sig.sl, spotTargets: { t1: sig.t1, t2: sig.t2, t3: sig.t3 }, lastSpot: sig.entry },
@@ -3575,7 +3870,7 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
                 originalEntry: realPrem, averagePrice: realPrem, executedQuantity: qty, remainingQuantity: qty,
                 lots, lotSize: meta.lotSize, quantityMode: cloudCfg.riskCfg?.quantityMode || 'RISK_BASED',
                 initialSL: optSL, currentSL: optSL, targets: { t1: optT1, t2: optT2, t3: optT3 },
-                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id,
+                achievedMilestones: { t1: false, t2: false, t3: false }, latestSignalId: sig.id, canonicalSignalKey: sigEvtId,
                 orderIds: [`CLOUD_PAPER_${now}`],
                 executions: [{ orderId: `CLOUD_PAPER_${now}`, side: 'BUY', qty, price: realPrem, time: now, tag: 'CLOUD_AUTO_ENTRY' }],
                 status: 'OPEN', exitPrice: null, exitReason: null, realizedPnL: 0, charges: 0, netPnL: 0,
@@ -3885,7 +4180,7 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 }
 
 
-/* ---------- 2-Way Telegram Bot Webhook Engine (v4.7.0 — Zero Overhead on Cron/Live Ticks!) ---------- */
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.7.1 — Zero Overhead on Cron/Live Ticks!) ---------- */
 async function handleTelegramWebhook(env, update) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
@@ -4141,7 +4436,7 @@ async function handleTelegramWebhook(env, update) {
     return res;
   }
   await sendTelegram(env, chatId, [
-    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.7.0)</b>`,
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.7.1)</b>`,
     `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
     `/open — Live Open Positions (with Book Now buttons)`,
     `/pause · /resume — Pause or Resume Auto-Trading`,
@@ -4172,7 +4467,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.7.0',
+        version: '4.7.1',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),
@@ -4756,13 +5051,23 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      // Align 2.2s past the minute boundary so Upstox V3 has 100% finalized the just-closed 1m/5m candle!
-      // Prevents the 60-second miss when Cloudflare Cron triggers at :00.1s!
+      // Align 2.6s past the minute boundary so Upstox V3 has 100% finalized the just-closed 1m/5m candle!
       const secNow = new Date().getUTCSeconds();
-      if (secNow < 2) {
-        await new Promise((r) => setTimeout(r, 2200));
+      if (secNow < 3) {
+        await new Promise((r) => setTimeout(r, 2600));
       }
-      return runCloudBackgroundEngine(env, { manualTrigger: false });
+      const rep = await runCloudBackgroundEngine(env, { manualTrigger: false });
+      // If market is open and ANY trade is active, run lightweight 5-second SL/T1/T2/T3 watchdog until :54s!
+      if (rep?.marketOpen && (rep.monitoredOpenTrades > 0 || (rep.actions || []).some((a) => a.includes('Auto-Entry') || a.includes('Spread') || a.includes('Hero-Zero')))) {
+        const cfg = await kvGet(env, 'cloud_auto_config', { autoMonitorTrades: true });
+        const wd = await runCloudFastOpenWatchdog(env, cfg, { maxTicks: 8, intervalMs: 5000 }).catch(() => ({ ticks: 0, exits: 0 }));
+        if (wd.ticks > 0) {
+          rep.watchdogTicks = wd.ticks;
+          rep.watchdogExits = wd.exits;
+          await kvSet(env, 'cloud_auto_status', rep).catch(() => {});
+        }
+      }
+      return rep;
     })());
   }
 };

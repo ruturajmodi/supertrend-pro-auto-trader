@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.7.0)
+// js/app.js — Institutional Workstation Controller (v4.7.1)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -49,7 +49,7 @@ import {
 } from './clean-levels.js';
 import { CentralTradeManager } from './trade-manager.js';
 import { UnifiedExecutionEngine } from './execution-engine.js';
-import { calculateTradeQuantity } from './quantity-risk.js';
+import { calculateTradeQuantity, evaluateAntiChaseGuard, canonicalSignalKey } from './quantity-risk.js';
 import {
   INSTRUMENT_MASTER,
   MARKET_OVERVIEW_SYMBOLS,
@@ -468,7 +468,7 @@ const upstoxWS = new UpstoxV3WebSocketClient({
       const want1mRoll = (state.engines.orb930 !== false) || Boolean(uiPrefs.heroZeroEnabled);
       if ((is5mRoll || want1mRoll) && lastBoundaryMinuteKey !== wKey) {
         lastBoundaryMinuteKey = wKey;
-        setTimeout(() => runCandleBoundarySync(), 1200);
+        setTimeout(() => runCandleBoundarySync(true), 2800);
       }
     }
 
@@ -1166,6 +1166,9 @@ function syncAutomationControlsUI() {
   setChk('cfg-spread-guard', r.spreadGuardEnabled !== false);
   setVal('cfg-spread-maxpct', r.maxSpreadPct ?? 2.5);
   setVal('cfg-limit-buf', r.smartLimitBufferINR ?? 0.5);
+  setVal('cfg-chase-sec5m', r.autoExecMaxAgeSec5m ?? 45);
+  setVal('cfg-chase-sec1m', r.autoExecMaxAgeSec1m ?? 25);
+  setVal('cfg-chase-t1pct', r.maxChaseT1Pct ?? 35);
   const hzB = document.getElementById('cfg-herozero-badge');
   if (hzB) {
     hzB.textContent = uiPrefs.heroZeroEnabled ? `ON · Max ₹${uiPrefs.heroZeroMaxRiskINR || 2500} · 2× Free-Roll` : 'OFF · 2× Free-Roll';
@@ -1691,9 +1694,21 @@ function markAndTrailOpenTrades(symbol, ltp) {
   return changed;
 }
 
+const _execInFlightBySym = new Set();
+const _fetchInFlightBySym = new Map();
+
 async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false } = {}) {
   if ((!state.engines.supertrend && !state.engines.orb930 && !state.engines.vwapPA) || !stRes?.signals?.length || isDemoActive()) return;
+  if (_execInFlightBySym.has(inst.symbol)) return;
+  _execInFlightBySym.add(inst.symbol);
+  try {
+    return await _notifyAndAutoExecuteSignalsLocked(inst, stRes, { allowAutoExec });
+  } finally {
+    _execInFlightBySym.delete(inst.symbol);
+  }
+}
 
+async function _notifyAndAutoExecuteSignalsLocked(inst, stRes, { allowAutoExec = false } = {}) {
   const ex = activeExec();
   const tm = activeTM();
   const nowMs = Date.now();
@@ -1717,10 +1732,10 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
   }
 
   // Helper: execute a single fresh signal immediately (independent trade up to maxOpenPositions, closing opposite first!)
-  const runInstantExecForSignal = async (sig) => {
+  const runInstantExecForSignal = async (sig, liveSpotRef = null) => {
     if (!allowAutoExec || ex.automationPaused) return;
     if (state.rejectedSignalIds.has(sig.id)) return;
-    if (tm.getOpenTrades().some((t) => t.latestSignalId === sig.id)) return;
+    if (ex.hasSignalBeenExecuted(sig, inst.symbol)) return;
     const scopeCheck = ex.isInstrumentAllowedForTrade(inst);
     if (!scopeCheck.ok) { ex._log('INFO', 'AUTO_EXEC_FILTERED', scopeCheck.reason); return; }
 
@@ -1746,6 +1761,8 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
       if (dec.structureType === 'SPREAD' && dec.spreadPlan) {
         const spRes = await ex.executeSpreadPlan(dec.spreadPlan, inst, {
           budgetSharePct: dec.budgetSharePct || 100, signalId: sig.id,
+          signal: sig, canonicalSignalKey: canonicalSignalKey(sig, inst.symbol),
+          liveSpot: liveSpotRef ?? state.marketQuotes.get(inst.symbol)?.ltp ?? sig.entry,
           signalStrategyId: sig.strategyId || 'SUPERTREND_PRO_V2',
           signalTier: sig.tier || 'NORMAL', signalStrength: sig.quality?.label || '',
           reason: dec.reason
@@ -1756,7 +1773,7 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
       } else if (dec.structureType === 'SINGLE_OPT') {
         const gk = await resolveGreeksOptionQuoteForSignal(sig, inst, { requireLiveBrokerChain: isLiveActive() });
         if (!gk.ok) { ex._log('WARN', 'GREEKS_STRIKE_SKIP', `Single Option skipped ${inst.symbol}: ${gk.reason}`); continue; }
-        const res = await ex.processConfirmedSignal(sig, inst, gk.quote, Date.now(), { isExpiryTrade: isExpToday, exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL' });
+        const res = await ex.processConfirmedSignal(sig, inst, gk.quote, Date.now(), { isExpiryTrade: isExpToday, exitRule: uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL', liveSpot: liveSpotRef ?? state.marketQuotes.get(inst.symbol)?.ltp ?? sig.entry, refOptPx: gk.quote?.premium ?? null });
         if (res.ok && res.trade) {
           res.trade.underlyingEntryRef = sig.entry;
           res.trade.lastMarkedPrice = res.trade.originalEntry;
@@ -1870,21 +1887,25 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
     const inThetaDeadZone = isExpToday && uiPrefs.expiryThetaShield !== false && istMinsExp >= 675 && istMinsExp <= 795;
     const thetaShieldAllows = !inThetaDeadZone || ((sig.quality?.adx || 0) >= 28 && (sig.quality?.volRatio || 0) >= 1.5) || Boolean(sig.gammaBlast?.active);
     const stratKey = sig.strategyId || 'SUPERTREND_PRO_V2';
-    // Exact canonical eventId shared with Cloudflare Worker D1 -> ZERO duplicate Telegram messages!
-    const canonicalEvtId = `SIG_${inst.symbol}_${stratKey}_${sig.direction}_${sig.timestamp}`;
+    // Exact canonical eventId shared with Cloudflare Worker D1 -> ZERO duplicate Telegram messages OR duplicate trades!
+    const canonicalEvtId = canonicalSignalKey(sig, inst.symbol);
+    const liveSpotNow = state.marketQuotes.get(inst.symbol)?.ltp ?? sig.entry;
+    const alreadyDone = ex.hasSignalBeenExecuted(sig, inst.symbol);
+    const chaseCheck = evaluateAntiChaseGuard({ signal: sig, liveSpot: liveSpotNow, nowMs, riskCfg: ex.riskCfg });
 
     const tasks = [];
 
-    if (!state.seenAlertSignalIds.has(sig.id)) {
+    if (!state.seenAlertSignalIds.has(canonicalEvtId) && !state.seenAlertSignalIds.has(sig.id)) {
+      state.seenAlertSignalIds.add(canonicalEvtId);
       state.seenAlertSignalIds.add(sig.id);
       if (ageMs <= telegramMaxDelayMs) {
         const gkPreview = buildSignalRealOptionGreeksPreview(sig, { allowLock: true });
         const scPreview = evaluateSignalScenario(sig);
         const formatted = buildSignalNotificationMessages({ signal: sig, gk: gkPreview, scenario: scPreview, mode: state.workspaceMode });
-        const willAutoNow = Boolean(allowAutoExec && !ex.automationPaused && thetaShieldAllows);
+        const willAutoNow = Boolean(allowAutoExec && !ex.automationPaused && thetaShieldAllows && !alreadyDone && chaseCheck.ok);
         const sigKeyShort = `B_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
         const pendingSigPayload = {
-          id: sigKeyShort, signalId: sig.id, symbol: inst.symbol, strategyId: stratKey,
+          id: sigKeyShort, signalId: sig.id, canonicalSignalKey: canonicalEvtId, symbol: inst.symbol, strategyId: stratKey,
           direction: sig.direction, tier: sig.tier || 'NORMAL', strength: sig.quality?.label || '',
           setup: sig.setup || '', entryTimeframe: sig.entryTimeframe || '',
           isHeroZero: Boolean(sig.isHeroZero), isExpiryTrade: isExpToday,
@@ -1895,6 +1916,9 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
           optEntry: gkPreview?.ltp || null, optSL: gkPreview?.optSL || null, optT1: gkPreview?.optT1 || null, optT2: gkPreview?.optT2 || null, optT3: gkPreview?.optT3 || null,
           delta: gkPreview?.delta ?? null, gamma: gkPreview?.gamma ?? null, theta: gkPreview?.theta ?? null, iv: gkPreview?.iv ?? null
         };
+        const finalTgHtml = (!chaseCheck.ok && allowAutoExec && !alreadyDone)
+          ? `${formatted.telegramHtml}\n⚠️ <i>Auto-Exec Skipped (${chaseCheck.reason}) — tap Execute Now only if setup still valid</i>`
+          : formatted.telegramHtml;
         const sigButtons = !willAutoNow
           ? { inline_keyboard: [[{ text: '✅ Execute Now', callback_data: `exec:${sigKeyShort}` }, { text: '⏭️ Skip', callback_data: `skip:${sigKeyShort}` }]] }
           : null;
@@ -1903,8 +1927,8 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
             eventId: canonicalEvtId,
             type: sig.tier === 'STRONG' ? 'STRONG_SIGNAL' : 'NEW_SIGNAL',
             title: formatted.title,
-            body: formatted.body,
-            telegramHtml: formatted.telegramHtml,
+            body: !chaseCheck.ok && allowAutoExec ? `${formatted.body} · Auto-Exec Skipped (${chaseCheck.code})` : formatted.body,
+            telegramHtml: finalTgHtml,
             replyMarkup: sigButtons,
             pendingSignal: pendingSigPayload
           })
@@ -1912,8 +1936,8 @@ async function notifyAndAutoExecuteSignals(inst, stRes, { allowAutoExec = false 
       }
     }
 
-    if (allowAutoExec && !ex.automationPaused && thetaShieldAllows) {
-      tasks.push(runInstantExecForSignal(sig));
+    if (allowAutoExec && !ex.automationPaused && thetaShieldAllows && !alreadyDone && chaseCheck.ok) {
+      tasks.push(runInstantExecForSignal(sig, liveSpotNow));
     }
 
     if (tasks.length) {
@@ -1928,6 +1952,17 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
     renderAll();
     return;
   }
+  if (_fetchInFlightBySym.has(symbol)) {
+    return _fetchInFlightBySym.get(symbol);
+  }
+  const job = _fetchInstrumentDataImpl(symbol, silent, fromAutoPoll).finally(() => {
+    _fetchInFlightBySym.delete(symbol);
+  });
+  _fetchInFlightBySym.set(symbol, job);
+  return job;
+}
+
+async function _fetchInstrumentDataImpl(symbol, silent = false, fromAutoPoll = false) {
 
   const inst = getInstrumentBySymbol(symbol);
   if (!inst || (!inst.yahoo && !inst.upstoxKey)) {
@@ -2077,7 +2112,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.7.0 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.7.1 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -2584,7 +2619,8 @@ function renderCloudStatusText() {
     return;
   }
   const acts = Array.isArray(s.actions) && s.actions.length ? ` · Actions: ${s.actions.join(' | ')}` : '';
-  box.textContent = `Last Cloud Run: ${s.istTime || fmtISTTime(s.ranAt)} (${fmtRelativeAge(s.ranAt)}) · Open Monitored: ${s.monitoredOpenTrades ?? 0} · Symbols: ${(s.evaluatedSymbols || []).join(', ') || '--'}${acts}${s.note ? ' · ' + s.note : ''}`;
+  const wdTxt = s.watchdogTicks ? ` · 5s Watchdog: ${s.watchdogTicks} ticks${s.watchdogExits ? ` (${s.watchdogExits} exit)` : ''}` : '';
+  box.textContent = `Last Cloud Run: ${s.istTime || fmtISTTime(s.ranAt)} (${fmtRelativeAge(s.ranAt)}) · Open Monitored: ${s.monitoredOpenTrades ?? 0}${wdTxt} · Symbols: ${(s.evaluatedSymbols || []).join(', ') || '--'}${acts}${s.note ? ' · ' + s.note : ''}`;
 }
 
 /**
@@ -5873,7 +5909,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.7.0) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.7.1) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5886,7 +5922,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.7.0 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.7.1 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -6680,7 +6716,7 @@ function renderBacktestPage() {
 }
 
 // ---------- PAGE 7: STRATEGY CENTRE ----------
-// ---------- Lazy-Loaded Strategy-Wise Visual Chart & SL/TP Boxes (v4.7.0 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Strategy-Wise Visual Chart & SL/TP Boxes (v4.7.1 — 0KB Initial Boot Cost!) ----------
 let _stratChartMod = null;
 async function loadStrategyChartModule() {
   if (!_stratChartMod) _stratChartMod = await import('./strategy-chart.js');
@@ -7370,7 +7406,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.7.0)',
+    'Complete Operations & User Manual (v4.7.1)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7380,7 +7416,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.7.0.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.7.1.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -7547,12 +7583,12 @@ function scheduleNextQuoteTick() {
 let lastBoundaryMinuteKey = '';
 let candlePollInFlight = false;
 
-async function runCandleBoundarySync() {
+async function runCandleBoundarySync(allowLagRetry = false) {
   if (candlePollInFlight || isDemoActive() || document.visibilityState !== 'visible' || execEngine.automationPaused || !isAutoPollPermittedNow()) return;
   candlePollInFlight = true;
+  let needFastLagRetry = false;
   try {
     const syms = Array.from(new Set([state.activeSymbol, ...(uiPrefs.tradingInstruments || [])])).filter(Boolean);
-    // Pre-warm TradeList Option Chains in parallel with candle fetch so signals execute & notify INSTANTLY (<1s)!
     const chainWarmTasks = (uiPrefs.tradingInstruments || []).map((s) => {
       const ch = state.optionChainsBySymbol.get(s);
       if (!ch || !ch.isLiveBrokerData || (Date.now() - (ch.fetchedAt || 0)) >= 20000) {
@@ -7563,8 +7599,27 @@ async function runCandleBoundarySync() {
     await Promise.allSettled([...syms.map((s) => fetchInstrumentData(s, true, true)), ...chainWarmTasks]);
     renderAll();
     if (state.activePage === 'dashboard') syncMainChart(false);
+
+    // Check if the just-closed 5m bar was missed due to a 1-2s Upstox V3 publish lag; if so, retry ONCE 3s later!
+    if (allowLagRetry) {
+      const nowMs = Date.now();
+      const ist = new Date(nowMs + 19800000);
+      if (ist.getUTCMinutes() % 5 === 0 && ist.getUTCSeconds() <= 10) {
+        const expectedClosed5mTs = Math.floor(nowMs / 300000) * 300000 - 300000;
+        const activePack = state.barsBySymbol.get(state.activeSymbol);
+        const latest5m = activePack?.bars5m?.[activePack.bars5m.length - 1];
+        if (latest5m && latest5m.time < expectedClosed5mTs) {
+          needFastLagRetry = true;
+        }
+      }
+    }
   } catch (_) {}
-  finally { candlePollInFlight = false; }
+  finally {
+    candlePollInFlight = false;
+    if (needFastLagRetry) {
+      setTimeout(() => runCandleBoundarySync(false), 3000);
+    }
+  }
 }
 
 function configurePolling() {
@@ -7593,7 +7648,7 @@ function configurePolling() {
       if ((is5mBoundary || is1mOrbBoundary) && lastBoundaryMinuteKey !== minKey) {
         lastBoundaryMinuteKey = minKey;
         lastFallbackAt = now;
-        runCandleBoundarySync();
+        runCandleBoundarySync(true);
       } else if ((now - lastFallbackAt) >= 25000) {
         lastFallbackAt = now;
         runCandleBoundarySync();
@@ -8384,7 +8439,7 @@ function updateChartScheduleBadge() {
 
 
 
-// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.7.0) ----------
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.7.1) ----------
 function renderExpiryCtsVwapPill() {
   const pill = document.getElementById('dash-ctsvwap-pill');
   if (!pill) return;
@@ -8559,7 +8614,7 @@ document.getElementById('btn-focus-mode')?.addEventListener('click', () => {
   showToast({ type: 'NEW_SIGNAL', title: uiPrefs.mobileFocusMode ? 'Focus Mode ON' : 'Focus Mode OFF', body: uiPrefs.mobileFocusMode ? 'Header slimmed for maximum chart & trade visibility.' : 'Full header restored.' });
 });
 
-['cfg-plock-on', 'cfg-plock-trig', 'cfg-plock-floor', 'cfg-cd-losses', 'cfg-cd-mins', 'cfg-manual-t3', 'cfg-spread-guard', 'cfg-spread-maxpct', 'cfg-limit-buf'].forEach((id) => {
+['cfg-plock-on', 'cfg-plock-trig', 'cfg-plock-floor', 'cfg-cd-losses', 'cfg-cd-mins', 'cfg-manual-t3', 'cfg-spread-guard', 'cfg-spread-maxpct', 'cfg-limit-buf', 'cfg-chase-sec5m', 'cfg-chase-sec1m', 'cfg-chase-t1pct'].forEach((id) => {
   document.getElementById(id)?.addEventListener('change', () => {
     const patch = {
       profitLockEnabled: Boolean(document.getElementById('cfg-plock-on')?.checked),
@@ -8570,7 +8625,10 @@ document.getElementById('btn-focus-mode')?.addEventListener('click', () => {
       manualT3Book: Boolean(document.getElementById('cfg-manual-t3')?.checked),
       spreadGuardEnabled: Boolean(document.getElementById('cfg-spread-guard')?.checked),
       maxSpreadPct: Math.max(0.5, Math.min(10, Number(document.getElementById('cfg-spread-maxpct')?.value) || 2.5)),
-      smartLimitBufferINR: Math.max(0.1, Math.min(5, Number(document.getElementById('cfg-limit-buf')?.value) || 0.5))
+      smartLimitBufferINR: Math.max(0.1, Math.min(5, Number(document.getElementById('cfg-limit-buf')?.value) || 0.5)),
+      autoExecMaxAgeSec5m: Math.max(15, Math.min(180, Number(document.getElementById('cfg-chase-sec5m')?.value) || 45)),
+      autoExecMaxAgeSec1m: Math.max(10, Math.min(90, Number(document.getElementById('cfg-chase-sec1m')?.value) || 25)),
+      maxChaseT1Pct: Math.max(15, Math.min(75, Number(document.getElementById('cfg-chase-t1pct')?.value) || 35))
     };
     Object.assign(execEngine.riskCfg, patch);
     Object.assign(liveExecEngine.riskCfg, patch);
@@ -8993,7 +9051,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.7.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.7.1 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

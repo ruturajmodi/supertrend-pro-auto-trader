@@ -556,7 +556,18 @@ const stCap = buildStrategyChartTelegramCaption({
 });
 assert.ok(stCap.includes('NIFTY') && stCap.includes('ORB') && stCap.includes('SL → T3'), 'Strategy chart caption must summarize signals, net ₹ & SL->T3 boxes');
 
-console.log('ALL v4.7.0 REDESIGN TESTS PASSED');
+// 39. Verify v4.7.1 Canonical 1-Signal-1-Trade Key & Dual Anti-Chase Gate (45s/25s + 35% T1 + 65% SL Drift + 6% Opt Spike)
+const nowT = Date.now();
+const freshSig = { id: 'NIFTY_1_LONG_PB', strategyId: 'SUPERTREND_PRO_V2', entryTimeframe: '5m', instrument: 'NIFTY', direction: 'LONG', timestamp: nowT - 305000, signalCloseTime: nowT - 5000, entry: 25300, sl: 25260, t1: 25340 };
+assert.equal(canonicalSignalKey(freshSig), `SIG_NIFTY_SUPERTREND_PRO_V2_LONG_${freshSig.timestamp}`, 'Canonical signal key must be deterministic across Browser & Cloud');
+assert.equal(evaluateAntiChaseGuard({ signal: freshSig, liveSpot: 25308, nowMs: nowT }).ok, true, 'Fresh 5s signal at +20% of T1 must pass Anti-Chase Gate');
+assert.equal(evaluateAntiChaseGuard({ signal: freshSig, liveSpot: 25318, nowMs: nowT }).ok, false, 'Spot chased +45% of T1 must be blocked by Chase Guard');
+assert.equal(evaluateAntiChaseGuard({ signal: freshSig, liveSpot: 25270, nowMs: nowT }).ok, false, 'Spot drifted 75% toward SL must be blocked by SL-Invalidation Guard');
+assert.equal(evaluateAntiChaseGuard({ signal: freshSig, liveSpot: 25302, nowMs: nowT + 60000 }).ok, false, '65s late signal (>45s cutoff) must be blocked');
+assert.equal(evaluateAntiChaseGuard({ signal: freshSig, liveSpot: 25302, liveOptPx: 112, refOptPx: 100, nowMs: nowT }).ok, false, '+12% option premium spike (>6% cap) must be blocked');
+
+console.log('ALL v4.7.1 REDESIGN TESTS PASSED');
+
 
 
 

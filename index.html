@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.7.0" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.7.0" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.7.1" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.7.1" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.7.0) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.7.1) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.7.0</div>
+        <div class="splash-sub">AUTO TRADER · v4.7.1</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -215,7 +215,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.7.0</span>
+          <span class="num">v4.7.1</span>
         </div>
       </div>
     </aside>
@@ -981,7 +981,7 @@
           <div class="panel" style="margin:0;">
             <div class="panel-hdr">
               <span class="panel-title">Time-of-Day &amp; Strength Performance Heatmap</span>
-              <span class="badge b-accent" style="font-size:10px;">v4.7.0 Pro Journal</span>
+              <span class="badge b-accent" style="font-size:10px;">v4.7.1 Pro Journal</span>
             </div>
             <div id="ledger-journal-heatmaps"></div>
           </div>
@@ -1833,7 +1833,7 @@
               <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--bull);">
                 <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
                   <strong style="font-size:12px;">🛡️ Smart Risk &amp; Execution Protection Guards (Browser + Cloud 24×7)</strong>
-                  <span class="badge b-bull" style="font-size:10px;">v4.7.0 · 0ms Overhead</span>
+                  <span class="badge b-bull" style="font-size:10px;">v4.7.1 · 0ms Overhead</span>
                 </div>
                 <div class="grid-3" style="gap:8px;margin-bottom:8px;">
                   <div style="display:flex;align-items:flex-end;">
@@ -1881,6 +1881,20 @@
                   <div>
                     <label class="field-lbl">Smart Limit Buffer (₹)</label>
                     <input id="cfg-limit-buf" type="number" min="0.1" max="5" step="0.1" value="0.5" class="inp inp-sm num" />
+                  </div>
+                </div>
+                <div class="grid-3" style="gap:8px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-subtle);">
+                  <div>
+                    <label class="field-lbl">Auto-Exec Cutoff (5m Sec)</label>
+                    <input id="cfg-chase-sec5m" type="number" min="15" max="180" step="5" value="45" class="inp inp-sm num" title="Auto-execute 5m signals ONLY within N seconds of candle close" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Auto-Exec Cutoff (1m ORB Sec)</label>
+                    <input id="cfg-chase-sec1m" type="number" min="10" max="90" step="5" value="25" class="inp inp-sm num" title="Auto-execute 1m ORB signals ONLY within N seconds of candle close" />
+                  </div>
+                  <div>
+                    <label class="field-lbl">Max Spot Chase (% of T1)</label>
+                    <input id="cfg-chase-t1pct" type="number" min="15" max="75" step="5" value="35" class="inp inp-sm num" title="Abort auto-entry if Spot already moved > N% toward T1 (prevents buying inflated option premiums)" />
                   </div>
                 </div>
               </div>
@@ -2328,6 +2342,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.7.0"></script>
+  <script type="module" src="./js/app.js?v=4.7.1"></script>
 </body>
 </html>

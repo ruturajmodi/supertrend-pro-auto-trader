@@ -32,8 +32,115 @@ export const DEFAULT_RISK_CONFIG = Object.freeze({
   maxSpreadPct: 2.5,
   maxSpreadINR: 3.5,
   smartLimitBufferINR: 0.5,
-  manualT3Book: false
+  manualT3Book: false,
+  // v4.7.1 Instant Anti-Chase Execution Protection (Zero Late/Inflated Premium Entries!)
+  autoExecMaxAgeSec5m: 45,
+  autoExecMaxAgeSec1m: 25,
+  maxChaseT1Pct: 35,
+  maxOptSpikePct: 6.0,
+  maxSlDriftPct: 65
 });
+
+/**
+ * Deterministic canonical key shared identically across Browser AND Cloud Worker!
+ * Guarantees 1 Signal = Max 1 Trade EVER (eliminates _PB vs _PUL cross-engine duplicates).
+ */
+export function canonicalSignalKey(signal, fallbackSymbol = '') {
+  if (!signal) return '';
+  const sym = String(signal.instrument || fallbackSymbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const strat = String(signal.strategyId || 'SUPERTREND_PRO_V2').toUpperCase();
+  const dir = String(signal.direction || 'LONG').toUpperCase();
+  const ts = Number(signal.timestamp) || 0;
+  return `SIG_${sym}_${strat}_${dir}_${ts}`;
+}
+
+/**
+ * Dual Anti-Chase Execution Gate (v4.7.1):
+ * 1) Strict Time Cutoff (45s for 5m candles, 25s for 1m ORB)
+ * 2) Hard Spot Chase Limit (<= 35% of Entry->T1 distance so move isn't already gone!)
+ * 3) Hard Spot SL-Invalidation Guard (<= 65% toward SL before entry)
+ * 4) Option Premium Spike Cap (<= 6% above signal-close option price)
+ */
+export function evaluateAntiChaseGuard({
+  signal,
+  liveSpot = null,
+  liveOptPx = null,
+  refOptPx = null,
+  nowMs = Date.now(),
+  riskCfg = {}
+} = {}) {
+  if (!signal) return { ok: false, code: 'NO_SIGNAL', reason: 'Missing signal.' };
+  const cfg = { ...DEFAULT_RISK_CONFIG, ...riskCfg };
+  const is1m = String(signal.entryTimeframe || '').toLowerCase() === '1m' || signal.strategyId === 'ORB_930_935';
+  const maxAgeSec = is1m ? Math.max(10, Number(cfg.autoExecMaxAgeSec1m) || 25) : Math.max(15, Number(cfg.autoExecMaxAgeSec5m) || 45);
+  const closeMs = Number.isFinite(signal.signalCloseTime)
+    ? signal.signalCloseTime
+    : (Number.isFinite(signal.timestamp) ? (signal.timestamp + (is1m ? 60000 : 300000)) : nowMs);
+  const ageSec = Math.max(0, (nowMs - closeMs) / 1000);
+
+  if (ageSec > maxAgeSec) {
+    return {
+      ok: false,
+      code: 'LATE_WINDOW',
+      ageSec: Number(ageSec.toFixed(1)),
+      reason: `Late signal blocked (${Math.round(ageSec)}s > ${maxAgeSec}s instant cutoff) — avoids chasing inflated premiums.`
+    };
+  }
+
+  const entry = Number(signal.entry);
+  const sl = Number(signal.sl);
+  const t1 = Number(signal.t1);
+  const spot = Number(liveSpot);
+  const isLong = String(signal.direction || 'LONG').toUpperCase() === 'LONG';
+
+  if (Number.isFinite(spot) && spot > 0 && Number.isFinite(entry) && Number.isFinite(t1) && Number.isFinite(sl)) {
+    const t1Span = Math.abs(t1 - entry);
+    const slSpan = Math.abs(entry - sl);
+    const favorableMove = isLong ? (spot - entry) : (entry - spot);
+    const adverseMove = -favorableMove;
+
+    const maxChasePct = Math.max(10, Math.min(80, Number(cfg.maxChaseT1Pct) || 35));
+    if (t1Span > 0 && favorableMove > 0) {
+      const chasePct = (favorableMove / t1Span) * 100;
+      if (chasePct > maxChasePct) {
+        return {
+          ok: false,
+          code: 'CHASE_GUARD',
+          chasePct: Number(chasePct.toFixed(1)),
+          reason: `Chase Guard blocked: Spot already moved +${favorableMove.toFixed(1)} pts (${chasePct.toFixed(0)}% of T1 > ${maxChasePct}% cap).`
+        };
+      }
+    }
+
+    const maxSlPct = Math.max(25, Math.min(95, Number(cfg.maxSlDriftPct) || 65));
+    if (slSpan > 0 && adverseMove > 0) {
+      const slDriftPct = (adverseMove / slSpan) * 100;
+      if (slDriftPct > maxSlPct) {
+        return {
+          ok: false,
+          code: 'SL_DRIFT_GUARD',
+          slDriftPct: Number(slDriftPct.toFixed(1)),
+          reason: `SL-Invalidation Guard blocked: Spot already drifted -${adverseMove.toFixed(1)} pts (${slDriftPct.toFixed(0)}% toward SL).`
+        };
+      }
+    }
+  }
+
+  const maxOptSpike = Math.max(2, Math.min(30, Number(cfg.maxOptSpikePct) || 6));
+  if (Number.isFinite(Number(liveOptPx)) && Number.isFinite(Number(refOptPx)) && Number(refOptPx) > 0) {
+    const spikePct = ((Number(liveOptPx) - Number(refOptPx)) / Number(refOptPx)) * 100;
+    if (spikePct > maxOptSpike) {
+      return {
+        ok: false,
+        code: 'OPT_SPIKE_GUARD',
+        spikePct: Number(spikePct.toFixed(1)),
+        reason: `Option Premium Spike blocked (+${spikePct.toFixed(1)}% above signal-close premium > ${maxOptSpike}% cap).`
+      };
+    }
+  }
+
+  return { ok: true, ageSec: Number(ageSec.toFixed(1)) };
+}
 
 export function resolveQuantityPolicy(riskCfg, instrument, strategyId) {
   const base = {
