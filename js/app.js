@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.6.2)
+// js/app.js — Institutional Workstation Controller (v4.6.3)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -2077,7 +2077,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.2 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.3 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -5871,7 +5871,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.2) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.3) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5884,7 +5884,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.2 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.3 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -7160,7 +7160,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.6.2)',
+    'Complete Operations & User Manual (v4.6.3)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7170,7 +7170,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.2.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.3.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8172,7 +8172,7 @@ function updateChartScheduleBadge() {
 
 
 
-// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.2) ----------
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.3) ----------
 function renderExpiryCtsVwapPill() {
   const pill = document.getElementById('dash-ctsvwap-pill');
   if (!pill) return;
@@ -8587,9 +8587,17 @@ async function buildChartDataForSymbol(symbol, phase = 'PRE') {
   if (!bars5m.length) return null;
 
   const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const todayIST = getDayIST(Date.now());
   const unique5mDays = Array.from(new Set(bars5m.map((b) => getDayIST(b.time)))).sort();
-  const latest5mDay = unique5mDays[unique5mDays.length - 1] || '';
-  const session5m = latest5mDay ? bars5m.filter((b) => getDayIST(b.time) === latest5mDay) : bars5m.slice(-78);
+  let chosenDay = unique5mDays[unique5mDays.length - 1] || '';
+  if (!isPost && chosenDay === todayIST) {
+    const tBars = bars5m.filter((b) => getDayIST(b.time) === todayIST);
+    if (tBars.length < 65 && unique5mDays.length >= 2) chosenDay = unique5mDays[unique5mDays.length - 2];
+  } else if (isPost && chosenDay) {
+    const lBars = bars5m.filter((b) => getDayIST(b.time) === chosenDay);
+    if (lBars.length < 3 && unique5mDays.length >= 2) chosenDay = unique5mDays[unique5mDays.length - 2];
+  }
+  const session5m = chosenDay ? bars5m.filter((b) => getDayIST(b.time) === chosenDay) : bars5m.slice(-75);
 
   const q = state.marketQuotes.get(symbol);
   const lastSpot = q?.ltp ?? session5m[session5m.length - 1]?.close ?? barsPack?.ltp ?? null;
@@ -8598,10 +8606,9 @@ async function buildChartDataForSymbol(symbol, phase = 'PRE') {
   let prevClose = q?.prevClose ?? snap?.cleanLevels?.raw?.prevClose ?? null;
   let dailyATR = snap?.dailyATR ?? state.dailyATR ?? null;
 
-  // For POST-MARKET review of `latest5mDay`, strictly recompute the Clean Levels from the daily bar
-  // COMPLETED BEFORE `latest5mDay` (+ session Open) so we audit the exact levels traders had BEFORE market open!
-  if (isPost && dailyBars.length >= 2 && latest5mDay) {
-    const strictlyBefore = dailyBars.filter((d) => getDayIST(d.time) < latest5mDay);
+  if (isPost && dailyBars.length >= 2 && chosenDay) {
+    // POST-MARKET: strictly lock levels from the completed daily bar BEFORE `chosenDay` (+ session Open)
+    const strictlyBefore = dailyBars.filter((d) => getDayIST(d.time) < chosenDay);
     const prevDaily = strictlyBefore.length ? strictlyBefore[strictlyBefore.length - 1] : dailyBars[dailyBars.length - 2];
     if (prevDaily) {
       const sessOpen = session5m[0]?.open ?? null;
@@ -8614,15 +8621,15 @@ async function buildChartDataForSymbol(symbol, phase = 'PRE') {
       }
     }
   } else if (!isPost && dailyBars.length >= 1) {
-    // For PRE-MARKET briefing of the upcoming session, lock levels from the latest completed daily bar!
-    const latestDaily = dailyBars[dailyBars.length - 1];
-    if (latestDaily) {
-      const preCL = computeCleanLevels(latestDaily, null, { levelDecimals: inst.levelDecimals ?? 0 });
+    // PRE-MARKET: strictly use the last COMPLETED daily bar (`selectCompletedDailyBar`) — never an incomplete live candle!
+    const completedDaily = selectCompletedDailyBar(dailyBars, Date.now()) || dailyBars[dailyBars.length - 1];
+    if (completedDaily) {
+      const preCL = computeCleanLevels(completedDaily, null, { levelDecimals: inst.levelDecimals ?? 0 });
       if (preCL?.levels?.length) {
         levels = preCL.levels;
-        prevClose = latestDaily.close;
-        dailyATR = computeDailyATR14(dailyBars, latestDaily.close);
-        playbook = buildIntradayPlaybook(levels, latestDaily.close, dailyATR, inst.precision ?? 2);
+        prevClose = completedDaily.close;
+        dailyATR = computeDailyATR14(dailyBars, completedDaily.close);
+        playbook = buildIntradayPlaybook(levels, completedDaily.close, dailyATR, inst.precision ?? 2);
       }
     }
   }
@@ -8633,15 +8640,16 @@ async function buildChartDataForSymbol(symbol, phase = 'PRE') {
     symbol: inst.symbol,
     name: inst.name,
     exchange: inst.exchange,
-    bars5m: session5m.length >= 8 ? session5m : bars5m.slice(-78),
+    bars5m: session5m,
     levels,
     playbook,
     spot: isPost ? (session5m[session5m.length - 1]?.close ?? lastSpot) : (lastSpot ?? prevClose),
     prevClose,
     dailyATR,
-    sessionDate: latest5mDay,
+    sessionDate: isPost ? chosenDay : todayIST,
     precision: inst.precision ?? 2,
-    mode: state.workspaceMode
+    mode: state.workspaceMode,
+    giftBrief: !isPost ? state.globalBrief : null
   };
 }
 
@@ -8773,7 +8781,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.2 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.3 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {

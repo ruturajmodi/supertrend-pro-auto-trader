@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.6.2):
+// Cloudflare Worker (Production v4.6.3):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -387,7 +387,11 @@ const _FONT5X7 = {
   '.': [0,0,0,0,0,12,12], ',': [0,0,0,0,0,4,8], ':': [0,12,12,0,12,12,0],
   '-': [0,0,0,31,0,0,0], '+': [0,4,4,31,4,4,0], '/': [1,2,4,4,8,16,0],
   '%': [25,26,4,4,11,19,0], '(': [2,4,8,8,8,4,2], ')': [8,4,2,2,2,4,8],
-  '|': [4,4,4,4,4,4,4], ' ': [0,0,0,0,0,0,0]
+  '|': [4,4,4,4,4,4,4], '>': [16,8,4,2,4,8,16], '<': [2,4,8,16,8,4,2],
+  '@': [14,17,23,21,23,16,14], '=': [0,0,31,0,31,0,0], '&': [12,18,20,8,21,18,13],
+  '*': [0,4,21,14,21,4,0], '!': [4,4,4,4,4,0,4], '?': [14,17,1,6,4,0,4],
+  '_': [0,0,0,0,0,0,31], '[': [14,8,8,8,8,8,14], ']': [14,2,2,2,2,2,14],
+  ' ': [0,0,0,0,0,0,0]
 };
 
 function _createCanvasBuf(W, H) {
@@ -589,56 +593,67 @@ function analyzeSessionLevelReactionsCloud(sessionBars = [], levels = [], dailyA
     if (!picked.some((p) => Math.abs(p.barIdx - ev.barIdx) < 4)) picked.push(ev);
   }
   picked.sort((a, b) => a.barIdx - b.barIdx);
+  const bounceCount = levelStats.reduce((s, x) => s + x.bounces, 0);
+  const rejectCount = levelStats.reduce((s, x) => s + x.rejections, 0);
+  const breakCount = levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0);
+  const totR = bounceCount + rejectCount + breakCount;
+  const respectPct = totR > 0 ? Math.round(((bounceCount + rejectCount) / totR) * 100) : 0;
   return {
     events: picked,
     levelStats,
     testedCount: levelStats.filter((x) => x.touches > 0).length,
-    bounceCount: levelStats.reduce((s, x) => s + x.bounces, 0),
-    rejectCount: levelStats.reduce((s, x) => s + x.rejections, 0),
-    breakCount: levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0)
+    bounceCount,
+    rejectCount,
+    breakCount,
+    respectPct
   };
 }
 
-async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null }) {
+async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', dateStr = '', bars5m = [], levels = [], prevClose = 0, dailyATR = 150, analysis = null, giftBrief = null }) {
   const isPost = phase === 'POST';
-  const W = 900, H = 1380;
+  const W = 900, H = 1400;
   const g = _createCanvasBuf(W, H);
 
   g.fillRect(0, 0, W, H, 255, 255, 255, 255);
   g.strokeRect(8, 8, W - 16, H - 16, 203, 213, 225, 255);
   g.fillRect(10, 10, W - 20, 8, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
 
-  const hX = 20, hY = 26, hW = W - 40, hH = 114;
+  const hX = 20, hY = 26, hW = W - 40, hH = 118;
   g.fillRect(hX, hY, hW, hH, 248, 250, 252, 255);
   g.strokeRect(hX, hY, hW, hH, 226, 232, 240, 255);
 
-  const plotBars = bars5m.slice(-78);
-  const nBars = Math.max(1, plotBars.length);
-  const lastB = plotBars[plotBars.length - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
+  const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+  const plotBars = (bars5m || []).filter((b) => b && Number.isFinite(b.open) && Number.isFinite(b.close)).slice(0, 78);
+  const nBars = plotBars.length;
+  const lastB = plotBars[nBars - 1] || { open: prevClose, high: prevClose, low: prevClose, close: prevClose };
   const firstB = plotBars[0] || lastB;
-  const dayHigh = plotBars.length ? Math.max(...plotBars.map((b) => b.high)) : lastB.close;
-  const dayLow = plotBars.length ? Math.min(...plotBars.map((b) => b.low)) : lastB.close;
+  const dayHigh = nBars ? Math.max(...plotBars.map((b) => b.high)) : lastB.close;
+  const dayLow = nBars ? Math.min(...plotBars.map((b) => b.low)) : lastB.close;
   const chg = lastB.close - (prevClose || firstB.open);
   const chgPct = (prevClose || firstB.open) > 0 ? (chg / (prevClose || firstB.open)) * 100 : 0;
 
-  const badgeTxt = isPost ? 'POST-MARKET | HOW LEVELS WORKED' : 'PRE-MARKET | GAMEPLAN & LEVELS';
-  g.fillRect(hX + 12, hY + 10, isPost ? 245 : 235, 22, isPost ? 220 : 224, isPost ? 252 : 242, isPost ? 231 : 254, 255);
-  g.strokeRect(hX + 12, hY + 10, isPost ? 245 : 235, 22, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
+  const badgeTxt = isPost ? 'POST-MARKET | HOW LEVELS WORKED' : 'PRE-MARKET | LEVELS FOR TODAY';
+  g.fillRect(hX + 12, hY + 10, isPost ? 245 : 228, 22, isPost ? 220 : 224, isPost ? 252 : 242, isPost ? 231 : 254, 255);
+  g.strokeRect(hX + 12, hY + 10, isPost ? 245 : 228, 22, isPost ? 16 : 2, isPost ? 185 : 132, isPost ? 129 : 199, 255);
   g.drawText(badgeTxt, hX + 20, hY + 17, isPost ? 4 : 3, isPost ? 120 : 105, isPost ? 87 : 161, 1, 'left');
-  g.drawText(`${dateStr} | ALL ${plotBars.length} (5M)`, hX + hW - 14, hY + 17, 100, 116, 139, 1, 'right');
+  g.drawText(`${dateStr} | ${isPost ? 'ALL' : 'PREV'} ${nBars}/75 (5M)`, hX + hW - 14, hY + 17, 100, 116, 139, 1, 'right');
 
-  g.drawText(`${symbol}  (5M)`, hX + 14, hY + 42, 15, 23, 42, 2, 'left');
+  g.drawText(`${symbol}  (5M)`, hX + 14, hY + 44, 15, 23, 42, 2, 'left');
   const pxRight = isPost
     ? `${Math.round(lastB.close)}  ${chg >= 0 ? '+' : ''}${Math.round(chg)} (${chg >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
     : `PDC ${Math.round(prevClose || lastB.close)}  |  ATR ${Math.round(dailyATR)}`;
-  g.drawText(pxRight, hX + hW - 14, hY + 42, isPost ? (chg >= 0 ? 5 : 220) : 3, isPost ? (chg >= 0 ? 150 : 38) : 105, isPost ? (chg >= 0 ? 105 : 38) : 161, 2, 'right');
+  g.drawText(pxRight, hX + hW - 14, hY + 44, isPost ? (chg >= 0 ? 5 : 220) : 3, isPost ? (chg >= 0 ? 150 : 38) : 105, isPost ? (chg >= 0 ? 105 : 38) : 161, 2, 'right');
 
+  const giftPart = (!isPost && giftBrief?.ok && giftBrief?.giftNifty && Number.isFinite(giftBrief.giftNifty.ltp))
+    ? `  |  GIFT ${Math.round(giftBrief.giftNifty.ltp)} (${giftBrief.gapPts >= 0 ? '+' : ''}${giftBrief.gapPts} ${giftBrief.gapTag})`
+    : '  |  EMA8 / EMA13 / VWAP / VOL';
   const kpiStr = isPost && analysis
-    ? `O ${Math.round(firstB.open)} H ${Math.round(dayHigh)} L ${Math.round(dayLow)} C ${Math.round(lastB.close)}  |  TESTED ${analysis.testedCount}/6  BOUNCE:${analysis.bounceCount} REJECT:${analysis.rejectCount} BREAK:${analysis.breakCount}`
-    : `6 LOCKED CLEAN LEVELS  |  SL BUF +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS  |  EMA8 / EMA13 / VWAP / VOL`;
-  g.drawText(kpiStr, hX + 14, hY + 84, 71, 85, 105, 1, 'left');
+    ? `O ${Math.round(firstB.open)} H ${Math.round(dayHigh)} L ${Math.round(dayLow)} C ${Math.round(lastB.close)} | TESTED ${analysis.testedCount}/6${analysis.respectPct ? ` (${analysis.respectPct}% RESP)` : ''} BNC:${analysis.bounceCount} REJ:${analysis.rejectCount} BRK:${analysis.breakCount}`
+    : `6 LOCKED LEVELS  |  SL BUF +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS${giftPart}`;
+  g.drawText(kpiStr, hX + 14, hY + 88, 71, 85, 105, 1, 'left');
 
-  const pX = 20, pY = hY + hH + 12, axisW = 148, pW = W - 40 - axisW, pH = 920;
+  // Main Chart Plot (Fixed 75-slot 09:15-15:30 IST grid + Futures Volume pane!)
+  const pX = 20, pY = hY + hH + 12, axisW = 148, pW = W - 40 - axisW, pH = 930;
   const volH = 110, priceH = pH - volH - 12;
   g.fillRect(pX, pY, pW, pH, 255, 255, 255, 255);
   g.strokeRect(pX, pY, pW, pH, 203, 213, 225, 255);
@@ -649,7 +664,7 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   if (prevClose > 0) allP.push(prevClose);
   let minP = Math.min(...allP), maxP = Math.max(...allP);
   if (!Number.isFinite(minP) || maxP <= minP) { minP = (prevClose || 25000) - 100; maxP = (prevClose || 25000) + 100; }
-  const pad = (maxP - minP) * 0.06;
+  const pad = (maxP - minP) * 0.065;
   minP -= pad; maxP += pad;
   const yOf = (p) => pY + 14 + ((maxP - p) / (maxP - minP)) * (priceH - 22);
 
@@ -657,46 +672,86 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
   const volTop = pY + priceH + 6;
   g.hLine(pX + 1, pX + pW - 1, volTop, 216, 224, 234, 255, 0);
 
-  const candleWArea = isPost ? (pW - 22) : Math.round((pW - 22) * 0.80);
-  const leftPad = 10, stepX = candleWArea / nBars;
-  const xOf = (i) => pX + leftPad + (i + 0.5) * stepX;
+  const TOTAL_SLOTS = 75;
+  const candleWArea = isPost ? (pW - 22) : Math.round((pW - 22) * 0.79);
+  const leftPad = 10, stepX = candleWArea / TOTAL_SLOTS;
+  const xOfSlot = (slot) => pX + leftPad + (slot + 0.5) * stepX;
+  const barSlots = plotBars.map((b, idx) => {
+    const mins = getMinIST(b.time);
+    return (mins >= 550 && mins <= 940) ? Math.max(0, Math.min(74, Math.floor((mins - 555) / 5))) : Math.max(0, Math.min(74, idx));
+  });
+  const xOfBar = (i) => xOfSlot(barSlots[i] ?? i);
 
-  const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
-  for (let i = 0; i < nBars; i++) {
-    const m = getMinIST(plotBars[i].time);
-    if (i === 0 || (m % 60 === 15)) {
-      const vx = Math.round(xOf(i));
-      g.vLine(vx, pY + 1, pY + pH - 1, 238, 243, 249, 255, 0);
-      const di = new Date(plotBars[i].time + 19800000);
-      g.drawText(`${String(di.getUTCHours()).padStart(2, '0')}:${String(di.getUTCMinutes()).padStart(2, '0')}`, vx, pY + pH + 8, 100, 116, 139, 1, 'center');
-    }
+  // Exact fixed hourly gridlines & x-axis labels (09:15..15:15 IST)
+  const HOUR_MARKS = [[0, '09:15'], [12, '10:15'], [24, '11:15'], [36, '12:15'], [48, '13:15'], [60, '14:15'], [72, '15:15']];
+  for (const [slot, lbl] of HOUR_MARKS) {
+    const vx = Math.round(xOfSlot(slot));
+    g.vLine(vx, pY + 1, pY + pH - 1, 238, 243, 249, 255, 0);
+    g.drawText(lbl, vx, pY + pH + 8, 100, 116, 139, 1, 'center');
   }
 
+  const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
+  const resL = levels.filter((x) => x.price >= dividerRef);
+  const supL = levels.filter((x) => x.price < dividerRef);
+  const r1 = resL[resL.length - 1], r2 = resL[resL.length - 2], r3 = resL[0];
+  const s1 = supL[0], s2 = supL[1], s3 = supL[supL.length - 1];
+
+  // Pre-Market TODAY PLAN strip (with Chop Zone + BUY CE / BUY PE arrows!)
   if (!isPost) {
     const sx = pX + leftPad + candleWArea + 6;
     g.fillRect(sx, pY + 1, pW - (sx - pX) - 1, pH - 2, 224, 242, 254, 72);
+    if (r1 && s1 && r1.price > s1.price) {
+      const yCT = yOf(r1.price), yCB = yOf(s1.price);
+      g.fillRect(sx + 2, yCT, (pX + pW - sx) - 4, Math.max(4, yCB - yCT), 245, 158, 11, 22);
+      if (yCB - yCT > 28) g.drawText('CHOP ZONE', Math.round((sx + pX + pW) / 2), Math.round((yCT + yCB) / 2) - 3, 180, 83, 9, 1, 'center');
+    }
     g.vLine(sx, pY + 2, pY + pH - 2, 2, 132, 199, 220, 6);
     const midZ = Math.round((sx + pX + pW) / 2);
     g.fillRect(sx + 8, pY + 10, (pX + pW - sx) - 16, 20, 224, 242, 254, 255);
     g.strokeRect(sx + 8, pY + 10, (pX + pW - sx) - 16, 20, 2, 132, 199, 200);
     g.drawText('TODAY PLAN', midZ, pY + 16, 3, 105, 161, 1, 'center');
     g.drawText('TODAY', midZ, pY + pH + 8, 3, 105, 161, 1, 'center');
+
+    // Directional BUY CE (R1 -> R2) & BUY PE (S1 -> S2) arrows!
+    if (r1 && r2) {
+      const y1 = Math.round(yOf(r1.price) - 8), y2 = Math.round(yOf(r2.price) + 14);
+      if (y1 - y2 > 26) {
+        g.vLine(midZ, y2, y1, 5, 150, 105, 255, 0);
+        g.vLine(midZ + 1, y2, y1, 5, 150, 105, 255, 0);
+        g.drawDiamond(midZ, y2, 5, 5, 150, 105);
+        g.fillRect(midZ - 24, Math.round((y1 + y2) / 2) - 8, 48, 16, 209, 250, 229, 255);
+        g.strokeRect(midZ - 24, Math.round((y1 + y2) / 2) - 8, 48, 16, 5, 150, 105, 220);
+        g.drawText('BUY CE', midZ, Math.round((y1 + y2) / 2) - 3, 4, 120, 87, 1, 'center');
+      }
+    }
+    if (s1 && s2) {
+      const y1 = Math.round(yOf(s1.price) + 8), y2 = Math.round(yOf(s2.price) - 14);
+      if (y2 - y1 > 26) {
+        g.vLine(midZ, y1, y2, 220, 38, 38, 255, 0);
+        g.vLine(midZ + 1, y1, y2, 220, 38, 38, 255, 0);
+        g.drawDiamond(midZ, y2, 5, 220, 38, 38);
+        g.fillRect(midZ - 24, Math.round((y1 + y2) / 2) - 8, 48, 16, 254, 226, 226, 255);
+        g.strokeRect(midZ - 24, Math.round((y1 + y2) / 2) - 8, 48, 16, 220, 38, 38, 220);
+        g.drawText('BUY PE', midZ, Math.round((y1 + y2) / 2) - 3, 185, 28, 28, 1, 'center');
+      }
+    }
   }
 
-  if (isPost && nBars >= 6) {
+  // Post-Market ORB 09:30-09:35 Box
+  if (isPost && nBars >= 4) {
     const orbI = plotBars.findIndex((b) => getMinIST(b.time) === 570);
     if (orbI >= 0) {
-      const ob = plotBars[orbI], ox0 = Math.round(xOf(orbI) - stepX * 0.45), ow = Math.max(8, Math.round(stepX * 0.9));
+      const ob = plotBars[orbI], ox0 = Math.round(xOfBar(orbI) - stepX * 0.45), ow = Math.max(8, Math.round(stepX * 0.9));
       const yOh = Math.round(yOf(ob.high)), yOl = Math.round(yOf(ob.low));
       g.fillRect(ox0, yOh, ow, Math.max(4, yOl - yOh), 245, 158, 11, 52);
       g.strokeRect(ox0, yOh, ow, Math.max(4, yOl - yOh), 217, 119, 6, 210);
       g.hLine(ox0 + ow, pX + pW - 6, yOh, 217, 119, 6, 140, 4);
       g.hLine(ox0 + ow, pX + pW - 6, yOl, 217, 119, 6, 140, 4);
-      g.drawText('ORB', ox0 + 2, Math.max(pY + 6, yOh - 12), 180, 83, 9, 1, 'left');
+      g.drawText('ORB', ox0 + 2, Math.max(pY + 30, yOh - 12), 180, 83, 9, 1, 'left');
     }
   }
 
-  const dividerRef = isPost ? firstB.open : (prevClose || lastB.close);
+  // Translucent Clean Level Zones + Dashed Midlines + Collision-Free Right-Axis Tags
   const axisX = pX + pW + 8, tagW = axisW - 10;
   const axisTags = [];
   for (const lv of levels.slice(0, 6)) {
@@ -742,78 +797,113 @@ async function renderCloudLevelsChartPNG({ phase = 'PRE', symbol = 'NIFTY', date
     g.drawText(t.text, axisX + 6, t.y - 3, t.fg[0], t.fg[1], t.fg[2], 1, 'left');
   }
 
+  // Docked Futures Volume Pane
   const hasVol = plotBars.some((b) => (Number(b.volume) || 0) > 0);
   g.drawText(hasVol ? 'FUTURES VOL' : 'ACTIVITY', pX + 8, volTop + 6, 100, 116, 139, 1, 'left');
   const volVals = plotBars.map((b) => hasVol ? (Number(b.volume) || 0) : Math.max(1, b.high - b.low));
   const maxV = Math.max(1, ...volVals), vBW = Math.max(2, Math.floor(stepX * 0.62));
   for (let i = 0; i < nBars; i++) {
-    const xc = xOf(i), vh = Math.max(2, Math.round((volVals[i] / maxV) * (volH - 22))), bull = plotBars[i].close >= plotBars[i].open;
-    g.fillRect(xc - vBW / 2, pY + pH - 4 - vh, vBW, vh, bull ? 16 : 239, bull ? 185 : 68, bull ? 129 : 68, 110);
+    const xc = xOfBar(i), vh = Math.max(2, Math.round((volVals[i] / maxV) * (volH - 22))), bull = plotBars[i].close >= plotBars[i].open;
+    g.fillRect(xc - vBW / 2, pY + pH - 4 - vh, vBW, vh, bull ? 16 : 239, bull ? 185 : 68, bull ? 129 : 68, 115);
   }
 
-  const bodyW = Math.max(3, Math.min(9, Math.floor(stepX * 0.64)));
+  // ALL 75 5-Min Candlesticks!
+  const bodyW = Math.max(3, Math.min(8, Math.floor(stepX * 0.64)));
   for (let i = 0; i < nBars; i++) {
-    const b = plotBars[i], xc = Math.round(xOf(i)), bull = b.close >= b.open;
+    const b = plotBars[i], xc = Math.round(xOfBar(i)), bull = b.close >= b.open;
     const rC = bull ? 5 : 220, gC = bull ? 150 : 38, bC = bull ? 105 : 38;
     g.vLine(xc, yOf(b.high), yOf(b.low), rC, gC, bC, 255, 0);
     const yT = yOf(Math.max(b.open, b.close)), yB = yOf(Math.min(b.open, b.close));
     g.fillRect(xc - Math.floor(bodyW / 2), yT, bodyW, Math.max(2, yB - yT), rC, gC, bC, 255);
   }
 
-  const closes = plotBars.map((b) => b.close);
-  const calcE = (len) => { const k = 2 / (len + 1), out = []; let pv = closes[0]; for (const v of closes) { pv = v * k + pv * (1 - k); out.push(pv); } return out; };
-  const e8 = calcE(8), e13 = calcE(13), vw = []; let cpv = 0, cv = 0, ctp = 0;
-  for (let i = 0; i < nBars; i++) {
-    const b = plotBars[i], tp = (b.high + b.low + b.close) / 3, v = Number(b.volume) || 0;
-    if (v > 0) { cpv += tp * v; cv += v; }
-    ctp += tp;
-    vw.push(Number.isFinite(b.mappedVwap) && b.mappedVwap > 0 ? b.mappedVwap : (cv > 0 ? (cpv / cv) : (ctp / (i + 1))));
+  // Overlay EMA 8, EMA 13, Session VWAP
+  if (nBars >= 2) {
+    const closes = plotBars.map((b) => b.close);
+    const calcE = (len) => { const k = 2 / (len + 1), out = []; let pv = closes[0]; for (const v of closes) { pv = v * k + pv * (1 - k); out.push(pv); } return out; };
+    const e8 = calcE(8), e13 = calcE(13), vw = []; let cpv = 0, cv = 0, ctp = 0;
+    for (let i = 0; i < nBars; i++) {
+      const b = plotBars[i], tp = (b.high + b.low + b.close) / 3, v = Number(b.volume) || 0;
+      if (v > 0) { cpv += tp * v; cv += v; }
+      ctp += tp;
+      vw.push(Number.isFinite(b.mappedVwap) && b.mappedVwap > 0 ? b.mappedVwap : (cv > 0 ? (cpv / cv) : (ctp / (i + 1))));
+    }
+    const drawCurve = (arr, rC, gC, bC) => { for (let i = 1; i < arr.length; i++) g.drawLine(xOfBar(i - 1), yOf(arr[i - 1]), xOfBar(i), yOf(arr[i]), rC, gC, bC, 235); };
+    drawCurve(e13, 8, 145, 178); drawCurve(e8, 37, 99, 235); drawCurve(vw, 124, 58, 237);
   }
-  const drawCurve = (arr, rC, gC, bC) => { for (let i = 1; i < arr.length; i++) g.drawLine(xOf(i - 1), yOf(arr[i - 1]), xOf(i), yOf(arr[i]), rC, gC, bC, 235); };
-  drawCurve(e13, 8, 145, 178); drawCurve(e8, 37, 99, 235); drawCurve(vw, 124, 58, 237);
 
-  g.fillRect(pX + 40, pY + 8, 224, 18, 255, 255, 255, 235);
-  g.strokeRect(pX + 40, pY + 8, 224, 18, 226, 232, 240, 255);
+  // Post-Market Reaction Callout Pins directly on triggering 5m candles (staggered!)
+  if (isPost && analysis?.events?.length && nBars) {
+    const placed = [];
+    analysis.events.slice(0, 5).forEach((ev) => {
+      const idx = Math.max(0, Math.min(nBars - 1, Number(ev.barIdx) || 0));
+      const b = plotBars[idx];
+      if (!b) return;
+      const xp = Math.round(xOfBar(idx));
+      const isUp = ev.kind === 'REJECT' || ev.kind === 'BREAKOUT';
+      const yp = Math.round(yOf(isUp ? b.high : b.low));
+      const fg = ev.kind === 'BOUNCE' ? [4, 120, 87] : (ev.kind === 'REJECT' || ev.kind === 'BREAKDOWN') ? [185, 28, 28] : [3, 105, 161];
+      const bg = ev.kind === 'BOUNCE' ? [209, 250, 229] : (ev.kind === 'REJECT' || ev.kind === 'BREAKDOWN') ? [254, 226, 226] : [224, 242, 254];
+      const lbl = String(ev.label || `${ev.levelId} ${ev.kind}`).toUpperCase().slice(0, 15);
+      const bw = lbl.length * 6 + 12, bh = 18;
+      const bx0 = Math.max(pX + 6, Math.min(pX + pW - bw - 6, Math.round(xp - bw / 2)));
+      let by0 = isUp ? Math.max(pY + 34, yp - 36) : Math.min(pY + priceH - 24, yp + 18);
+      for (let t = 0; t < 4; t++) {
+        const hit = placed.some((pb) => !(bx0 + bw + 3 < pb.x || bx0 > pb.x + pb.w + 3 || by0 + bh + 3 < pb.y || by0 > pb.y + bh + 3));
+        if (!hit) break;
+        by0 = isUp ? Math.max(pY + 34, by0 - 22) : Math.min(pY + priceH - 24, by0 + 22);
+      }
+      placed.push({ x: bx0, y: by0, w: bw });
+      g.vLine(xp, isUp ? (by0 + bh) : yp, isUp ? yp : by0, fg[0], fg[1], fg[2], 235, 0);
+      g.drawDiamond(xp, yp, 3, fg[0], fg[1], fg[2]);
+      g.fillRect(bx0, by0, bw, bh, bg[0], bg[1], bg[2], 255);
+      g.strokeRect(bx0, by0, bw, bh, fg[0], fg[1], fg[2], 230);
+      g.drawText(lbl, bx0 + 6, by0 + 5, fg[0], fg[1], fg[2], 1, 'left');
+    });
+  }
+
+  g.fillRect(pX + 40, pY + 8, 240, 18, 255, 255, 255, 235);
+  g.strokeRect(pX + 40, pY + 8, 240, 18, 226, 232, 240, 255);
   g.drawText('EMA8', pX + 48, pY + 13, 37, 99, 235, 1, 'left');
   g.drawText('EMA13', pX + 86, pY + 13, 8, 145, 178, 1, 'left');
   g.drawText('VWAP', pX + 132, pY + 13, 124, 58, 237, 1, 'left');
-  g.drawText(`${nBars}x5M`, pX + 174, pY + 13, 100, 116, 139, 1, 'left');
+  g.drawText(`${nBars}/75 5M`, pX + 174, pY + 13, 100, 116, 139, 1, 'left');
 
+  // Bottom Playbook / Reaction Scorecard
   const fX = 20, fY = pY + pH + 26, fW = W - 40, fH = H - fY - 22;
   g.fillRect(fX, fY, fW, fH, 248, 250, 252, 255);
   g.strokeRect(fX, fY, fW, fH, 226, 232, 240, 255);
 
   if (isPost && analysis) {
-    g.drawText('LOCKED LEVEL REACTION SCORECARD', fX + 14, fY + 12, 15, 23, 42, 1, 'left');
-    const stList = (analysis.levelStats || []).slice(0, 6), cW = Math.floor((fW - 44) / 3), cH = 74;
+    g.drawText('LOCKED LEVEL REACTION SCORECARD (HOW LEVELS PERFORMED)', fX + 14, fY + 12, 15, 23, 42, 1, 'left');
+    const stList = (analysis.levelStats || []).slice(0, 6), cW = Math.floor((fW - 44) / 3), cH = 78;
     stList.forEach((st, idx) => {
       const rI = Math.floor(idx / 3), cI = idx % 3, bx = fX + 12 + cI * (cW + 10), by = fY + 30 + rI * (cH + 10);
       g.fillRect(bx, by, cW, cH, 255, 255, 255, 255); g.strokeRect(bx, by, cW, cH, 226, 232, 240, 255);
-      g.drawText(`${st.id} ${Math.round(st.price)}`, bx + 8, by + 10, 15, 23, 42, 1, 'left');
+      g.drawText(`${st.id}  ${Math.round(st.price)}`, bx + 8, by + 10, 15, 23, 42, 1, 'left');
       const tested = st.touches > 0;
       const bg = !tested ? [241, 245, 249] : (st.bounces > 0 ? [209, 250, 229] : st.rejections > 0 ? [254, 226, 226] : [224, 242, 254]);
       const fg = !tested ? [100, 116, 139] : (st.bounces > 0 ? [4, 120, 87] : st.rejections > 0 ? [185, 28, 28] : [3, 105, 161]);
       g.fillRect(bx + 8, by + 26, cW - 16, 18, bg[0], bg[1], bg[2], 255);
-      g.drawText((tested ? st.summaryTag : 'UNTESTED').slice(0, 22), bx + 12, by + 31, fg[0], fg[1], fg[2], 1, 'left');
-      g.drawText(tested ? `${st.touches}T MAX ${Math.round(st.maxMovePts || 0)}PT` : 'NOT REACHED', bx + 8, by + 52, 100, 116, 139, 1, 'left');
+      g.drawText((tested ? st.summaryTag : 'UNTESTED').slice(0, 24), bx + 12, by + 31, fg[0], fg[1], fg[2], 1, 'left');
+      const bestMove = Math.round(st.bestMovePts ?? st.maxMovePts ?? 0);
+      g.drawText(tested ? `${st.touches} TOUCHES | BEST ${bestMove} PT` : 'OUTSIDE DAY RANGE', bx + 8, by + 54, 100, 116, 139, 1, 'left');
     });
   } else {
     g.drawText('PRE-MARKET LEVEL-TO-LEVEL PLAYBOOK (09:15-15:30 IST)', fX + 14, fY + 12, 15, 23, 42, 1, 'left');
     const cW = Math.floor((fW - 36) / 2);
-    const resL = levels.filter((x) => x.price >= (prevClose || lastB.close)), supL = levels.filter((x) => x.price < (prevClose || lastB.close));
-    const r1 = resL[resL.length - 1], r2 = resL[resL.length - 2], r3 = resL[0], s1 = supL[0], s2 = supL[1], s3 = supL[supL.length - 1];
     g.fillRect(fX + 12, fY + 30, cW, fH - 42, 236, 253, 245, 255); g.strokeRect(fX + 12, fY + 30, cW, fH - 42, 16, 185, 129, 200);
-    g.drawText('BULLISH SCENARIOS (CE)', fX + 22, fY + 42, 4, 120, 87, 1, 'left');
-    g.drawText(`BREAK > R1 ${r1 ? Math.round(r1.price) : '--'} -> T1 ${r2 ? Math.round(r2.price) : '--'} T2 ${r3 ? Math.round(r3.price) : '--'}`, fX + 22, fY + 68, 15, 23, 42, 1, 'left');
-    g.drawText(`BOUNCE @ S1 ${s1 ? Math.round(s1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, fX + 22, fY + 96, 4, 120, 87, 1, 'left');
-    g.drawText(`SL BUFFER: +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS`, fX + 22, fY + 126, 100, 116, 139, 1, 'left');
+    g.drawText('BULLISH SCENARIOS (CE)', fX + 22, fY + 44, 4, 120, 87, 1, 'left');
+    g.drawText(`BREAK > R1 ${r1 ? Math.round(r1.price) : '--'} -> T1 ${r2 ? Math.round(r2.price) : '--'} T2 ${r3 ? Math.round(r3.price) : '--'}`, fX + 22, fY + 72, 15, 23, 42, 1, 'left');
+    g.drawText(`BOUNCE @ S1 ${s1 ? Math.round(s1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, fX + 22, fY + 100, 4, 120, 87, 1, 'left');
+    g.drawText(`SL BUFFER: +/-${Math.max(15, Math.round(dailyATR * 0.22))} PTS (22% ATR)`, fX + 22, fY + 132, 100, 116, 139, 1, 'left');
 
     const rx = fX + 24 + cW;
     g.fillRect(rx, fY + 30, cW, fH - 42, 254, 242, 242, 255); g.strokeRect(rx, fY + 30, cW, fH - 42, 239, 68, 68, 200);
-    g.drawText('BEARISH SCENARIOS (PE)', rx + 10, fY + 42, 185, 28, 28, 1, 'left');
-    g.drawText(`BREAK < S1 ${s1 ? Math.round(s1.price) : '--'} -> T1 ${s2 ? Math.round(s2.price) : '--'} T2 ${s3 ? Math.round(s3.price) : '--'}`, rx + 10, fY + 68, 15, 23, 42, 1, 'left');
-    g.drawText(`REJECT @ R1 ${r1 ? Math.round(r1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, rx + 10, fY + 96, 185, 28, 28, 1, 'left');
-    g.drawText('ORB 1M WINDOW: 09:30-09:35 IST', rx + 10, fY + 126, 100, 116, 139, 1, 'left');
+    g.drawText('BEARISH SCENARIOS (PE)', rx + 10, fY + 44, 185, 28, 28, 1, 'left');
+    g.drawText(`BREAK < S1 ${s1 ? Math.round(s1.price) : '--'} -> T1 ${s2 ? Math.round(s2.price) : '--'} T2 ${s3 ? Math.round(s3.price) : '--'}`, rx + 10, fY + 72, 15, 23, 42, 1, 'left');
+    g.drawText(`REJECT @ R1 ${r1 ? Math.round(r1.price) : '--'} -> PDC ${Math.round(prevClose || lastB.close)}`, rx + 10, fY + 100, 185, 28, 28, 1, 'left');
+    g.drawText('ORB 1M WINDOW: 09:30-09:35 IST', rx + 10, fY + 132, 100, 116, 139, 1, 'left');
   }
   return _encodeRgbaToPngBlob(W, H, g.buf);
 }
@@ -893,7 +983,14 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
 
       const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
       const unique5mDays = Array.from(new Set(bars5m.map((b) => getDayIST(b.time)))).sort();
-      const latest5mDay = unique5mDays[unique5mDays.length - 1];
+      let latest5mDay = unique5mDays[unique5mDays.length - 1];
+      if (!isPost && latest5mDay === dateKey) {
+        const tB = bars5m.filter((b) => getDayIST(b.time) === dateKey);
+        if (tB.length < 65 && unique5mDays.length >= 2) latest5mDay = unique5mDays[unique5mDays.length - 2];
+      } else if (isPost && latest5mDay) {
+        const lB = bars5m.filter((b) => getDayIST(b.time) === latest5mDay);
+        if (lB.length < 3 && unique5mDays.length >= 2) latest5mDay = unique5mDays[unique5mDays.length - 2];
+      }
       const session5m = bars5m.filter((b) => getDayIST(b.time) === latest5mDay);
 
       // For POST-MARKET review of `latest5mDay`, lock levels using the daily bar STRICTLY BEFORE `latest5mDay`!
@@ -921,15 +1018,17 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
       const levels = computeCleanLevelsCloud(prevDailyBar, todayOpenRef);
       const analysis = isPost ? analyzeSessionLevelReactionsCloud(session5m, levels, dailyATR) : null;
       const chartDateLabel = isPost ? latest5mDay : dateKey;
+      const giftBrief = (!isPost && upstoxTok) ? await fetchUpstoxGlobalBrief(env, false).catch(() => null) : null;
       const pngBlob = await renderCloudLevelsChartPNG({
         phase: isPost ? 'POST' : 'PRE',
         symbol: sym,
         dateStr: chartDateLabel,
-        bars5m: session5m.length >= 8 ? session5m : bars5m.slice(-78),
+        bars5m: session5m,
         levels,
         prevClose: prevDailyBar.close,
         dailyATR,
-        analysis
+        analysis,
+        giftBrief
       });
 
       const lastClose = session5m[session5m.length - 1]?.close ?? prevDailyBar.close;
@@ -3530,7 +3629,7 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 }
 
 
-/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.2 — Zero Overhead on Cron/Live Ticks!) ---------- */
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.3 — Zero Overhead on Cron/Live Ticks!) ---------- */
 async function handleTelegramWebhook(env, update) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
@@ -3778,7 +3877,7 @@ async function handleTelegramWebhook(env, update) {
     return res;
   }
   await sendTelegram(env, chatId, [
-    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.2)</b>`,
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.3)</b>`,
     `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
     `/open — Live Open Positions (with Book Now buttons)`,
     `/pause · /resume — Pause or Resume Auto-Trading`,
@@ -3808,7 +3907,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.6.2',
+        version: '4.6.3',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

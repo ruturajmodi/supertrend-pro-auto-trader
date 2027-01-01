@@ -529,7 +529,27 @@ const depthHtml = renderDepthLadderHTML({
 });
 assert.ok(depthHtml.includes('Spread ₹0.30') && depthHtml.includes('Buy 56%') && depthHtml.includes('ATP ₹124.50'), '5-Level depth ladder must render spread %, buy/sell pressure & ATP cleanly');
 
-console.log('ALL v4.6.2 REDESIGN TESTS PASSED');
+// 37. Verify v4.6.3 Pre/Post 75-Candle Chart Reaction Analyzer (`barIdx`, `bestMovePts`, `respectPct`)
+const sample75 = Array.from({ length: 75 }, (_, i) => {
+  const base = 25100 + Math.sin(i / 8) * 65;
+  return { time: Date.UTC(2026, 11, 31, 3, 45, 0) + i * 300000, open: base - 4, high: base + 12, low: base - 12, close: base + 4, volume: 12000 };
+});
+const sampleLvls = [
+  { id: 'R2', price: 25220, high: 25228, low: 25212 },
+  { id: 'R1', price: 25150, high: 25158, low: 25142 },
+  { id: 'S1', price: 25040, high: 25048, low: 25032 }
+];
+const rxOut = analyzeSessionLevelReactions(sample75, sampleLvls, 150);
+assert.ok(Number.isFinite(rxOut.respectPct) && rxOut.levelStats.length === 3, 'Reaction analyzer must compute respectPct & levelStats');
+for (const ev of rxOut.events) {
+  assert.ok(Number.isFinite(ev.barIdx) && ev.barIdx >= 0 && ev.barIdx < 75, 'Every reaction event must expose valid barIdx (0..74)');
+}
+for (const st of rxOut.levelStats) {
+  assert.ok(Number.isFinite(st.bestMovePts), 'Every levelStat must expose numeric bestMovePts');
+}
+
+console.log('ALL v4.6.3 REDESIGN TESTS PASSED');
+
 
 
 

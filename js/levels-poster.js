@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.6.2)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.6.3)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -749,14 +749,20 @@ export function analyzeSessionLevelReactions(sessionBars = [], levels = [], dail
   }
   pickedEvents.sort((a, b) => a.barIdx - b.barIdx);
 
+  const bounceCount = levelStats.reduce((s, x) => s + x.bounces, 0);
+  const rejectCount = levelStats.reduce((s, x) => s + x.rejections, 0);
+  const breakCount = levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0);
+  const totalReactions = bounceCount + rejectCount + breakCount;
+  const respectPct = totalReactions > 0 ? Math.round(((bounceCount + rejectCount) / totalReactions) * 100) : 0;
   return {
     events: pickedEvents,
     allEvents: events,
     levelStats,
     testedCount: levelStats.filter((x) => x.touches > 0).length,
-    bounceCount: levelStats.reduce((s, x) => s + x.bounces, 0),
-    rejectCount: levelStats.reduce((s, x) => s + x.rejections, 0),
-    breakCount: levelStats.reduce((s, x) => s + x.breakouts + x.breakdowns, 0)
+    bounceCount,
+    rejectCount,
+    breakCount,
+    respectPct
   };
 }
 
@@ -801,26 +807,60 @@ function _resolveRightAxisTags(tags = [], minGap = 30, yMin = 0, yMax = 9999) {
   return ordered;
 }
 
+function _selectSingleSessionBars(bars5m = [], isPost = false) {
+  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const clean = (bars5m || [])
+    .filter((b) => b && Number.isFinite(b.time) && Number.isFinite(b.open) && Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close))
+    .sort((a, b) => a.time - b.time);
+  if (!clean.length) return { plotBars: [], targetDay: '' };
+
+  const byDay = new Map();
+  for (const b of clean) {
+    const d = getDayIST(b.time);
+    if (!byDay.has(d)) byDay.set(d, []);
+    byDay.get(d).push(b);
+  }
+  const days = Array.from(byDay.keys()).sort();
+  const todayIST = getDayIST(Date.now());
+  let pickedDay = days[days.length - 1];
+
+  if (!isPost) {
+    // Pre-Market: prefer the latest COMPLETED full session (strictly < todayIST if today has < 65 bars)
+    const todayBars = byDay.get(todayIST) || [];
+    if (pickedDay === todayIST && todayBars.length < 65 && days.length >= 2) {
+      pickedDay = days[days.length - 2];
+    }
+  } else {
+    // Post-Market: if today just opened with < 3 bars, show the latest substantial session instead of mixing days
+    if ((byDay.get(pickedDay)?.length || 0) < 3 && days.length >= 2) {
+      pickedDay = days[days.length - 2];
+    }
+  }
+
+  // Deduplicate by 5m IST slot (0..74 for 09:15..15:25 IST) so all 75 candles align cleanly
+  const dayBars = (byDay.get(pickedDay) || []).slice(0, 78);
+  return { plotBars: dayBars, targetDay: pickedDay };
+}
+
 export function renderChartWithLevelsCanvas({
   phase = 'PRE', symbol = 'NIFTY', name = 'NIFTY 50', exchange = 'NSE',
   bars5m = [], levels = [], spot = null, prevClose = null, dailyATR = null,
-  sessionDate = '', precision = 2, mode = 'PAPER'
+  sessionDate = '', precision = 2, mode = 'PAPER', giftBrief = null
 }) {
   const isPost = String(phase || 'PRE').toUpperCase() === 'POST';
-  const W = 960, H = 1420;
+  const W = 960, H = 1440;
   const canvas = document.createElement('canvas');
   canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
   const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
-  const cleanBars = (bars5m || []).filter((b) => Number.isFinite(b?.open) && Number.isFinite(b?.close));
-  const uniqueDays = Array.from(new Set(cleanBars.map((b) => getDayIST(b.time)))).sort();
-  const targetDay = uniqueDays.length ? uniqueDays[uniqueDays.length - 1] : '';
-  let plotBars = targetDay ? cleanBars.filter((b) => getDayIST(b.time) === targetDay) : cleanBars.slice(-78);
-  if (plotBars.length < 8) plotBars = cleanBars.slice(-78);
-  if (plotBars.length > 78) plotBars = plotBars.slice(-78);
+  const slotOfBar = (b, fallbackIdx) => {
+    const mins = getMinIST(b.time);
+    if (mins >= 550 && mins <= 940) return Math.max(0, Math.min(74, Math.floor((mins - 555) / 5)));
+    return Math.max(0, Math.min(74, fallbackIdx));
+  };
 
+  const { plotBars, targetDay } = _selectSingleSessionBars(bars5m, isPost);
   const lastBar = plotBars[plotBars.length - 1] || null;
   const firstBar = plotBars[0] || null;
   const refSpot = Number.isFinite(Number(spot)) ? Number(spot) : (lastBar?.close ?? Number(prevClose) ?? 0);
@@ -840,17 +880,19 @@ export function renderChartWithLevelsCanvas({
   const ACCENT_DARK = isPost ? '#047857' : '#0369A1';
   const ACCENT_BG = isPost ? '#DCFCE7' : '#E0F2FE';
 
+  // 1. Crisp White Card + Top Accent Ribbon
   ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, W, H);
   drawRoundedRect(ctx, 10, 10, W - 20, H - 20, 22);
   ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 2; ctx.stroke();
   drawRoundedRect(ctx, 12, 12, W - 24, 10, 6); ctx.fillStyle = ACCENT; ctx.fill();
 
-  const hx = 24, hy = 30, hw = W - 48, hh = 134;
+  // 2. Clean Header Card with KPI Chips
+  const hx = 24, hy = 30, hw = W - 48, hh = 136;
   drawRoundedRect(ctx, hx, hy, hw, hh, 14);
   ctx.fillStyle = '#F8FAFC'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1.6; ctx.stroke();
 
-  const pillTxt = isPost ? 'POST-MARKET  |  HOW LEVELS WORKED' : 'PRE-MARKET  |  GAMEPLAN & LEVELS';
-  const pillW = isPost ? 326 : 316;
+  const pillTxt = isPost ? 'POST-MARKET  |  HOW LEVELS WORKED' : 'PRE-MARKET  |  LEVELS FOR TODAY';
+  const pillW = isPost ? 326 : 306;
   drawRoundedRect(ctx, hx + 16, hy + 14, pillW, 28, 14);
   ctx.fillStyle = ACCENT_BG; ctx.fill(); ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.1; ctx.stroke();
   ctx.fillStyle = ACCENT_DARK; ctx.font = '800 13px Inter, sans-serif'; ctx.textAlign = 'left';
@@ -858,7 +900,7 @@ export function renderChartWithLevelsCanvas({
 
   const dispDate = sessionDate || targetDay || fmtISTDateShort();
   ctx.textAlign = 'right'; ctx.fillStyle = '#64748B'; ctx.font = '700 12.5px "JetBrains Mono", Consolas, monospace';
-  ctx.fillText(`${dispDate} · ${fmtISTTimeShort()} IST · ALL ${plotBars.length} (5M)`, hx + hw - 16, hy + 32);
+  ctx.fillText(`${dispDate} · ${isPost ? 'ALL' : 'PREV'} ${plotBars.length}/75 (5M) · ${mode}`, hx + hw - 16, hy + 32);
 
   ctx.textAlign = 'left'; ctx.fillStyle = '#0F172A'; ctx.font = '900 30px Inter, sans-serif';
   ctx.fillText(name || symbol, hx + 16, hy + 78);
@@ -875,31 +917,40 @@ export function renderChartWithLevelsCanvas({
     ctx.fillText(`Prev Close ${fmtPx(refPrev, dec)} · ATR ${dailyATR ? Math.round(dailyATR) : '--'}`, hx + hw - 16, hy + 77);
   }
 
+  // Header KPI Chips Row
   const slBufPts = dailyATR ? Math.max(15, Math.round(dailyATR * 0.22)) : 35;
   const r1Chip = sortedLvls.filter((x) => x.price >= refPrev).slice(-1)[0];
   const s1Chip = sortedLvls.find((x) => x.price < refPrev);
+  const hasGift = !isPost && giftBrief?.ok && giftBrief?.giftNifty && Number.isFinite(giftBrief.giftNifty.ltp);
   const chips = isPost
     ? [
         { t: `O ${fmtPx(dayOpen, 0)}  H ${fmtPx(dayHigh, 0)}  L ${fmtPx(dayLow, 0)}  C ${fmtPx(dayClose, 0)}`, bg: '#F1F5F9', fg: '#0F172A' },
-        { t: `TESTED ${analysis?.testedCount ?? 0}/6`, bg: '#DCFCE7', fg: '#047857' },
-        { t: `BOUNCE ${analysis?.bounceCount ?? 0} · BREAK ${analysis?.breakCount ?? 0} · REJECT ${analysis?.rejectCount ?? 0}`, bg: '#E0F2FE', fg: '#0369A1' }
+        { t: `TESTED ${analysis?.testedCount ?? 0}/6${(analysis?.respectPct ?? 0) > 0 ? ` · ${analysis.respectPct}% RESPECTED` : ''}`, bg: '#DCFCE7', fg: '#047857' },
+        { t: `BNC ${analysis?.bounceCount ?? 0} · BRK ${analysis?.breakCount ?? 0} · REJ ${analysis?.rejectCount ?? 0}`, bg: '#E0F2FE', fg: '#0369A1' }
       ]
     : [
         { t: `${sortedLvls.length} LOCKED LEVELS (L1-L6)`, bg: '#F1F5F9', fg: '#0F172A' },
         { t: `SL BUF: ±${slBufPts} PTS`, bg: '#FEF3C7', fg: '#B45309' },
-        { t: `WATCH: R1 ${r1Chip ? fmtPx(r1Chip.price, 0) : '--'} / S1 ${s1Chip ? fmtPx(s1Chip.price, 0) : '--'}`, bg: '#E0F2FE', fg: '#0369A1' }
+        hasGift
+          ? {
+              t: `GIFT ${fmtPx(giftBrief.giftNifty.ltp, 0)} (${giftBrief.gapPts >= 0 ? '+' : ''}${giftBrief.gapPts} · ${giftBrief.gapTag})`,
+              bg: giftBrief.gapTag === 'GAP UP' ? '#DCFCE7' : giftBrief.gapTag === 'GAP DOWN' ? '#FEE2E2' : '#E0F2FE',
+              fg: giftBrief.gapTag === 'GAP UP' ? '#047857' : giftBrief.gapTag === 'GAP DOWN' ? '#B91C1C' : '#0369A1'
+            }
+          : { t: `WATCH: R1 ${r1Chip ? fmtPx(r1Chip.price, 0) : '--'} / S1 ${s1Chip ? fmtPx(s1Chip.price, 0) : '--'}`, bg: '#E0F2FE', fg: '#0369A1' }
       ];
   ctx.textAlign = 'left'; ctx.font = '700 11.5px "JetBrains Mono", Consolas, monospace';
   let cx = hx + 16;
   for (const ch of chips) {
     const tw = ctx.measureText(ch.t).width + 18;
     if (cx + tw > hx + hw - 10) break;
-    drawRoundedRect(ctx, cx, hy + 96, tw, 24, 7);
-    ctx.fillStyle = ch.bg; ctx.fill(); ctx.fillStyle = ch.fg; ctx.fillText(ch.t, cx + 9, hy + 112);
+    drawRoundedRect(ctx, cx, hy + 98, tw, 24, 7);
+    ctx.fillStyle = ch.bg; ctx.fill(); ctx.fillStyle = ch.fg; ctx.fillText(ch.t, cx + 9, hy + 114);
     cx += tw + 8;
   }
 
-  const px = 24, py = hy + hh + 14, axisW = 140, pw = W - 48 - axisW, ph = 930;
+  // 3. MAIN CHART PLOT (FIXED 75-SLOT 09:15–15:30 IST GRID + FUTURES VOL + EMA 8/13 + VWAP + LEVELS)
+  const px = 24, py = hy + hh + 14, axisW = 142, pw = W - 48 - axisW, ph = 940;
   const volH = 112, priceH = ph - volH - 14;
   drawRoundedRect(ctx, px, py, pw, ph, 12);
   ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 1.6; ctx.stroke();
@@ -910,18 +961,23 @@ export function renderChartWithLevelsCanvas({
   if (Number.isFinite(refPrev) && refPrev > 0) allP.push(refPrev);
   let minP = Math.min(...allP), maxP = Math.max(...allP);
   if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) { minP = refSpot - 100; maxP = refSpot + 100; }
-  const padP = (maxP - minP) * 0.06;
+  const padP = (maxP - minP) * 0.065;
   minP -= padP; maxP += padP;
   const yOf = (p) => py + 18 + ((maxP - p) / (maxP - minP)) * (priceH - 26);
 
-  const candleAreaW = isPost ? (pw - 24) : Math.round((pw - 24) * 0.80);
-  const leftPad = 12, nBars = Math.max(1, plotBars.length), stepX = candleAreaW / nBars;
-  const xOf = (i) => px + leftPad + (i + 0.5) * stepX;
+  const TOTAL_SLOTS = 75; // Exact 09:15 -> 15:30 IST (75 five-minute candles!)
+  const candleAreaW = isPost ? (pw - 24) : Math.round((pw - 24) * 0.79);
+  const leftPad = 12;
+  const stepX = candleAreaW / TOTAL_SLOTS;
+  const xOfSlot = (slot) => px + leftPad + (slot + 0.5) * stepX;
+  const barSlots = plotBars.map((b, idx) => slotOfBar(b, idx));
+  const xOfBar = (idx) => xOfSlot(barSlots[idx] ?? idx);
 
   ctx.save();
   drawRoundedRect(ctx, px, py, pw, ph, 12);
   ctx.clip();
 
+  // Horizontal subtle grid lines
   ctx.strokeStyle = '#EAF0F8'; ctx.lineWidth = 1;
   for (let g = 1; g < 9; g++) {
     const gy = Math.round(py + (priceH * g) / 9) + 0.5;
@@ -930,21 +986,31 @@ export function renderChartWithLevelsCanvas({
   const volTop = py + priceH + 6;
   ctx.strokeStyle = '#D8E0EA'; ctx.beginPath(); ctx.moveTo(px, volTop); ctx.lineTo(px + pw, volTop); ctx.stroke();
 
+  // Exact Fixed Hourly Vertical Gridlines (09:15, 10:15, 11:15, 12:15, 13:15, 14:15, 15:15)
+  const HOUR_TICKS = [
+    { slot: 0, lbl: '09:15' }, { slot: 12, lbl: '10:15' }, { slot: 24, lbl: '11:15' },
+    { slot: 36, lbl: '12:15' }, { slot: 48, lbl: '13:15' }, { slot: 60, lbl: '14:15' }, { slot: 72, lbl: '15:15' }
+  ];
   ctx.strokeStyle = '#EEF3F9';
-  const timeTicks = [];
-  for (let i = 0; i < nBars; i++) {
-    const m = getMinIST(plotBars[i].time);
-    if (i === 0 || (m % 60 === 15)) {
-      const vx = Math.round(xOf(i)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(vx, py); ctx.lineTo(vx, py + ph); ctx.stroke();
-      const dIst = new Date(plotBars[i].time + 19800000);
-      timeTicks.push({ x: vx, lbl: `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}` });
-    }
-  }
+  HOUR_TICKS.forEach((tk) => {
+    const vx = Math.round(xOfSlot(tk.slot)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(vx, py); ctx.lineTo(vx, py + ph); ctx.stroke();
+  });
 
+  // Pre-Market Right 21% "TODAY PLAN" Projection Zone
   const splitX = px + leftPad + candleAreaW + 6;
   if (!isPost) {
     ctx.fillStyle = 'rgba(224, 242, 254, 0.34)'; ctx.fillRect(splitX, py, pw - (splitX - px), ph);
+    // Subtle neutral Chop Zone between S1 and R1 inside TODAY PLAN
+    if (r1Chip && s1Chip && r1Chip.price > s1Chip.price) {
+      const yChopTop = yOf(r1Chip.price), yChopBot = yOf(s1Chip.price);
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+      ctx.fillRect(splitX + 2, yChopTop, (px + pw - splitX) - 4, Math.max(4, yChopBot - yChopTop));
+      if (yChopBot - yChopTop > 34) {
+        ctx.fillStyle = '#B45309'; ctx.font = '700 9.5px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+        ctx.fillText('RANGE / CHOP', (splitX + px + pw) / 2, (yChopTop + yChopBot) / 2 + 3);
+      }
+    }
     ctx.strokeStyle = 'rgba(2, 132, 199, 0.85)'; ctx.lineWidth = 1.8; ctx.setLineDash([7, 5]);
     ctx.beginPath(); ctx.moveTo(splitX, py); ctx.lineTo(splitX, py + ph); ctx.stroke(); ctx.setLineDash([]);
     const midZ = (splitX + px + pw) / 2;
@@ -954,22 +1020,24 @@ export function renderChartWithLevelsCanvas({
     ctx.fillText('TODAY PLAN', midZ, py + 28);
   }
 
-  if (isPost && plotBars.length >= 6) {
+  // Post-Market 09:30–09:35 ORB Box Highlight
+  if (isPost && plotBars.length >= 4) {
     const orbIdx = plotBars.findIndex((b) => getMinIST(b.time) === 570);
     if (orbIdx >= 0) {
       const ob = plotBars[orbIdx];
-      const ox0 = xOf(orbIdx) - stepX * 0.45, ox1 = xOf(orbIdx) + stepX * 0.45;
+      const ox0 = xOfBar(orbIdx) - stepX * 0.45, ox1 = xOfBar(orbIdx) + stepX * 0.45;
       const yOh = yOf(ob.high), yOl = yOf(ob.low);
       ctx.fillStyle = 'rgba(245, 158, 11, 0.22)'; ctx.fillRect(ox0, yOh, Math.max(8, ox1 - ox0), Math.max(4, yOl - yOh));
       ctx.strokeStyle = 'rgba(217, 119, 6, 0.85)'; ctx.lineWidth = 1.2; ctx.strokeRect(ox0, yOh, Math.max(8, ox1 - ox0), Math.max(4, yOl - yOh));
       ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(217, 119, 6, 0.55)';
       ctx.beginPath(); ctx.moveTo(ox1, yOh); ctx.lineTo(px + pw - 8, yOh); ctx.moveTo(ox1, yOl); ctx.lineTo(px + pw - 8, yOl); ctx.stroke(); ctx.setLineDash([]);
-      drawRoundedRect(ctx, ox0, yOh - 18, 56, 15, 4); ctx.fillStyle = '#FEF3C7'; ctx.fill();
+      drawRoundedRect(ctx, ox0, Math.max(py + 38, yOh - 18), 58, 15, 4); ctx.fillStyle = '#FEF3C7'; ctx.fill();
       ctx.fillStyle = '#B45309'; ctx.font = '800 9.5px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
-      ctx.fillText('ORB 9:30', ox0 + 28, yOh - 7);
+      ctx.fillText('ORB 9:30', ox0 + 29, Math.max(py + 38, yOh - 18) + 11);
     }
   }
 
+  // Translucent 6 Clean Level Zones + Dashed Midlines + Inline Left Pills
   const dividerRef = isPost ? dayOpen : refPrev;
   const axisTags = [];
   sortedLvls.forEach((lv) => {
@@ -988,6 +1056,7 @@ export function renderChartWithLevelsCanvas({
     axisTags.push({ y: yMid, origY: yMid, text: `${shortId} ${fmtPx(lv.price, 0)}`, bg: tagBg, fg: tagFg, outline: lineCol });
   });
 
+  // Pre-Market Directional Arrows inside TODAY PLAN (`BUY CE` & `BUY PE`)
   if (!isPost && sortedLvls.length >= 4) {
     const midZ = (splitX + px + pw) / 2;
     const resLvls = sortedLvls.filter((x) => x.price >= refPrev), supLvls = sortedLvls.filter((x) => x.price < refPrev);
@@ -997,7 +1066,7 @@ export function renderChartWithLevelsCanvas({
       if (y1 - y2 > 28) {
         ctx.strokeStyle = '#059669'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(midZ, y1); ctx.lineTo(midZ, y2); ctx.stroke();
         ctx.fillStyle = '#059669'; ctx.beginPath(); ctx.moveTo(midZ, y2 - 8); ctx.lineTo(midZ - 7, y2 + 4); ctx.lineTo(midZ + 7, y2 + 4); ctx.closePath(); ctx.fill();
-        drawRoundedRect(ctx, midZ - 24, (y1 + y2) / 2 - 10, 48, 20, 6); ctx.fillStyle = '#D1FAE5'; ctx.fill(); ctx.strokeStyle = '#059669'; ctx.lineWidth = 1; ctx.stroke();
+        drawRoundedRect(ctx, midZ - 26, (y1 + y2) / 2 - 10, 52, 20, 6); ctx.fillStyle = '#D1FAE5'; ctx.fill(); ctx.strokeStyle = '#059669'; ctx.lineWidth = 1; ctx.stroke();
         ctx.fillStyle = '#047857'; ctx.font = '800 10px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('BUY CE', midZ, (y1 + y2) / 2 + 3.5);
       }
     }
@@ -1006,12 +1075,13 @@ export function renderChartWithLevelsCanvas({
       if (y2 - y1 > 28) {
         ctx.strokeStyle = '#DC2626'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(midZ, y1); ctx.lineTo(midZ, y2); ctx.stroke();
         ctx.fillStyle = '#DC2626'; ctx.beginPath(); ctx.moveTo(midZ, y2 + 8); ctx.lineTo(midZ - 7, y2 - 4); ctx.lineTo(midZ + 7, y2 - 4); ctx.closePath(); ctx.fill();
-        drawRoundedRect(ctx, midZ - 24, (y1 + y2) / 2 - 10, 48, 20, 6); ctx.fillStyle = '#FEE2E2'; ctx.fill(); ctx.strokeStyle = '#DC2626'; ctx.lineWidth = 1; ctx.stroke();
+        drawRoundedRect(ctx, midZ - 26, (y1 + y2) / 2 - 10, 52, 20, 6); ctx.fillStyle = '#FEE2E2'; ctx.fill(); ctx.strokeStyle = '#DC2626'; ctx.lineWidth = 1; ctx.stroke();
         ctx.fillStyle = '#B91C1C'; ctx.font = '800 10px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('BUY PE', midZ, (y1 + y2) / 2 + 3.5);
       }
     }
   }
 
+  // Prev Close dashed reference line + Day High/Low/Close tags
   if (Number.isFinite(refPrev) && refPrev > 0) {
     const yPdc = yOf(refPrev);
     ctx.strokeStyle = 'rgba(100, 116, 139, 0.72)'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 4]);
@@ -1023,54 +1093,90 @@ export function renderChartWithLevelsCanvas({
     axisTags.push({ y: yCls, origY: yCls, text: `CLS ${fmtPx(dayClose, 0)}`, bg: dayChg >= 0 ? '#059669' : '#DC2626', fg: '#FFFFFF', outline: dayChg >= 0 ? '#059669' : '#DC2626' });
   }
 
+  // Docked Futures Volume Pane (all plotted 5m candles aligned to exact IST slots!)
   ctx.fillStyle = '#64748B'; ctx.font = '700 10px "JetBrains Mono", monospace'; ctx.textAlign = 'left';
   const hasVol = plotBars.some((b) => (Number(b.volume) || 0) > 0);
   ctx.fillText(hasVol ? 'FUTURES / EXCH VOL' : 'RANGE ACTIVITY', px + 10, volTop + 14);
   const volVals = plotBars.map((b) => hasVol ? (Number(b.volume) || 0) : Math.max(1, b.high - b.low));
   const maxV = Math.max(1, ...volVals), volBarW = Math.max(2, stepX * 0.62);
-  for (let i = 0; i < nBars; i++) {
-    const xc = xOf(i), vh = Math.max(2, (volVals[i] / maxV) * (volH - 24));
-    ctx.fillStyle = plotBars[i].close >= plotBars[i].open ? 'rgba(16, 185, 129, 0.42)' : 'rgba(239, 68, 68, 0.42)';
+  for (let i = 0; i < plotBars.length; i++) {
+    const xc = xOfBar(i), vh = Math.max(2, (volVals[i] / maxV) * (volH - 24));
+    ctx.fillStyle = plotBars[i].close >= plotBars[i].open ? 'rgba(16, 185, 129, 0.44)' : 'rgba(239, 68, 68, 0.44)';
     ctx.fillRect(xc - volBarW / 2, py + ph - 4 - vh, volBarW, vh);
   }
 
-  const bodyW = Math.max(3, Math.min(10, stepX * 0.64));
-  for (let i = 0; i < nBars; i++) {
-    const b = plotBars[i], xc = Math.round(xOf(i)) + 0.5, col = b.close >= b.open ? '#059669' : '#DC2626';
+  // ALL 5-Min Candlesticks (exact 09:15–15:30 IST 75-slot alignment!)
+  const bodyW = Math.max(3, Math.min(9, stepX * 0.64));
+  let hiIdx = 0, loIdx = 0;
+  for (let i = 0; i < plotBars.length; i++) {
+    const b = plotBars[i], xc = Math.round(xOfBar(i)) + 0.5, col = b.close >= b.open ? '#059669' : '#DC2626';
+    if (b.high > plotBars[hiIdx].high) hiIdx = i;
+    if (b.low < plotBars[loIdx].low) loIdx = i;
     ctx.strokeStyle = col; ctx.lineWidth = 1.6;
     ctx.beginPath(); ctx.moveTo(xc, yOf(b.high)); ctx.lineTo(xc, yOf(b.low)); ctx.stroke();
     const yTop = yOf(Math.max(b.open, b.close)), yBot = yOf(Math.min(b.open, b.close));
     ctx.fillStyle = col; ctx.fillRect(xc - bodyW / 2, yTop, bodyW, Math.max(2, yBot - yTop));
   }
 
-  const closes = plotBars.map((b) => b.close);
-  const ema8 = _calcChartEma(closes, 8), ema13 = _calcChartEma(closes, 13), vwap = _calcChartSessionVwap(plotBars);
-  const drawOverlay = (arr, color, lw = 1.8) => {
-    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
-    for (let i = 0; i < arr.length; i++) { const xi = xOf(i), yi = yOf(arr[i]); if (i === 0) ctx.moveTo(xi, yi); else ctx.lineTo(xi, yi); }
-    ctx.stroke();
-  };
-  drawOverlay(ema13, '#0891B2', 1.7); drawOverlay(ema8, '#2563EB', 1.9); drawOverlay(vwap, '#7C3AED', 2.0);
+  // Smooth Overlays: EMA 13 (cyan), EMA 8 (blue), Session VWAP (purple)
+  if (plotBars.length >= 2) {
+    const closes = plotBars.map((b) => b.close);
+    const ema8 = _calcChartEma(closes, 8), ema13 = _calcChartEma(closes, 13), vwap = _calcChartSessionVwap(plotBars);
+    const drawOverlay = (arr, color, lw = 1.8) => {
+      ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+      for (let i = 0; i < arr.length; i++) { const xi = xOfBar(i), yi = yOf(arr[i]); if (i === 0) ctx.moveTo(xi, yi); else ctx.lineTo(xi, yi); }
+      ctx.stroke();
+    };
+    drawOverlay(ema13, '#0891B2', 1.7); drawOverlay(ema8, '#2563EB', 1.9); drawOverlay(vwap, '#7C3AED', 2.0);
+  }
 
-  drawRoundedRect(ctx, px + 48, py + 10, 320, 24, 6);
-  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1; ctx.stroke();
+  // Subtle Day High / Day Low Markers on Post-Market chart
+  if (isPost && plotBars.length >= 3) {
+    const xH = xOfBar(hiIdx), yH = Math.max(py + 42, yOf(plotBars[hiIdx].high) - 10);
+    const xL = xOfBar(loIdx), yL = Math.min(py + priceH - 8, yOf(plotBars[loIdx].low) + 14);
+    ctx.font = '800 10px "JetBrains Mono", monospace'; ctx.textAlign = 'center';
+    ctx.fillStyle = '#047857'; ctx.fillText(`H ${fmtPx(plotBars[hiIdx].high, 0)}`, Math.max(px + 60, Math.min(px + pw - 50, xH)), yH);
+    ctx.fillStyle = '#B91C1C'; ctx.fillText(`L ${fmtPx(plotBars[loIdx].low, 0)}`, Math.max(px + 60, Math.min(px + pw - 50, xL)), yL);
+  }
+
+  // Top-left Legend Pill inside Plot
+  drawRoundedRect(ctx, px + 48, py + 10, 326, 24, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.94)'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1; ctx.stroke();
   ctx.font = '700 11px "JetBrains Mono", monospace'; ctx.textAlign = 'left';
   ctx.fillStyle = '#2563EB'; ctx.fillText('— EMA8', px + 58, py + 26);
   ctx.fillStyle = '#0891B2'; ctx.fillText('— EMA13', px + 124, py + 26);
   ctx.fillStyle = '#7C3AED'; ctx.fillText('— VWAP', px + 198, py + 26);
-  ctx.fillStyle = '#64748B'; ctx.fillText(`${nBars}x 5M Bars`, px + 264, py + 26);
+  ctx.fillStyle = '#64748B'; ctx.fillText(`${plotBars.length}/75 5M`, px + 264, py + 26);
 
-  if (isPost && analysis?.events?.length) {
-    analysis.events.slice(0, 4).forEach((ev) => {
-      const idx = Math.max(0, Math.min(nBars - 1, ev.barIndex)), b = plotBars[idx], xp = xOf(idx);
-      const isUpPin = ev.kind === 'REJECT' || ev.kind === 'BREAKOUT', yp = yOf(isUpPin ? b.high : b.low);
-      const fg = ev.kind === 'BOUNCE' ? '#059669' : ev.kind === 'REJECT' ? '#DC2626' : '#0284C7';
-      const bg = ev.kind === 'BOUNCE' ? '#D1FAE5' : ev.kind === 'REJECT' ? '#FEE2E2' : '#E0F2FE';
-      const lbl = `${ev.kind} ${ev.levelId}`;
+  // Post-Market Reaction Callout Pins (FIXED `ev.barIdx` + Anti-Overlap Staggering!)
+  if (isPost && analysis?.events?.length && plotBars.length) {
+    const placedBoxes = [];
+    analysis.events.slice(0, 5).forEach((ev) => {
+      const rawIdx = Number.isFinite(ev.barIdx) ? ev.barIdx : Number(ev.barIndex);
+      if (!Number.isFinite(rawIdx)) return;
+      const idx = Math.max(0, Math.min(plotBars.length - 1, Math.floor(rawIdx)));
+      const b = plotBars[idx];
+      if (!b) return;
+      const xp = xOfBar(idx);
+      const isUpPin = ev.kind === 'REJECT' || ev.kind === 'BREAKOUT';
+      const yp = yOf(isUpPin ? b.high : b.low);
+      const fg = ev.kind === 'BOUNCE' ? '#059669' : (ev.kind === 'REJECT' || ev.kind === 'BREAKDOWN') ? '#DC2626' : '#0284C7';
+      const bg = ev.kind === 'BOUNCE' ? '#D1FAE5' : (ev.kind === 'REJECT' || ev.kind === 'BREAKDOWN') ? '#FEE2E2' : '#E0F2FE';
+      const ptsTag = Number.isFinite(ev.pts) && ev.pts > 0 ? ` ${ev.isBull ? '+' : '-'}${ev.pts}` : '';
+      const lbl = `${ev.kind} ${ev.levelId}${ptsTag}`;
       ctx.font = '800 10.5px Inter, sans-serif';
       const tw = ctx.measureText(lbl).width + 22;
-      const by0 = isUpPin ? Math.max(py + 38, yp - 42) : Math.min(py + priceH - 28, yp + 22);
       const bx0 = Math.max(px + 8, Math.min(px + pw - tw - 8, xp - tw / 2));
+      let by0 = isUpPin ? Math.max(py + 40, yp - 42) : Math.min(py + priceH - 28, yp + 22);
+
+      // Stagger vertically if colliding with an already placed reaction pin
+      for (let tries = 0; tries < 4; tries++) {
+        const hit = placedBoxes.some((pb) => !(bx0 + tw + 4 < pb.x || bx0 > pb.x + pb.w + 4 || by0 + 22 < pb.y || by0 > pb.y + 22));
+        if (!hit) break;
+        by0 = isUpPin ? Math.max(py + 40, by0 - 24) : Math.min(py + priceH - 28, by0 + 24);
+      }
+      placedBoxes.push({ x: bx0, y: by0, w: tw });
+
       ctx.strokeStyle = fg; ctx.lineWidth = 1.6;
       ctx.beginPath(); ctx.moveTo(xp, yp + (isUpPin ? -4 : 4)); ctx.lineTo(xp, isUpPin ? (by0 + 20) : by0); ctx.stroke();
       ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(xp, yp, 3.5, 0, Math.PI * 2); ctx.fill();
@@ -1081,10 +1187,12 @@ export function renderChartWithLevelsCanvas({
   }
   ctx.restore();
 
+  // Exact Hourly X-Axis Time Labels under chart
   ctx.font = '700 11px "JetBrains Mono", monospace'; ctx.fillStyle = '#64748B'; ctx.textAlign = 'center';
-  timeTicks.forEach((tk) => ctx.fillText(tk.lbl, tk.x, py + ph + 16));
+  HOUR_TICKS.forEach((tk) => ctx.fillText(tk.lbl, xOfSlot(tk.slot), py + ph + 16));
   if (!isPost) { ctx.fillStyle = ACCENT_DARK; ctx.fillText('TODAY', (splitX + px + pw) / 2, py + ph + 16); }
 
+  // Collision-Free Right-Axis Price Tags
   const axisX = px + pw + 8, tagW = axisW - 10;
   _resolveRightAxisTags(axisTags, 30, py + 16, py + priceH - 16).forEach((t) => {
     if (Math.abs(t.y - t.origY) > 2) { ctx.strokeStyle = t.outline; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(px + pw, t.origY); ctx.lineTo(axisX, t.y); ctx.stroke(); }
@@ -1092,6 +1200,7 @@ export function renderChartWithLevelsCanvas({
     ctx.fillStyle = t.fg; ctx.font = '800 11.5px "JetBrains Mono", monospace'; ctx.textAlign = 'left'; ctx.fillText(t.text, axisX + 8, t.y + 4);
   });
 
+  // 4. BOTTOM PLAYBOOK (PRE) OR 6-CARD LEVEL REACTION SCORECARD (POST)
   const fx = 24, fy = py + ph + 28, fw = W - 48, fh = H - fy - 28;
   drawRoundedRect(ctx, fx, fy, fw, fh, 14); ctx.fillStyle = '#F8FAFC'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1.6; ctx.stroke();
 
@@ -1108,7 +1217,7 @@ export function renderChartWithLevelsCanvas({
     ctx.fillStyle = '#047857'; ctx.fillText(`  T1 ${r2 ? fmtPx(r2.price, 0) : '--'} · T2 ${r3 ? fmtPx(r3.price, 0) : '--'}`, fx + 28, fy + 104);
     ctx.fillStyle = '#0F172A'; ctx.fillText(`• Demand Bounce @ ${s1?.id || 'S1'} (${s1 ? fmtPx(s1.price, 0) : '--'})`, fx + 28, fy + 132);
     ctx.fillStyle = '#047857'; ctx.fillText(`  T1 ${fmtPx(refPrev, 0)} (PDC) · T2 ${r1 ? fmtPx(r1.price, 0) : '--'}`, fx + 28, fy + 152);
-    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText(`Suggested SL Buffer: ±${slBufPts} pts (22% ATR)`, fx + 28, fy + 182);
+    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText(`Suggested SL Buffer: ±${slBufPts} pts (22% ATR)`, fx + 28, fy + 184);
 
     const rx = fx + 28 + colW;
     drawRoundedRect(ctx, rx, fy + 38, colW, fh - 52, 10); ctx.fillStyle = '#FEF2F2'; ctx.fill(); ctx.strokeStyle = 'rgba(239, 68, 68, 0.7)'; ctx.lineWidth = 1.2; ctx.stroke();
@@ -1118,12 +1227,12 @@ export function renderChartWithLevelsCanvas({
     ctx.fillStyle = '#B91C1C'; ctx.fillText(`  T1 ${s2 ? fmtPx(s2.price, 0) : '--'} · T2 ${s3 ? fmtPx(s3.price, 0) : '--'}`, rx + 12, fy + 104);
     ctx.fillStyle = '#0F172A'; ctx.fillText(`• Supply Reject @ ${r1?.id || 'R1'} (${r1 ? fmtPx(r1.price, 0) : '--'})`, rx + 12, fy + 132);
     ctx.fillStyle = '#B91C1C'; ctx.fillText(`  T1 ${fmtPx(refPrev, 0)} (PDC) · T2 ${s1 ? fmtPx(s1.price, 0) : '--'}`, rx + 12, fy + 152);
-    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText('ORB 1m Window: 09:30–09:35 (Wick Retest)', rx + 12, fy + 182);
+    ctx.fillStyle = '#64748B'; ctx.font = '600 11px Inter, sans-serif'; ctx.fillText('ORB 1m Window: 09:30–09:35 (Wick Retest)', rx + 12, fy + 184);
   } else {
     ctx.fillStyle = '#0F172A'; ctx.font = '800 13px Inter, sans-serif'; ctx.textAlign = 'left';
     ctx.fillText('LOCKED LEVEL REACTION SCORECARD (HOW EACH LEVEL PERFORMED)', fx + 16, fy + 24);
     const stats = (analysis?.levelStats || []).slice(0, 6);
-    const cw = (fw - 52) / 3, ch = 76;
+    const cw = (fw - 52) / 3, ch = 78;
     stats.forEach((st, idx) => {
       const rI = Math.floor(idx / 3), cI = idx % 3, bx = fx + 16 + cI * (cw + 10), by = fy + 38 + rI * (ch + 10);
       drawRoundedRect(ctx, bx, by, cw, ch, 9); ctx.fillStyle = '#FFFFFF'; ctx.fill(); ctx.strokeStyle = '#E2E8F0'; ctx.lineWidth = 1; ctx.stroke();
@@ -1132,8 +1241,10 @@ export function renderChartWithLevelsCanvas({
       const tagBg = !tested ? '#F1F5F9' : (st.bounces > 0 ? '#D1FAE5' : st.rejections > 0 ? '#FEE2E2' : '#E0F2FE');
       const tagFg = !tested ? '#64748B' : (st.bounces > 0 ? '#047857' : st.rejections > 0 ? '#B91C1C' : '#0369A1');
       drawRoundedRect(ctx, bx + 10, by + 28, cw - 20, 20, 5); ctx.fillStyle = tagBg; ctx.fill();
-      ctx.fillStyle = tagFg; ctx.font = '800 10.5px Inter, sans-serif'; ctx.fillText(tested ? (st.summaryTag || 'TESTED').slice(0, 24) : 'UNTESTED', bx + 16, by + 41.5);
-      ctx.fillStyle = '#64748B'; ctx.font = '600 10px Inter, sans-serif'; ctx.fillText(tested ? `${st.touches} touch(es) · Max ${Math.round(st.maxMovePts || 0)} pts` : 'Outside active range', bx + 10, by + 64);
+      ctx.fillStyle = tagFg; ctx.font = '800 10.5px Inter, sans-serif'; ctx.fillText(tested ? (st.summaryTag || 'TESTED').slice(0, 26) : 'UNTESTED', bx + 16, by + 41.5);
+      const bestMove = Math.round(st.bestMovePts ?? st.maxMovePts ?? 0);
+      ctx.fillStyle = '#64748B'; ctx.font = '600 10px Inter, sans-serif';
+      ctx.fillText(tested ? `${st.touches} touch(es) · Best Move ${bestMove} pts` : 'Outside active day range', bx + 10, by + 65);
     });
   }
   ctx.textAlign = 'center'; ctx.fillStyle = '#94A3B8'; ctx.font = '700 10px "JetBrains Mono", monospace';
