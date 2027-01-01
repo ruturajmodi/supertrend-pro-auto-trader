@@ -1,4 +1,4 @@
-// js/upstox-ws.js — Upstox Market Data Feed V3 WebSocket + Pure-JS Protobuf Decoder (v4.6.3)
+// js/upstox-ws.js — Upstox Market Data Feed V3 WebSocket + Pure-JS Protobuf Decoder (v4.7.0)
 // - Lightweight `ltpc` mode for Trade-List Spot, Option Chain & Open Positions (up to 5,000 keys)
 // - On-Demand `full` mode ONLY for the single contract open inside the Order Ticket (5-level Bid/Ask Depth + Greeks)
 // - Decodes `ctsVwap` (last 30-min Expiry Settlement VWAP) for 15:00-15:45 IST 0-DTE tracking

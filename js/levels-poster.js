@@ -1,4 +1,4 @@
-// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.6.3)
+// js/levels-poster.js — High-Visibility White-Background Levels Poster & Tall 5m Chart PNG Generator (v4.7.0)
 // Pure HTML5 Canvas (zero external libraries). Clean Levels & Zones ONLY (zero Camarilla/PDH/CPR formula jargon).
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

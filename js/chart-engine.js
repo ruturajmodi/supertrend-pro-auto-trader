@@ -42,6 +42,7 @@ export class WorkstationChart {
       cleanLevels: true,
       orb: true,
       signals: true,
+      sltpBoxes: false,
       trades: true,
       volume: true,
       grid: true
@@ -1132,6 +1133,61 @@ export class WorkstationChart {
           ctx.lineTo(xOf(k), yOf(v1));
           ctx.stroke();
         }
+      }
+    }
+
+    // Optional TradingView-Style SL/TP Risk-Reward Boxes (Up to T3 with T1/T2 dividers — 0ms cost when OFF!)
+    if (this.overlays.sltpBoxes && this.signals.length) {
+      for (const s of this.signals) {
+        if (!Number.isFinite(s.entry) || !Number.isFinite(s.sl) || !Number.isFinite(s.t3)) continue;
+        let idx = -1;
+        if (this.timeframe === '5m' && Number.isInteger(s.barIndex) && this.bars[s.barIndex]?.time === s.timestamp) {
+          idx = s.barIndex;
+        } else {
+          for (let i = startIdx; i < endIdx; i++) {
+            const nextT = i + 1 < this.bars.length ? this.bars[i + 1].time : Infinity;
+            if (s.timestamp >= this.bars[i].time && s.timestamp < nextT) { idx = i; break; }
+          }
+        }
+        if (idx < startIdx || idx >= endIdx) continue;
+        // Simulate exact exit candle index within visible bars so box ends where trade actually exited!
+        const isLong = s.direction === 'LONG';
+        let exIdx = Math.min(this.bars.length - 1, idx + 14);
+        let curSL = s.sl, hitT1 = false, hitT2 = false;
+        const sigDay = new Date(s.timestamp + 19800000).toISOString().slice(0, 10);
+        for (let j = idx + 1; j < this.bars.length; j++) {
+          const bj = this.bars[j];
+          if (new Date(bj.time + 19800000).toISOString().slice(0, 10) !== sigDay) { exIdx = j - 1; break; }
+          if (isLong ? bj.low <= curSL : bj.high >= curSL) { exIdx = j; break; }
+          if (isLong ? bj.high >= s.t3 : bj.low <= s.t3) { exIdx = j; break; }
+          if (Number.isFinite(s.t2) && (isLong ? bj.high >= s.t2 : bj.low <= s.t2)) { hitT1 = true; hitT2 = true; curSL = isLong ? Math.max(curSL, s.t1) : Math.min(curSL, s.t1); }
+          else if (Number.isFinite(s.t1) && (isLong ? bj.high >= s.t1 : bj.low <= s.t1)) { hitT1 = true; curSL = isLong ? Math.max(curSL, s.entry) : Math.min(curSL, s.entry); }
+          exIdx = j;
+        }
+        const k0 = idx - startIdx;
+        const k1 = Math.max(k0 + 2, Math.min(slice.length - 1, exIdx - startIdx));
+        const bx0 = xOf(k0) - barStep * 0.35;
+        const bw = Math.max(barStep * 2.2, (xOf(k1) + barStep * 0.35) - bx0);
+        const yE = yOf(s.entry), ySL = yOf(s.sl), yT3 = yOf(s.t3);
+        ctx.save();
+        // Risk box (Entry -> SL)
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.13)';
+        ctx.fillRect(bx0, Math.min(yE, ySL), bw, Math.max(2, Math.abs(ySL - yE)));
+        ctx.strokeStyle = 'rgba(220, 38, 38, 0.8)'; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(bx0, ySL); ctx.lineTo(bx0 + bw, ySL); ctx.stroke();
+        // Reward box (Entry -> T3)
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.12)';
+        ctx.fillRect(bx0, Math.min(yE, yT3), bw, Math.max(3, Math.abs(yT3 - yE)));
+        ctx.strokeStyle = 'rgba(5, 150, 105, 0.8)'; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(bx0, yT3); ctx.lineTo(bx0 + bw, yT3); ctx.stroke();
+        // Internal T1 & T2 dashed lines
+        ctx.setLineDash([4, 3]); ctx.strokeStyle = 'rgba(16, 185, 129, 0.65)'; ctx.lineWidth = 1;
+        if (Number.isFinite(s.t1)) { const yt1 = yOf(s.t1); ctx.beginPath(); ctx.moveTo(bx0, yt1); ctx.lineTo(bx0 + bw, yt1); ctx.stroke(); }
+        if (Number.isFinite(s.t2)) { const yt2 = yOf(s.t2); ctx.beginPath(); ctx.moveTo(bx0, yt2); ctx.lineTo(bx0 + bw, yt2); ctx.stroke(); }
+        ctx.setLineDash([]);
+        ctx.strokeStyle = th.accent; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(bx0, yE); ctx.lineTo(bx0 + bw, yE); ctx.stroke();
+        ctx.restore();
       }
     }
 

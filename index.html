@@ -11,11 +11,11 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./css/tokens.css?v=4.6.3" />
-  <link rel="stylesheet" href="./css/workstation.css?v=4.6.3" />
+  <link rel="stylesheet" href="./css/tokens.css?v=4.7.0" />
+  <link rel="stylesheet" href="./css/workstation.css?v=4.7.0" />
 </head>
 <body>
-  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.6.3) -->
+  <!-- CREATIVE LAUNCH SPLASH SCREEN (v4.7.0) -->
   <div id="app-splash-screen" class="app-splash" title="Tap anywhere to skip">
     <div class="splash-core">
       <div class="splash-emblem-wrap">
@@ -40,7 +40,7 @@
       </svg>
       <div>
         <div class="splash-title">SUPERTREND PRO</div>
-        <div class="splash-sub">AUTO TRADER · v4.6.3</div>
+        <div class="splash-sub">AUTO TRADER · v4.7.0</div>
       </div>
       <div class="splash-progress-track">
         <div id="splash-progress-fill" class="splash-progress-fill"></div>
@@ -215,7 +215,7 @@
         </button>
         <div class="sidebar-version sidebar-meta-text">
           <span>Workstation</span>
-          <span class="num">v4.6.3</span>
+          <span class="num">v4.7.0</span>
         </div>
       </div>
     </aside>
@@ -361,6 +361,7 @@
               <button class="chip-toggle on" data-ov="cleanLevels">R/S Levels</button>
             <button class="chip-toggle on" data-ov="orb" title="09:30–09:35 ORB (1m Entry) High / Mid / Low">ORB 9:30</button>
               <button class="chip-toggle on" data-ov="signals">Signals</button>
+              <button class="chip-toggle" data-ov="sltpBoxes" title="Overlay TradingView-Style SL/TP Risk-Reward Boxes (Up to T3 with T1/T2 lines)">SL/TP Boxes</button>
               <button class="chip-toggle on" data-ov="trades">Trades</button>
               <button class="chip-toggle on" data-ov="volume">Vol</button>
             </div>
@@ -980,7 +981,7 @@
           <div class="panel" style="margin:0;">
             <div class="panel-hdr">
               <span class="panel-title">Time-of-Day &amp; Strength Performance Heatmap</span>
-              <span class="badge b-accent" style="font-size:10px;">v4.6.3 Pro Journal</span>
+              <span class="badge b-accent" style="font-size:10px;">v4.7.0 Pro Journal</span>
             </div>
             <div id="ledger-journal-heatmaps"></div>
           </div>
@@ -1361,6 +1362,65 @@
             <button class="btn btn-sm" data-jump="backtest">Compare 12 SL Models in Backtester →</button>
           </div>
         </div>
+        <!-- STRATEGY-WISE VISUAL REPLAY CHART WITH SL/TP RISK-REWARD BOXES (UP TO T3 · LAZY MODULE!) -->
+        <div class="panel" style="margin-bottom:12px;border-left:3px solid var(--accent);">
+          <div class="panel-hdr" style="flex-wrap:wrap;gap:6px;">
+            <div>
+              <span class="panel-title">Strategy-Wise Visual Chart — SL / TP Boxes (Up to T3)</span>
+              <span class="badge b-accent" style="font-size:10px;margin-left:6px;">All 75 × 5m Candles · Lazy Module</span>
+            </div>
+            <div class="flex" style="flex-wrap:wrap;gap:5px;">
+              <select id="st-rep-sym" class="sel sel-sm num" style="font-weight:700;">
+                <option value="NIFTY">NIFTY</option>
+                <option value="SENSEX">SENSEX</option>
+                <option value="BANKNIFTY">BANKNIFTY</option>
+                <option value="FINNIFTY">FINNIFTY</option>
+                <option value="MIDCPNIFTY">MIDCPNIFTY</option>
+              </select>
+              <select id="st-rep-strat" class="sel sel-sm">
+                <option value="SUPERTREND_PRO_V2">Supertrend Pro V2 (5m)</option>
+                <option value="ORB_930_935">09:30–09:35 ORB (1m)</option>
+                <option value="VWAP_PRICE_ACTION">VWAP Price Action (5m)</option>
+                <option value="HERO_ZERO_EXPIRY">⚡ Hero-Zero 0-DTE</option>
+                <option value="ALL">All Strategies Combined</option>
+              </select>
+              <select id="st-rep-date" class="sel sel-sm num">
+                <option value="LATEST">Latest Session</option>
+              </select>
+              <select id="st-rep-exit" class="sel sel-sm">
+                <option value="PARTIAL_T1_TRAIL">50% T1 + Trail</option>
+                <option value="BOOK_T1">Book 100% T1</option>
+                <option value="FULL_TRAIL">Full Trail</option>
+              </select>
+              <button id="btn-st-rep-dl" class="btn btn-sm btn-ghost">↓ Strategy PNG</button>
+              <button id="btn-st-rep-tg" class="btn btn-sm btn-bull">✈ Send to TG</button>
+            </div>
+          </div>
+
+          <div id="st-rep-kpis" class="kpi-strip" style="margin-bottom:8px;"></div>
+
+          <div style="position:relative;width:100%;height:430px;margin-bottom:8px;">
+            <canvas id="strat-replay-canvas" style="width:100%;height:100%;display:block;border-radius:10px;"></canvas>
+          </div>
+          <div class="muted" style="font-size:11px;margin-bottom:8px;">
+            Red box = Risk (<code>Entry → SL</code>) · Green box = Reward up to <strong>T3</strong> with dashed <code>T1</code> &amp; <code>T2</code> milestone lines (<code>✓</code> marks targets reached). Indicators auto-switch to match the selected strategy.
+          </div>
+
+          <div class="table-wrap" style="max-height:210px;overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (IST)</th><th>Strategy</th><th>Dir / Strength</th><th>Entry</th><th>SL</th>
+                  <th>T1 / T2 / T3</th><th>Outcome</th><th>Spot Pts</th><th>R</th><th>Est Opt Net ₹</th>
+                </tr>
+              </thead>
+              <tbody id="st-rep-tbody">
+                <tr><td colspan="10" class="muted">Loading strategy replay…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="grid-3" id="strategy-centre-grid"></div>
       </section>
 
@@ -1773,7 +1833,7 @@
               <div class="panel" style="background:var(--bg-subtle);padding:10px 12px;margin:10px 0;border-left:3px solid var(--bull);">
                 <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
                   <strong style="font-size:12px;">🛡️ Smart Risk &amp; Execution Protection Guards (Browser + Cloud 24×7)</strong>
-                  <span class="badge b-bull" style="font-size:10px;">v4.6.3 · 0ms Overhead</span>
+                  <span class="badge b-bull" style="font-size:10px;">v4.7.0 · 0ms Overhead</span>
                 </div>
                 <div class="grid-3" style="gap:8px;margin-bottom:8px;">
                   <div style="display:flex;align-items:flex-end;">
@@ -1960,6 +2020,16 @@
                     </label>
                     <label class="field-lbl">Send Time (IST · Once Daily · Default 15:35)</label>
                     <input id="notif-post-chart-time" type="time" class="inp inp-sm num" value="15:35" />
+                    <label class="row" style="padding:5px 0 2px;margin-top:5px;border-top:1px dashed var(--border-subtle);cursor:pointer;">
+                      <span style="font-size:11px;font-weight:700;">📊 Also Send Strategy SL/TP Chart (Optional)</span>
+                      <input type="checkbox" id="notif-post-strat-chart-on" />
+                    </label>
+                    <select id="notif-post-strat-filter" class="sel sel-sm" style="margin-top:3px;" title="Strategy included in optional 15:35 Strategy SL/TP PNG">
+                      <option value="ALL">All Strategies Combined</option>
+                      <option value="SUPERTREND_PRO_V2">Supertrend Pro V2</option>
+                      <option value="ORB_930_935">09:30–09:35 ORB</option>
+                      <option value="VWAP_PRICE_ACTION">VWAP Price Action</option>
+                    </select>
                   </div>
                 </div>
                 <div class="grid-2" style="gap:10px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
@@ -2258,6 +2328,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=4.6.3"></script>
+  <script type="module" src="./js/app.js?v=4.7.0"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-// Cloudflare Worker (Production v4.6.3):
+// Cloudflare Worker (Production v4.7.0):
 // - True 24x7 Closed-App Cloud Background Trading Engine (Cron Trigger `* * * * *`):
 //   Runs Supertrend Pro V2 + chosen SL model on your synced Index Spot Trading List,
 //   executes new Paper/Live trades into D1, trails Spot SL (T1->Cost, T2->T1, T3/SL/15:15 EOD Exit),
@@ -1080,6 +1080,254 @@ async function sendCloudTradeListCharts(env, cloudCfg, { phase = 'PRE', dateKey 
         }
       }
       results.push({ sym, phase: isPost ? 'POST' : 'PRE', ok: false, error: err.message });
+    }
+  }
+  return results;
+}
+
+
+/* ---------- Strategy-Wise Cloud Chart PNG with SL/TP Boxes up to T3 (v4.7.0 — Optional 15:35 Toggle + /strat Command) ---------- */
+function wSimulateSessionStrategyBoxes(sym, sessionBars = [], bars5mFull = [], bars1m = [], strategyFilter = 'ALL', stratCfg = {}) {
+  if (!sessionBars.length) return [];
+  const sf = String(strategyFilter || 'ALL').toUpperCase();
+  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const sessDay = getDayIST(sessionBars[0].time);
+  const rawSigs = [];
+
+  // Scan confirmed bars of `sessDay` using our existing Cloud strategy evaluators!
+  const startFullIdx = bars5mFull.findIndex((b) => getDayIST(b.time) === sessDay);
+  if (startFullIdx >= 0) {
+    for (let k = Math.max(25, startFullIdx); k < bars5mFull.length; k++) {
+      if (getDayIST(bars5mFull[k].time) !== sessDay) break;
+      const slice5 = bars5mFull.slice(0, k + 1);
+      if (sf === 'ALL' || sf === 'SUPERTREND_PRO_V2' || sf === 'ST') {
+        const s1 = wEvaluateLatestClosedSignal(sym, slice5, stratCfg);
+        if (s1 && getDayIST(s1.timestamp) === sessDay && !rawSigs.some((x) => x.id === s1.id)) rawSigs.push(s1);
+      }
+      if (sf === 'ALL' || sf === 'VWAP_PRICE_ACTION' || sf === 'VWAP') {
+        const s2 = wEvaluateLatestClosedVwapSignal(sym, slice5, stratCfg);
+        if (s2 && getDayIST(s2.timestamp) === sessDay && !rawSigs.some((x) => x.id === s2.id)) rawSigs.push(s2);
+      }
+    }
+  }
+  if ((sf === 'ALL' || sf === 'ORB_930_935' || sf === 'ORB') && bars1m.length >= 15) {
+    const day1mEnd = bars1m.length;
+    for (let m = 15; m <= day1mEnd; m += 3) {
+      const s3 = wEvaluateLatestClosedOrb1mSignal(sym, bars5mFull, bars1m.slice(0, m), stratCfg);
+      if (s3 && getDayIST(s3.timestamp) === sessDay && !rawSigs.some((x) => x.id === s3.id)) rawSigs.push(s3);
+    }
+  }
+
+  rawSigs.sort((a, b) => a.timestamp - b.timestamp);
+  const outcomes = [];
+  for (const sig of rawSigs.slice(0, 8)) {
+    const entIdx = sessionBars.findIndex((b) => b.time >= sig.timestamp);
+    if (entIdx < 0) continue;
+    const isLong = sig.direction === 'LONG';
+    const entry = Number(sig.entry), sl = Number(sig.sl), t1 = Number(sig.t1), t2 = Number(sig.t2), t3 = Number(sig.t3);
+    const risk = Math.max(1, Math.abs(entry - sl));
+    let curSL = sl, hitT1 = false, hitT2 = false, exIdx = sessionBars.length - 1, exPx = sessionBars[exIdx].close, outcome = 'EOD';
+    for (let j = entIdx + 1; j < sessionBars.length; j++) {
+      const b = sessionBars[j];
+      if (isLong ? b.low <= curSL : b.high >= curSL) { exIdx = j; exPx = curSL; outcome = hitT2 ? 'TRAIL T1' : hitT1 ? 'TRAIL BE' : 'SL'; break; }
+      if (isLong ? b.high >= t3 : b.low <= t3) { exIdx = j; exPx = t3; hitT1 = true; hitT2 = true; outcome = 'T3'; break; }
+      if (isLong ? b.high >= t2 : b.low <= t2) { hitT1 = true; hitT2 = true; curSL = isLong ? Math.max(curSL, t1) : Math.min(curSL, t1); }
+      else if (isLong ? b.high >= t1 : b.low <= t1) { hitT1 = true; curSL = isLong ? Math.max(curSL, entry) : Math.min(curSL, entry); }
+    }
+    const pts = Number(((isLong ? (exPx - entry) : (entry - exPx))).toFixed(1));
+    const rMult = Number((pts / risk).toFixed(2));
+    outcomes.push({
+      strategyId: sig.strategyId || 'SUPERTREND_PRO_V2',
+      direction: sig.direction, tier: sig.tier || 'NORMAL',
+      entIdx, exIdx: Math.max(entIdx + 2, exIdx),
+      entry, sl, t1, t2, t3, exPx, pts, rMult, outcome,
+      t1Hit: hitT1, t2Hit: hitT2, t3Hit: outcome === 'T3'
+    });
+  }
+  return outcomes;
+}
+
+async function renderCloudStrategyChartPNG({ symbol = 'NIFTY', dateStr = '', strategyFilter = 'ALL', bars5m = [], boxes = [] }) {
+  const W = 900, H = 1380;
+  const g = _createCanvasBuf(W, H);
+  g.fillRect(0, 0, W, H, 255, 255, 255, 255);
+  g.strokeRect(8, 8, W - 16, H - 16, 203, 213, 225, 255);
+  g.fillRect(10, 10, W - 20, 8, 29, 78, 216, 255);
+
+  const plotBars = (bars5m || []).filter((b) => b && Number.isFinite(b.open) && Number.isFinite(b.close)).slice(0, 78);
+  const nBars = plotBars.length;
+  const wins = boxes.filter((x) => x.pts > 0).length;
+  const losses = boxes.filter((x) => x.pts < 0).length;
+  const winPct = boxes.length ? Math.round((wins / boxes.length) * 100) : 0;
+  const totPts = boxes.reduce((s, x) => s + x.pts, 0);
+
+  const hX = 20, hY = 26, hW = W - 40, hH = 114;
+  g.fillRect(hX, hY, hW, hH, 248, 250, 252, 255);
+  g.strokeRect(hX, hY, hW, hH, 226, 232, 240, 255);
+  g.fillRect(hX + 12, hY + 10, 290, 22, 224, 242, 254, 255);
+  g.strokeRect(hX + 12, hY + 10, 290, 22, 29, 78, 216, 210);
+  g.drawText(`STRATEGY REPLAY | ${strategyFilter} (UP TO T3)`, hX + 18, hY + 17, 29, 78, 216, 1, 'left');
+  g.drawText(`${dateStr} | ALL ${nBars}/75 (5M)`, hX + hW - 14, hY + 17, 100, 116, 139, 1, 'right');
+
+  g.drawText(`${symbol} STRATEGY SL/TP BOXES`, hX + 14, hY + 44, 15, 23, 42, 2, 'left');
+  g.drawText(`${totPts >= 0 ? '+' : ''}${Math.round(totPts)} PTS (${winPct}% W)`, hX + hW - 14, hY + 44, totPts >= 0 ? 5 : 220, totPts >= 0 ? 150 : 38, totPts >= 0 ? 105 : 38, 2, 'right');
+  g.drawText(`SIGNALS: ${boxes.length}  |  ${wins}W / ${losses}L  |  RED=RISK(SL)  GREEN=REWARD(T1/T2/T3)`, hX + 14, hY + 86, 71, 85, 105, 1, 'left');
+
+  const pX = 20, pY = hY + hH + 12, axisW = 128, pW = W - 40 - axisW, pH = 920;
+  const volH = 104, priceH = pH - volH - 12;
+  g.fillRect(pX, pY, pW, pH, 255, 255, 255, 255);
+  g.strokeRect(pX, pY, pW, pH, 203, 213, 225, 255);
+
+  const allP = [];
+  plotBars.forEach((b) => allP.push(b.high, b.low));
+  boxes.forEach((bx) => allP.push(bx.entry, bx.sl, bx.t3));
+  let minP = Math.min(...allP), maxP = Math.max(...allP);
+  if (!Number.isFinite(minP) || maxP <= minP) { minP = 24900; maxP = 25200; }
+  const pad = (maxP - minP) * 0.08;
+  minP -= pad; maxP += pad;
+  const yOf = (p) => pY + 14 + ((maxP - p) / (maxP - minP)) * (priceH - 22);
+
+  const getMinIST = (ts) => { const d = new Date(ts + 19800000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+  const leftPad = 10, stepX = (pW - 20) / 75;
+  const xOfSlot = (s) => pX + leftPad + (s + 0.5) * stepX;
+  const barSlots = plotBars.map((b, i) => {
+    const m = getMinIST(b.time);
+    return (m >= 550 && m <= 940) ? Math.max(0, Math.min(74, Math.floor((m - 555) / 5))) : Math.max(0, Math.min(74, i));
+  });
+  const xOfBar = (i) => xOfSlot(barSlots[i] ?? i);
+
+  for (let k = 1; k < 8; k++) g.hLine(pX + 1, pX + pW - 1, pY + (priceH * k) / 8, 234, 240, 248, 255, 0);
+  const volTop = pY + priceH + 6;
+  g.hLine(pX + 1, pX + pW - 1, volTop, 216, 224, 234, 255, 0);
+
+  for (const [slot, lbl] of [[0, '09:15'], [12, '10:15'], [24, '11:15'], [36, '12:15'], [48, '13:15'], [60, '14:15'], [72, '15:15']]) {
+    const vx = Math.round(xOfSlot(slot));
+    g.vLine(vx, pY + 1, pY + pH - 1, 238, 243, 249, 255, 0);
+    g.drawText(lbl, vx, pY + pH + 8, 100, 116, 139, 1, 'center');
+  }
+
+  // Draw SL/TP Boxes (Entry -> SL red, Entry -> T3 green, dashed T1 & T2 dividers!)
+  for (const bx of boxes) {
+    const x0 = Math.round(xOfBar(bx.entIdx) - stepX * 0.35);
+    const x1 = Math.round(xOfBar(Math.min(nBars - 1, bx.exIdx)) + stepX * 0.35);
+    const bw = Math.max(16, x1 - x0);
+    const yE = yOf(bx.entry), ySL = yOf(bx.sl), yT1 = yOf(bx.t1), yT2 = yOf(bx.t2), yT3 = yOf(bx.t3);
+    g.fillRect(x0, Math.min(yE, ySL), bw, Math.max(3, Math.abs(ySL - yE)), 239, 68, 68, 36);
+    g.hLine(x0, x0 + bw, ySL, 220, 38, 38, 220, 0);
+    g.fillRect(x0, Math.min(yE, yT3), bw, Math.max(4, Math.abs(yT3 - yE)), 16, 185, 129, 34);
+    g.hLine(x0, x0 + bw, yT3, 5, 150, 105, 220, 0);
+    g.hLine(x0, x0 + bw, yT1, 5, 150, 105, bx.t1Hit ? 235 : 135, 4);
+    g.hLine(x0, x0 + bw, yT2, 5, 150, 105, bx.t2Hit ? 235 : 135, 4);
+    g.hLine(x0, x0 + bw, yE, 37, 99, 235, 230, 0);
+  }
+
+  // Volume bars + Candlesticks
+  const hasVol = plotBars.some((b) => (Number(b.volume) || 0) > 0);
+  const volVals = plotBars.map((b) => hasVol ? (Number(b.volume) || 0) : Math.max(1, b.high - b.low));
+  const maxV = Math.max(1, ...volVals), vBW = Math.max(2, Math.floor(stepX * 0.6));
+  const bodyW = Math.max(3, Math.min(8, Math.floor(stepX * 0.64)));
+  for (let i = 0; i < nBars; i++) {
+    const b = plotBars[i], xc = Math.round(xOfBar(i)), bull = b.close >= b.open;
+    const vh = Math.max(2, Math.round((volVals[i] / maxV) * (volH - 18)));
+    g.fillRect(xc - Math.floor(vBW / 2), pY + pH - 4 - vh, vBW, vh, bull ? 16 : 239, bull ? 185 : 68, bull ? 129 : 68, 110);
+    const rC = bull ? 5 : 220, gC = bull ? 150 : 38, bC = bull ? 105 : 38;
+    g.vLine(xc, yOf(b.high), yOf(b.low), rC, gC, bC, 255, 0);
+    const yT = yOf(Math.max(b.open, b.close)), yB = yOf(Math.min(b.open, b.close));
+    g.fillRect(xc - Math.floor(bodyW / 2), yT, bodyW, Math.max(2, yB - yT), rC, gC, bC, 255);
+  }
+
+  // Outcome badges on top of candles
+  for (const bx of boxes) {
+    const xc = Math.round((xOfBar(bx.entIdx) + xOfBar(Math.min(nBars - 1, bx.exIdx))) / 2);
+    const isWin = bx.pts > 0;
+    const lbl = `${bx.outcome} ${bx.pts >= 0 ? '+' : ''}${Math.round(bx.pts)}PT`;
+    const bw = lbl.length * 6 + 10;
+    const bx0 = Math.max(pX + 6, Math.min(pX + pW - bw - 6, Math.round(xc - bw / 2)));
+    const by0 = Math.max(pY + 12, Math.min(pY + priceH - 22, Math.round(Math.min(yOf(bx.t3), yOf(bx.sl)) - 20)));
+    g.fillRect(bx0, by0, bw, 16, isWin ? 209 : 254, isWin ? 250 : 226, isWin ? 229 : 226, 255);
+    g.strokeRect(bx0, by0, bw, 16, isWin ? 5 : 220, isWin ? 150 : 38, isWin ? 105 : 38, 220);
+    g.drawText(lbl, bx0 + 5, by0 + 4, isWin ? 4 : 185, isWin ? 120 : 28, isWin ? 87 : 28, 1, 'left');
+  }
+
+  // Right price axis
+  const axisX = pX + pW + 8;
+  for (let k = 0; k <= 6; k++) {
+    const v = maxP - ((maxP - minP) * k) / 6;
+    g.drawText(String(Math.round(v)), axisX + 4, pY + 14 + ((priceH - 22) * k) / 6 - 3, 100, 116, 139, 1, 'left');
+  }
+
+  // Bottom Trade Summary Panel
+  const fX = 20, fY = pY + pH + 26, fW = W - 40, fH = H - fY - 22;
+  g.fillRect(fX, fY, fW, fH, 248, 250, 252, 255);
+  g.strokeRect(fX, fY, fW, fH, 226, 232, 240, 255);
+  g.drawText(`STRATEGY TRADE SUMMARY (${boxes.length} SIGNAL(S) · REWARD BOX UP TO T3)`, fX + 14, fY + 12, 15, 23, 42, 1, 'left');
+  if (!boxes.length) {
+    g.drawText('NO CONFIRMED SIGNALS TODAY - CAPITAL PRESERVED', fX + Math.round(fW / 2), fY + Math.round(fH / 2), 100, 116, 139, 1, 'center');
+  } else {
+    const cW = Math.floor((fW - 44) / 3), cH = 78;
+    boxes.slice(0, 6).forEach((bx, idx) => {
+      const rI = Math.floor(idx / 3), cI = idx % 3, x = fX + 12 + cI * (cW + 10), y = fY + 30 + rI * (cH + 10);
+      const isWin = bx.pts > 0;
+      g.fillRect(x, y, cW, cH, 255, 255, 255, 255);
+      g.strokeRect(x, y, cW, cH, isWin ? 16 : 239, isWin ? 185 : 68, isWin ? 129 : 68, 200);
+      g.drawText(`${wFmtStratShort(bx.strategyId)} ${bx.direction}`, x + 8, y + 10, isWin ? 4 : 185, isWin ? 120 : 28, isWin ? 87 : 28, 1, 'left');
+      g.fillRect(x + 8, y + 26, cW - 16, 18, isWin ? 209 : 254, isWin ? 250 : 226, isWin ? 229 : 226, 255);
+      g.drawText(`${bx.outcome} ${bx.pts >= 0 ? '+' : ''}${Math.round(bx.pts)}PT (${bx.rMult}R)`.slice(0, 24), x + 12, y + 31, isWin ? 4 : 185, isWin ? 120 : 28, isWin ? 87 : 28, 1, 'left');
+      g.drawText(`E:${Math.round(bx.entry)} SL:${Math.round(bx.sl)} T3:${Math.round(bx.t3)}`, x + 8, y + 54, 100, 116, 139, 1, 'left');
+    });
+  }
+  return _encodeRgbaToPngBlob(W, H, g.buf);
+}
+
+async function sendCloudStrategyCharts(env, cloudCfg, { dateKey = '', strategyFilter = 'ALL', force = false } = {}) {
+  const syms = (Array.isArray(cloudCfg?.tradingInstruments) && cloudCfg.tradingInstruments.length ? cloudCfg.tradingInstruments : ['NIFTY']).filter((s) => INDEX_META[s]);
+  const chatId = cloudCfg?.notif?.telegramChatId || env?.TELEGRAM_CHAT_ID || '';
+  const upstoxTok = await getUpstoxToken(env);
+  const results = [];
+
+  for (let idx = 0; idx < syms.length; idx++) {
+    const sym = syms[idx];
+    const meta = INDEX_META[sym];
+    const evId = `STRAT_CHART_${dateKey}_${sym}_${strategyFilter}`;
+    if (!force && env?.DB) {
+      const claim = await env.DB.prepare('INSERT OR IGNORE INTO notifications_sent (event_id, event_type, channel_summary, sent_at) VALUES (?, ?, ?, ?)')
+        .bind(evId, 'STRAT_CHART', 'TELEGRAM_PHOTO', Date.now()).run().catch(() => null);
+      if (claim && (claim?.meta?.changes ?? 0) === 0) continue;
+    }
+    try {
+      let bars5m = [], bars1m = [];
+      const uKey = SYMBOL_TO_UPSTOX_INDEX[sym];
+      if (upstoxTok && uKey) {
+        const [u5, u1] = await Promise.all([
+          fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '5m', days: 7 }).catch(() => null),
+          fetchUpstoxCandlesV3(env, { instrumentKey: uKey, interval: '1m', days: 2 }).catch(() => null)
+        ]);
+        if (u5?.ok && u5.bars?.length >= 15) bars5m = u5.bars;
+        if (u1?.ok && u1.bars?.length >= 15) bars1m = u1.bars;
+      }
+      if (bars5m.length < 15) {
+        const y5 = await fetchYahooBars(meta.yahoo, '5m', '5d').catch(() => null);
+        if (y5?.bars?.length) bars5m = y5.bars;
+      }
+      if (!bars5m.length) { results.push({ sym, ok: false, error: 'No 5m bars' }); continue; }
+      const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+      const uDays = Array.from(new Set(bars5m.map((b) => getDayIST(b.time)))).sort();
+      const targetDay = uDays[uDays.length - 1];
+      const sess5m = bars5m.filter((b) => getDayIST(b.time) === targetDay);
+      const boxes = wSimulateSessionStrategyBoxes(sym, sess5m, bars5m, bars1m, strategyFilter, cloudCfg.strategyCfg || {});
+      const pngBlob = await renderCloudStrategyChartPNG({ symbol: sym, dateStr: targetDay, strategyFilter, bars5m: sess5m, boxes });
+      const wins = boxes.filter((x) => x.pts > 0).length;
+      const totPts = boxes.reduce((s, x) => s + x.pts, 0);
+      const caption = [
+        `${totPts >= 0 ? '🟢' : '🔴'} <b>${sym} · STRATEGY SL/TP CHART (${strategyFilter})</b>`,
+        `📊 <b>${boxes.length} Signals · ${wins}W/${boxes.length - wins}L · Spot ${totPts >= 0 ? '+' : ''}${totPts.toFixed(0)} pts</b>`,
+        `📅 <code>${targetDay}</code> · Reward Boxes: <code>SL → T3 (T1/T2 lines)</code>`
+      ].join('\\n');
+      const tgOut = await sendTelegramPhoto(env, chatId, pngBlob, caption, `${sym.toLowerCase()}-strategy-${targetDay}.png`);
+      results.push({ sym, ok: Boolean(tgOut.ok), error: tgOut.error || null });
+      if (idx + 1 < syms.length) await new Promise((r) => setTimeout(r, 900));
+    } catch (err) {
+      results.push({ sym, ok: false, error: err.message });
     }
   }
   return results;
@@ -2619,6 +2867,14 @@ async function runCloudBackgroundEngine(env, { manualTrigger = false } = {}) {
   if (postChartEnabled && isPostMarketWindow) {
     const postRes = await sendCloudTradeListCharts(env, cloudCfg, { phase: 'POST', dateKey, force: false });
     postRes.filter((r) => r.ok).forEach((r) => report.actions.push(`POST_CHART_PNG_SENT:${r.sym}`));
+    if (cloudCfg.notif?.postStrategyChartEnabled === true) {
+      const sRes = await sendCloudStrategyCharts(env, cloudCfg, {
+        dateKey,
+        strategyFilter: cloudCfg.notif?.postStrategyChartFilter || 'ALL',
+        force: false
+      });
+      sRes.filter((r) => r.ok).forEach((r) => report.actions.push(`POST_STRAT_CHART_SENT:${r.sym}`));
+    }
   }
 
   if (!isMarketOpen && !manualTrigger) {
@@ -3629,7 +3885,7 @@ async function buildNseOptionChain(symbol, { expiry = '', strikeStep = 50, strik
 }
 
 
-/* ---------- 2-Way Telegram Bot Webhook Engine (v4.6.3 — Zero Overhead on Cron/Live Ticks!) ---------- */
+/* ---------- 2-Way Telegram Bot Webhook Engine (v4.7.0 — Zero Overhead on Cron/Live Ticks!) ---------- */
 async function handleTelegramWebhook(env, update) {
   const token = env?.TELEGRAM_BOT_TOKEN;
   if (!token) return { ok: false, reason: 'TELEGRAM_BOT_TOKEN not set' };
@@ -3871,18 +4127,27 @@ async function handleTelegramWebhook(env, update) {
     await sendCloudTradeListCharts(env, { ...cloudCfg, tradingInstruments: [INDEX_META[sym] ? sym : 'NIFTY'], notif: { ...(cloudCfg.notif || {}), telegramChatId: chatId } }, { phase: istMins >= 915 ? 'POST' : 'PRE', dateKey, force: true });
     return { ok: true, cmd };
   }
+  if (cmd === '/strat') {
+    const parts = String(msg.text || '').trim().split(/\s+/);
+    const sym = String(parts[1] || cloudCfg.tradingInstruments?.[0] || 'NIFTY').toUpperCase();
+    const stratF = String(parts[2] || cloudCfg.notif?.postStrategyChartFilter || 'ALL').toUpperCase();
+    const dateKey = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+    await sendCloudStrategyCharts(env, { ...cloudCfg, tradingInstruments: [INDEX_META[sym] ? sym : 'NIFTY'], notif: { ...(cloudCfg.notif || {}), telegramChatId: chatId } }, { dateKey, strategyFilter: stratF, force: true });
+    return { ok: true, cmd };
+  }
   if (cmd === '/exec') {
     const res = await executePendingSignalFromTg('LATEST', chatId);
     if (!res.ok) await sendTelegram(env, chatId, `⚠️ <b>Execute Blocked:</b> ${res.msg}`);
     return res;
   }
   await sendTelegram(env, chatId, [
-    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.6.3)</b>`,
+    `🤖 <b>SUPERTREND PRO BOT COMMANDS (v4.7.0)</b>`,
     `/pnl — Today + Overall Net P&amp;L &amp; Equity`,
     `/open — Live Open Positions (with Book Now buttons)`,
     `/pause · /resume — Pause or Resume Auto-Trading`,
     `/exitall — Emergency Exit All Open Positions`,
     `/chart NIFTY — Send 75-Candle Levels Chart PNG`,
+    `/strat NIFTY ALL — Send Strategy SL/TP Boxes Chart PNG`,
     `/exec — Execute Latest Pending Signal`
   ].join('\n'));
   return { ok: true, cmd: '/help' };
@@ -3907,7 +4172,7 @@ export default {
       const cloudStatus = await kvGet(env, 'cloud_auto_status', null);
       return new Response(JSON.stringify({
         ok: true,
-        version: '4.6.3',
+        version: '4.7.0',
         d1Bound: Boolean(env?.DB),
         durableObjectBound: Boolean(env?.TRADE_COORDINATOR),
         telegramConfigured: Boolean(env?.TELEGRAM_BOT_TOKEN),

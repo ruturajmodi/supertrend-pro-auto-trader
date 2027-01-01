@@ -548,7 +548,16 @@ for (const st of rxOut.levelStats) {
   assert.ok(Number.isFinite(st.bestMovePts), 'Every levelStat must expose numeric bestMovePts');
 }
 
-console.log('ALL v4.6.3 REDESIGN TESTS PASSED');
+// 38. Verify v4.7.0 Strategy-Wise Chart Meta & Notification-First Telegram Caption (SL/TP Boxes up to T3)
+assert.ok(STRATEGY_CHART_META.SUPERTREND_PRO_V2 && STRATEGY_CHART_META.ORB_930_935 && STRATEGY_CHART_META.VWAP_PRICE_ACTION, 'Strategy chart meta must cover all core engines');
+const stCap = buildStrategyChartTelegramCaption({
+  symbol: 'NIFTY', strategyId: 'ORB_930_935', sessionDate: '2026-12-31',
+  exitRule: 'PARTIAL_T1_TRAIL', summary: { total: 3, wins: 2, losses: 1, winPct: 67, sumPts: 92, sumNetINR: 5400, avgR: 1.45 }
+});
+assert.ok(stCap.includes('NIFTY') && stCap.includes('ORB') && stCap.includes('SL → T3'), 'Strategy chart caption must summarize signals, net ₹ & SL->T3 boxes');
+
+console.log('ALL v4.7.0 REDESIGN TESTS PASSED');
+
 
 
 

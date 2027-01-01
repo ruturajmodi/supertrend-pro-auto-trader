@@ -1,4 +1,4 @@
-// js/app.js — Institutional Workstation Controller (v4.6.3)
+// js/app.js — Institutional Workstation Controller (v4.7.0)
 // Reactive multi-timeframe workstation with broker-grade adjustable chart, Live Ticker,
 // Clean Levels Market Stage & R/S Analyzer, Fit-to-Screen Live Signals with Take/Skip Scenario,
 // Real-Market Automation Controls, Global Reactive Propagation, Themes, Animations & Upgraded Mobile UX.
@@ -2077,7 +2077,7 @@ async function fetchInstrumentData(symbol, silent = false, fromAutoPoll = false)
 }
 
 // ---------- Multi-Timeframe Chart Sync (Fixes EMA/Indicators on ALL Timeframes!) ----------
-// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.6.3 — 0KB Initial Boot Cost!) ----------
+// ---------- Lazy-Loaded Desktop Dual-Chart Split View (v4.7.0 — 0KB Initial Boot Cost!) ----------
 let _splitCtrlPromise = null;
 let splitChartCtrl = null;
 
@@ -2534,6 +2534,8 @@ async function syncCloudAutomationConfig(silent = true) {
         autoChartBriefings: notifMgr.prefs.autoChartBriefings !== false,
         preMarketChartEnabled: notifMgr.prefs.preMarketChartEnabled !== false,
         postMarketChartEnabled: notifMgr.prefs.postMarketChartEnabled !== false,
+        postStrategyChartEnabled: Boolean(notifMgr.prefs.postStrategyChartEnabled),
+        postStrategyChartFilter: notifMgr.prefs.postStrategyChartFilter || 'ALL',
         preMarketChartTime: notifMgr.prefs.preMarketChartTime || '09:05',
         postMarketChartTime: notifMgr.prefs.postMarketChartTime || '15:35',
         healthCheckEnabled: notifMgr.prefs.healthCheckEnabled !== false,
@@ -5871,7 +5873,7 @@ function getFilteredHistoryTrades() {
   });
 }
 
-// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.6.3) ----------
+// ---------- Trade Manager: Persistent P&L Ledger & Monthly Calendar Heatmap (v4.7.0) ----------
 function getFilteredLedgerDays(summary) {
   const period = document.getElementById('led-period-filter')?.value || 'ALL';
   const todayIso = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -5884,7 +5886,7 @@ function getFilteredLedgerDays(summary) {
   });
 }
 
-// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.6.3 — Loads ONLY on Trade Manager Page!) ----------
+// ---------- Lazy-Loaded Trade Manager Pro Journal & Analytics (v4.7.0 — Loads ONLY on Trade Manager Page!) ----------
 let _tradeJournalMod = null;
 async function loadTradeJournalModule() {
   if (!_tradeJournalMod) _tradeJournalMod = await import('./trade-journal.js');
@@ -6678,7 +6680,213 @@ function renderBacktestPage() {
 }
 
 // ---------- PAGE 7: STRATEGY CENTRE ----------
+// ---------- Lazy-Loaded Strategy-Wise Visual Chart & SL/TP Boxes (v4.7.0 — 0KB Initial Boot Cost!) ----------
+let _stratChartMod = null;
+async function loadStrategyChartModule() {
+  if (!_stratChartMod) _stratChartMod = await import('./strategy-chart.js');
+  return _stratChartMod;
+}
+
+function buildStrategyReplayDataset() {
+  const sym = document.getElementById('st-rep-sym')?.value || state.activeSymbol || 'NIFTY';
+  const stratId = document.getElementById('st-rep-strat')?.value || 'SUPERTREND_PRO_V2';
+  const dateSel = document.getElementById('st-rep-date');
+  const exitRule = document.getElementById('st-rep-exit')?.value || uiPrefs.liveExitRule || 'PARTIAL_T1_TRAIL';
+  const inst = getInstrumentBySymbol(sym) || getInstrumentBySymbol('NIFTY');
+
+  let bars5mAll = [], bars1mAll = [], bars60mAll = null;
+  if (isDemoActive()) {
+    bars5mAll = demoEngine.getVisibleBars();
+  } else {
+    const pack = state.barsBySymbol.get(sym);
+    bars5mAll = pack?.bars5m || [];
+    bars1mAll = pack?.bars1m || [];
+    bars60mAll = pack?.bars60m || null;
+  }
+
+  const getDayIST = (ts) => new Date(ts + 19800000).toISOString().slice(0, 10);
+  const uniqueDays = Array.from(new Set(bars5mAll.map((b) => getDayIST(b.time)))).sort().reverse();
+  if (dateSel) {
+    const prevVal = dateSel.value;
+    dateSel.innerHTML = uniqueDays.length
+      ? uniqueDays.slice(0, 15).map((d, idx) => `<option value="${d}">${d}${idx === 0 ? ' (Latest)' : ''}</option>`).join('')
+      : '<option value="LATEST">No cached days</option>';
+    if (uniqueDays.includes(prevVal)) dateSel.value = prevVal;
+  }
+  const chosenDate = (dateSel && uniqueDays.includes(dateSel.value)) ? dateSel.value : (uniqueDays[0] || '');
+  const sessionBars = chosenDate ? bars5mAll.filter((b) => getDayIST(b.time) === chosenDate) : bars5mAll.slice(-75);
+
+  const cfg = getActiveStrategyConfig();
+  const fullSeries = bars5mAll.length ? computeChartIndicators(bars5mAll, cfg) : null;
+  let sessionSeries = null;
+  if (fullSeries && sessionBars.length) {
+    const idxMap = [];
+    const tsSet = new Set(sessionBars.map((b) => b.time));
+    bars5mAll.forEach((b, i) => { if (tsSet.has(b.time)) idxMap.push(i); });
+    const sliceArr = (arr) => Array.isArray(arr) ? idxMap.map((i) => arr[i]) : null;
+    sessionSeries = {
+      supertrend: sliceArr(fullSeries.supertrend),
+      stDir: sliceArr(fullSeries.stDir),
+      ema8: sliceArr(fullSeries.ema8),
+      ema21: sliceArr(fullSeries.ema21),
+      ema200: sliceArr(fullSeries.ema200)
+    };
+  }
+
+  let signals = [], orbRange = null;
+  if (bars5mAll.length >= 20) {
+    const stEval = evaluateSupertrendStrategy(inst, bars5mAll, bars60mAll, cfg);
+    const orbEval = evaluateORB930Strategy(inst, bars5mAll, cfg, bars1mAll.length >= 15 ? bars1mAll : null);
+    const vwEval = evaluateVwapPriceActionStrategy(inst, bars5mAll, cfg);
+    orbRange = orbEval?.orbRange || null;
+
+    if (stratId === 'SUPERTREND_PRO_V2') signals = stEval?.signals || [];
+    else if (stratId === 'ORB_930_935') signals = orbEval?.signals || [];
+    else if (stratId === 'VWAP_PRICE_ACTION') signals = vwEval?.signals || [];
+    else if (stratId === 'HERO_ZERO_EXPIRY') {
+      const hzSigs = [];
+      for (let k = 22; k < sessionBars.length; k++) {
+        const hz = evaluateHeroZeroExpirySignal({ instrument: inst, bars5m: sessionBars.slice(0, k + 1), isExpiryToday: true, minVolRatio: 1.2 });
+        if (hz?.signal && !hzSigs.some((x) => x.id === hz.signal.id)) hzSigs.push(hz.signal);
+      }
+      signals = hzSigs;
+    } else {
+      signals = [...(stEval?.signals || []), ...(orbEval?.signals || []), ...(vwEval?.signals || [])].sort((a, b) => a.timestamp - b.timestamp);
+    }
+  }
+
+  const daySignals = chosenDate ? signals.filter((s) => getDayIST(s.timestamp) === chosenDate) : signals;
+  const sc = daySignals.length
+    ? evaluateSignalsPredictionVsActual(daySignals, bars5mAll, {
+        exitRule,
+        lotSize: inst.lotSize || 65,
+        strikeStep: inst.strikeStep || 50,
+        targetDelta: uiPrefs.greeksEntry?.targetDelta || 0.55
+      })
+    : { rows: [] };
+
+  return {
+    symbol: inst.symbol, name: inst.name, exchange: inst.exchange, precision: inst.precision ?? 1,
+    strategyId: stratId, exitRule, sessionDate: chosenDate,
+    bars5m: sessionBars, rows: sc.rows || [], series: sessionSeries, orbRange, mode: state.workspaceMode
+  };
+}
+
+async function renderStrategyReplayPanel({ fetchIfMissing = false } = {}) {
+  const symSel = document.getElementById('st-rep-sym');
+  if (symSel && !symSel.dataset.inited) {
+    symSel.dataset.inited = '1';
+    if (['NIFTY', 'SENSEX', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY'].includes(state.activeSymbol)) symSel.value = state.activeSymbol;
+  }
+  const sym = symSel?.value || state.activeSymbol || 'NIFTY';
+  if (fetchIfMissing && !isDemoActive() && !state.barsBySymbol.get(sym)?.bars5m?.length) {
+    try { await fetchInstrumentData(sym, true, false); } catch (_) {}
+  }
+
+  const data = buildStrategyReplayDataset();
+  const rows = data.rows;
+  const wins = rows.filter((r) => (Number(r.actualPts) || 0) > 0).length;
+  const losses = rows.filter((r) => (Number(r.actualPts) || 0) < 0).length;
+  const winPct = rows.length ? Math.round((wins / rows.length) * 100) : 0;
+  const sumPts = rows.reduce((s, r) => s + (Number(r.actualPts) || 0), 0);
+  const sumOptNet = rows.reduce((s, r) => s + (Number(r.optNetINR) || 0), 0);
+  const avgR = rows.length ? (rows.reduce((s, r) => s + (Number(r.actualR) || 0), 0) / rows.length) : 0;
+
+  const kpiBox = document.getElementById('st-rep-kpis');
+  if (kpiBox) {
+    kpiBox.innerHTML = [
+      { lbl: 'Session Signals', val: `${rows.length}`, cls: '', sub: `${wins}W / ${losses}L (${winPct}% Win)` },
+      { lbl: 'Net Spot Points', val: `${sumPts >= 0 ? '+' : ''}${sumPts.toFixed(1)} pt`, cls: sumPts >= 0 ? 'bull' : 'bear', sub: `${data.sessionDate || 'Latest'} · ${data.bars5m.length}/75 bars` },
+      { lbl: 'Est. Option Net (1L)', val: fmtINR(sumOptNet, true), cls: sumOptNet >= 0 ? 'bull' : 'bear', sub: `Exit Rule: ${data.exitRule}` },
+      { lbl: 'Avg Risk-Reward', val: `${avgR >= 0 ? '+' : ''}${avgR.toFixed(2)}R`, cls: avgR >= 0 ? 'bull' : 'bear', sub: 'SL/TP Boxes drawn up to T3' }
+    ].map((c) => `<div class="kpi-card"><div class="kpi-lbl">${c.lbl}</div><div class="kpi-val num ${c.cls}">${c.val}</div><div class="kpi-sub">${c.sub}</div></div>`).join('');
+  }
+
+  const tbody = document.getElementById('st-rep-tbody');
+  if (tbody) {
+    tbody.innerHTML = rows.length
+      ? rows.map((r) => {
+          const dIst = new Date((r.entryTime || r.timestamp) + 19800000);
+          const tm = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')}`;
+          const isWin = (Number(r.actualPts) || 0) > 0;
+          return `
+            <tr>
+              <td class="num"><strong>${tm}</strong></td>
+              <td><span class="badge b-neutral">${formatStrategyShortName(r.strategyId)}</span></td>
+              <td><span class="badge ${r.direction === 'LONG' ? 'b-bull' : 'b-bear'}">${r.direction}</span> <span style="font-size:10px;">${r.tier || ''}</span></td>
+              <td class="num">${Number(r.predictedEntry).toFixed(1)}</td>
+              <td class="num bear">${Number(r.predictedSL).toFixed(1)}</td>
+              <td class="num bull" style="font-size:10.5px;">${Math.round(r.predictedT1)} / ${Math.round(r.predictedT2)} / ${Math.round(r.predictedT3)}</td>
+              <td><span class="badge ${isWin ? 'b-bull' : 'b-bear'}">${r.outcome}</span></td>
+              <td class="num ${isWin ? 'bull' : 'bear'}">${r.actualPts >= 0 ? '+' : ''}${Number(r.actualPts).toFixed(1)}</td>
+              <td class="num ${r.actualR >= 0 ? 'bull' : 'bear'}">${r.actualR >= 0 ? '+' : ''}${Number(r.actualR || 0).toFixed(2)}R</td>
+              <td class="num ${(r.optNetINR || 0) >= 0 ? 'bull' : 'bear'}" style="font-weight:700;">${fmtINR(r.optNetINR || 0, true)}</td>
+            </tr>`;
+        }).join('')
+      : `<tr><td colspan="10" class="muted" style="text-align:center;padding:14px;">No confirmed signals for <strong>${data.strategyId}</strong> on ${data.sessionDate || 'this session'}. Try switching Strategy or Session Date.</td></tr>`;
+  }
+
+  try {
+    const mod = await loadStrategyChartModule();
+    const cv = document.getElementById('strat-replay-canvas');
+    if (cv) mod.renderStrategyReplayCanvas({ canvas: cv, ...data });
+  } catch (_) {}
+}
+
+['st-rep-sym', 'st-rep-strat', 'st-rep-date', 'st-rep-exit'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('change', () => renderStrategyReplayPanel({ fetchIfMissing: id === 'st-rep-sym' }));
+});
+
+document.getElementById('btn-st-rep-dl')?.addEventListener('click', async (e) => {
+  const btn = e.currentTarget, orig = btn?.textContent || '↓ Strategy PNG';
+  if (btn) { btn.disabled = true; btn.textContent = 'Rendering…'; }
+  try {
+    const mod = await loadStrategyChartModule();
+    const data = buildStrategyReplayDataset();
+    if (!data.bars5m.length) { alert('Load 5m candles for this symbol first.'); return; }
+    const { blob } = await mod.renderStrategyPosterPNGBlob(data);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${data.symbol.toLowerCase()}-${data.strategyId.toLowerCase()}-sltp-${data.sessionDate || 'session'}.png`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1200);
+    showToast({ type: 'ENTRY', title: 'Strategy Chart PNG Saved', body: `Downloaded ${data.symbol} ${data.strategyId} SL/TP Boxes PNG.` });
+  } catch (err) {
+    alert(`Strategy PNG Failed: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
+
+document.getElementById('btn-st-rep-tg')?.addEventListener('click', async (e) => {
+  if (!state.workerUrl) { alert('Configure Cloudflare Worker URL first in Settings -> 4. Cloudflare Worker.'); return; }
+  const btn = e.currentTarget, orig = btn?.textContent || '✈ Send to TG';
+  if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+  try {
+    notifMgr.setWorkerConfig(state.workerUrl, state.workerApiKey);
+    const liveChatId = document.getElementById('notif-tg-chat')?.value.trim() || notifMgr.prefs.telegramChatId || '';
+    const mod = await loadStrategyChartModule();
+    const data = buildStrategyReplayDataset();
+    if (!data.bars5m.length) { alert('Load 5m candles for this symbol first.'); return; }
+    const { blob, summary } = await mod.renderStrategyPosterPNGBlob(data);
+    const caption = mod.buildStrategyChartTelegramCaption({ ...data, summary });
+    await notifMgr.sendTelegramPhoto(blob, {
+      caption,
+      filename: `${data.symbol.toLowerCase()}-${data.strategyId.toLowerCase()}-sltp-${data.sessionDate || 'session'}.png`,
+      chatId: liveChatId
+    });
+    soundEngine.playTune('ENTRY', true);
+    showToast({ type: 'ENTRY', title: 'Strategy Chart Sent to Telegram!', body: `${data.symbol} · ${data.strategyId} (${summary.total} signals, ${summary.winPct}% Win)` });
+  } catch (err) {
+    alert(`Strategy Chart TG Send Failed: ${err.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
+
 function renderStrategyCentre() {
+  renderStrategyReplayPanel({ fetchIfMissing: false });
   const closed = activeTM().getClosedTrades();
   const statsFor = (sid) => {
     const list = closed.filter((t) => t.strategyId === sid);
@@ -7030,6 +7238,8 @@ function syncSettingsInputs() {
   setChk('notif-auto-chart-briefings', notifMgr.prefs.autoChartBriefings !== false);
   setChk('notif-pre-chart-on', notifMgr.prefs.preMarketChartEnabled !== false);
   setChk('notif-post-chart-on', notifMgr.prefs.postMarketChartEnabled !== false);
+  setChk('notif-post-strat-chart-on', Boolean(notifMgr.prefs.postStrategyChartEnabled));
+  setVal('notif-post-strat-filter', notifMgr.prefs.postStrategyChartFilter || 'ALL');
   setChk('notif-health-check-on', notifMgr.prefs.healthCheckEnabled !== false);
   setChk('notif-daily-digest-on', notifMgr.prefs.dailyDigestEnabled !== false);
   setVal('notif-pre-chart-time', notifMgr.prefs.preMarketChartTime || '09:05');
@@ -7160,7 +7370,7 @@ document.getElementById('btn-open-health')?.addEventListener('click', async () =
 
 document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   openModal(
-    'Complete Operations & User Manual (v4.6.3)',
+    'Complete Operations & User Manual (v4.7.0)',
     MANUAL_BODY_HTML,
     `
       <button class="btn btn-sm btn-ghost" id="btn-manual-download-html">Download Offline Manual (.html)</button>
@@ -7170,7 +7380,7 @@ document.getElementById('btn-open-docs')?.addEventListener('click', () => {
   );
   document.getElementById('btn-manual-download-html')?.addEventListener('click', () => {
     downloadOfflineManualHTML();
-    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.6.3.html' });
+    showToast({ type: 'NEW_SIGNAL', title: 'Manual Downloaded', body: 'Saved Supertrend-Pro-Auto-Trader-User-Manual-v4.7.0.html' });
   });
   document.getElementById('btn-manual-print-pdf')?.addEventListener('click', () => { printManualPDF(); });
 });
@@ -8147,12 +8357,14 @@ function updateChartScheduleBadge() {
   }
 }
 
-['notif-auto-chart-briefings', 'notif-pre-chart-on', 'notif-post-chart-on', 'notif-pre-chart-time', 'notif-post-chart-time'].forEach((id) => {
+['notif-auto-chart-briefings', 'notif-pre-chart-on', 'notif-post-chart-on', 'notif-post-strat-chart-on', 'notif-post-strat-filter', 'notif-pre-chart-time', 'notif-post-chart-time'].forEach((id) => {
   document.getElementById(id)?.addEventListener('change', async () => {
     notifMgr.savePrefs({
       autoChartBriefings: Boolean(document.getElementById('notif-auto-chart-briefings')?.checked),
       preMarketChartEnabled: Boolean(document.getElementById('notif-pre-chart-on')?.checked),
       postMarketChartEnabled: Boolean(document.getElementById('notif-post-chart-on')?.checked),
+      postStrategyChartEnabled: Boolean(document.getElementById('notif-post-strat-chart-on')?.checked),
+      postStrategyChartFilter: document.getElementById('notif-post-strat-filter')?.value || 'ALL',
     healthCheckEnabled: Boolean(document.getElementById('notif-health-check-on')?.checked),
     dailyDigestEnabled: Boolean(document.getElementById('notif-daily-digest-on')?.checked),
       preMarketChartTime: document.getElementById('notif-pre-chart-time')?.value || '09:05',
@@ -8172,7 +8384,7 @@ function updateChartScheduleBadge() {
 
 
 
-// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.6.3) ----------
+// ---------- Institutional Pre-Market Brief (GIFT NIFTY / Brent / VIX) & Expiry ctsVwap Drift (v4.7.0) ----------
 function renderExpiryCtsVwapPill() {
   const pill = document.getElementById('dash-ctsvwap-pill');
   if (!pill) return;
@@ -8781,7 +8993,7 @@ document.getElementById('btn-test-signal-tg')?.addEventListener('click', async (
     if (out?.record?.channels?.includes('TELEGRAM')) {
       showToast({ type: 'STRONG_SIGNAL', title: 'Telegram Signal Card Sent!', body: 'Check your Telegram for the formatted Signal Notification.' });
     } else {
-      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.6.3 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
+      const errDetail = out?.record?.telegramError || out?.reason || 'Ensure Worker v4.7.0 is deployed and TELEGRAM_BOT_TOKEN + Chat ID are configured.';
       alert(`Test Signal Telegram Failed: ${errDetail}`);
     }
   } catch (err) {
